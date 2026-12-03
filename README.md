@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/branding/rednote-steward-logo-v2.png" alt="RedNote Steward logo" width="132" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-logo-v2-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-logo-v2.png" />
+    <img src="assets/branding/rednote-steward-logo-v2.png" alt="RedNote Steward logo" width="132" />
+  </picture>
 </p>
 
 <p align="center">
