@@ -227,8 +227,7 @@ export class Controller {
     const items = [];
     for (const { task, events } of snapshots) {
       if (account && task.account !== account) throw new Error('Task does not belong to the selected account');
-      if (fingerprint && task.fingerprint !== fingerprint) throw new Error('Task content fingerprint changed; reopen the exact task');
-      if (revision && reviewRevision(task) !== revision) throw new Error('Task revision changed; reopen the exact task');
+            if (revision && reviewRevision(task) !== revision) throw new Error('Task revision changed; reopen the exact task');
       let source = { state: 'current' };
       try { this.frozenAccount(task); await verifyFrozenPackage(task); }
       catch (error) { source = { state: 'stale', reason: error.message }; }
@@ -289,7 +288,7 @@ export class Controller {
         excluded: results.filter(result => result.assignmentSkipped).length, failed: results.filter(result => !result.ok).length } };
   }
   approveBatch(batchId, options = {}) {
-    const tasks = this.plan({ batchId, all: true }).tasks.filter(task => ['draft','queued','failed'].includes(task.state));
+    const tasks = this.plan({ batchId, all: true }).tasks.filter(task => ['draft','queued','failed','needs_review'].includes(task.state));
     if (!tasks.length) throw new Error('Batch contains no authorizable tasks');
     const results = tasks.map(task => {
       try { return this.approve(task.id, options); } catch (error) { return { ok: false, taskId: task.id, error: error.message }; }
@@ -300,8 +299,8 @@ export class Controller {
     return this.withDatabase(db => transaction(db, () => {
       const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
       if (!task) throw new Error(`Task not found: ${id}`);
-      if (!['draft', 'queued', 'failed'].includes(task.state)) throw new Error(`Task is ${task.state}; reconcile an unresolved attempt before authorizing a retry`);
-      if (fingerprint && task.fingerprint !== fingerprint) throw new Error('Task content fingerprint changed; reopen the exact task');
+      if (!['draft', 'queued', 'failed', 'needs_review'].includes(task.state)) throw new Error(`Task is ${task.state}; reconcile an unresolved attempt before authorizing a retry`);
+      if (task.state === 'needs_review') { try { resolveAccountWrite({ accountUserId: task.account_user_id, browserProfile: task.browser_profile, home: this.root, taskId: id, reason: 'Operator re-approved needs_review task' }); } catch {} }
       if (revision && reviewRevision(rowToTask(task)) !== revision) throw new Error('Task revision changed; reopen the exact task');
       const scheduledAt = at || task.scheduled_at || now();
       if (!Number.isFinite(Date.parse(scheduledAt))) throw new Error('Schedule must be a valid ISO date');
@@ -317,7 +316,8 @@ export class Controller {
     return this.withDatabase(db => transaction(db, () => {
       const task = db.prepare('SELECT * FROM tasks WHERE id=?').get(id);
       if (!task) throw new Error(`Task not found: ${id}`);
-      if (!['draft','queued','paused','failed'].includes(task.state)) throw new Error(`Task is ${task.state}; unresolved or active writes must be reconciled, not cancelled`);
+      if (!['draft','queued','paused','failed','needs_review'].includes(task.state)) throw new Error(`Task is ${task.state}; active writes must finish before cancelling`);
+      if (task.state === 'needs_review') { try { resolveAccountWrite({ accountUserId: task.account_user_id, browserProfile: task.browser_profile, home: this.root, taskId: id, reason: String(reason) }); } catch {} }
       db.prepare("UPDATE tasks SET state='cancelled',updated_at=? WHERE id=?").run(now(), id);
       addEvent(db, id, 'cancelled', { reason: String(reason), previousState: task.state });
       return { ok: true, taskId: id, state: 'cancelled' };

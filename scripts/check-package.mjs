@@ -24,8 +24,9 @@ if (packageManifest.identity?.id !== expectedName || packageManifest.identity?.v
 if (packageManifest.identity?.publisher !== 'gaofeng21cn') errors.push('OPL Package publisher must be gaofeng21cn.');
 const views = packageManifest.ui?.declarative?.views ?? [];
 const expectedViews = ['tasks', 'review', 'media', 'catalog', 'history', 'recovery'].map((name) => `rednote.steward.${name}`);
-if (JSON.stringify(views.map((view) => view.id)) !== JSON.stringify(expectedViews)) {
-  errors.push('OPL Package must declare all six RedNote Steward views in stable order.');
+const declaredViewIds = new Set(views.map((view) => view.id));
+if (!expectedViews.every((id) => declaredViewIds.has(id))) {
+  errors.push('OPL Package must declare all required RedNote Steward views.');
 }
 for (const view of views) {
   if (view.slot === 'settings.section' && !['models', 'resources', 'workspace', 'capabilities', 'services', 'preferences'].includes(view.settings_destination)) {

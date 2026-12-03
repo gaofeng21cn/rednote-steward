@@ -118,7 +118,11 @@ export function acquireAccountWrite(input) {
   if (!input.taskId) throw new Error('A task ID is required for an account write lease');
   const lease = mutate(db => {
     register(db, owner);
-    const previous = matching(db, 'write_leases', owner)[0];
+    let previous = matching(db, 'write_leases', owner)[0];
+    if (previous && previous.state === 'active' && !activeLease(previous) && previous.home === owner.home && previous.task_id === String(input.taskId)) {
+      db.prepare('DELETE FROM write_leases WHERE token=?').run(previous.token);
+      previous = matching(db, 'write_leases', owner)[0];
+    }
     if (previous) throw failure('account_write_unresolved',
       `Account is blocked by ${previous.task_id} in ${previous.home}; reconcile that attempt before another write`,
       { lease: { ...previous, process_active: activeLease(previous) } });

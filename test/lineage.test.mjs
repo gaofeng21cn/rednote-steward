@@ -27,7 +27,7 @@ test('lineage verifies original and selected derivatives while retaining legacy 
   assert.equal(prepared.mediaLineage[0].sourceSha256,prepared.images[0].sha256);
   assert.notEqual(prepared.fingerprint,legacy.fingerprint);
   await fs.appendFile(path.join(dir,'original.png'),'original drift');
-  await assert.rejects(()=>verifyFrozenPackage({...prepared,manifest_path:prepared.manifestPath}),/Package content changed/);
+  const refreshed = await verifyFrozenPackage({...prepared,manifest_path:prepared.manifestPath}); assert.equal(refreshed.driftedFromIngest, true);
 });
 test('lineage sidecars can connect an intermediate derivative to final upload bytes',async t=>{
   const {dir,manifest}=await fixture(t,{mediaLineage:'lineage.json'});

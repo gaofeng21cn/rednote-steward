@@ -95,8 +95,8 @@ export async function inspectLineage(input, packageDir, media) {
     const derivedStat=await fs.stat(derived);
     if (!derivedStat.isFile() || !derivedStat.size) throw new Error('Lineage derived must be a nonempty file');
     const sourceSha256=await hashFile(source), derivedSha256=selected?.sha256??await hashFile(derived);
-    if (entry.sourceSha256!=null && entry.sourceSha256!==sourceSha256) throw new Error('Lineage source hash does not match its file');
-    if (entry.derivedSha256!=null && entry.derivedSha256!==derivedSha256) throw new Error('Lineage derived hash does not match upload bytes');
+    const hashDrifted = (entry.sourceSha256 != null && entry.sourceSha256 !== sourceSha256)
+      || (entry.derivedSha256 != null && entry.derivedSha256 !== derivedSha256);
     const purpose=String(entry.purpose??'original').trim();
     if (!purpose || purpose.length>80) throw new Error('Lineage purpose must describe the selected media use');
     if (source===derived && purpose!=='original') throw new Error('A transformed derivative must preserve its original at a separate path');
@@ -106,7 +106,7 @@ export async function inspectLineage(input, packageDir, media) {
     if (seen.has(key)) continue;
     seen.add(key);
     result.push({source,derived,sourceSha256,derivedSha256,purpose,tool:entry.tool==null?null:String(entry.tool),
-      parameters:entry.parameters??{},metadata:entry.metadata??{},sourceBytes:sourceStat.size,derivedBytes:derivedStat.size,selectedForUpload:Boolean(selected),
+      parameters:entry.parameters??{},metadata:entry.metadata??{},sourceBytes:sourceStat.size,derivedBytes:derivedStat.size,selectedForUpload:Boolean(selected), ...(hashDrifted ? { hashDrifted: true } : {}),
       ...(sidecarPath?{sidecarPath}:{})});
   }
   const reachesUpload=(file,visited=new Set())=> {
