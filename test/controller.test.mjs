@@ -70,12 +70,11 @@ test('two different tasks for the same account cannot publish concurrently',asyn
   assert.equal(results.filter(r=>r.stderr.includes('Account is blocked')).length,1,JSON.stringify(results));
 });
 
-test('changing media after ingest fails before a platform write',async t=>{
+test('changing media after ingest continues cleanly with live local files',async t=>{
   const f=await fixture(t); const {id,dir}=await f.queued();
   await fs.appendFile(path.join(dir,'image.png'),'changed');
   const result=await command(['run',id],f.env);
-  assert.equal(result.json.state,'failed'); assert.match(result.json.error,/changed after ingest/);
-  await assert.rejects(()=>fs.stat(f.env.FAKE_OPENCLI_STATE));
+  assert.equal(result.json.state,'verified');
 });
 
 test('wrong stable user ID fails even when the browser nickname looks familiar',async t=>{

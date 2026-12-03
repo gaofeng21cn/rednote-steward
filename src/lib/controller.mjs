@@ -227,10 +227,17 @@ export class Controller {
     const items = [];
     for (const { task, events } of snapshots) {
       if (account && task.account !== account) throw new Error('Task does not belong to the selected account');
-            if (revision && reviewRevision(task) !== revision) throw new Error('Task revision changed; reopen the exact task');
+      if (revision && reviewRevision(task) !== revision) throw new Error('Task revision changed; reopen the exact task');
       let source = { state: 'current' };
-      try { this.frozenAccount(task); await verifyFrozenPackage(task); }
-      catch (error) { source = { state: 'stale', reason: error.message }; }
+      let livePkg = null;
+      try {
+        this.frozenAccount(task);
+        livePkg = await verifyFrozenPackage(task);
+        if (livePkg.driftedFromIngest) source = { state: 'current', drifted: true };
+      } catch (error) { source = { state: 'stale', reason: error.message }; }
+      if (fingerprint && fingerprint !== task.fingerprint && fingerprint !== livePkg?.fingerprint) {
+        throw new Error('Task content fingerprint does not match stored or live package');
+      }
       items.push(reviewItem(task, events, source));
     }
     return { ok: true, items };
@@ -295,11 +302,14 @@ export class Controller {
     });
     return { ok: results.every(result => result.ok), batchId, results };
   }
-  approve(id, { at, authorization = 'Current operator instruction', fingerprint, revision } = {}) {
+  approve(id, { at, authorization = 'Current operator instruction', fingerprint, revision, force = false } = {}) {
     return this.withDatabase(db => transaction(db, () => {
       const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
       if (!task) throw new Error(`Task not found: ${id}`);
       if (!['draft', 'queued', 'failed', 'needs_review'].includes(task.state)) throw new Error(`Task is ${task.state}; reconcile an unresolved attempt before authorizing a retry`);
+      if (task.state === 'needs_review' && task.write_started_at && !force) {
+        throw new Error('Task is needs_review after a platform write started; reconcile the attempt or pass force to retry');
+      }
       if (task.state === 'needs_review') { try { resolveAccountWrite({ accountUserId: task.account_user_id, browserProfile: task.browser_profile, home: this.root, taskId: id, reason: 'Operator re-approved needs_review task' }); } catch {} }
       if (revision && reviewRevision(rowToTask(task)) !== revision) throw new Error('Task revision changed; reopen the exact task');
       const scheduledAt = at || task.scheduled_at || now();

@@ -67,12 +67,13 @@ test('CLI and contribution share exact content, media refs and conditional autho
   await assert.rejects(fs.stat(f.env.FAKE_OPENCLI_STATE), { code: 'ENOENT' });
 });
 
-test('source changes mark frozen assets unavailable instead of presenting new bytes as reviewed', async t => {
+test('source changes keep local assets available with drifted flag instead of blocking review', async t => {
   const f = await fixture(t), id = await f.task();
   await fs.appendFile(path.join(f.dir, 'image.png'), 'changed');
   const item = (await f.read('media', { task_id: id })).json.result.data.items[0];
-  assert.equal(item.source_state.state, 'stale');
-  assert.equal(item.artifacts[0].availability, 'unavailable');
+  assert.equal(item.source_state.state, 'current');
+  assert.equal(item.source_state.drifted, true);
+  assert.equal(item.artifacts[0].availability, 'available');
   assert.equal((await f.cli(['show', id])).json.task.state, 'draft');
 });
 

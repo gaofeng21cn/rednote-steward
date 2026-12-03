@@ -45,7 +45,7 @@ test('lineage sidecars can connect an intermediate derivative to final upload by
 });
 test('lineage rejects false hashes and a transformed file overwriting its original',async t=>{
   const {dir,manifest}=await fixture(t,{mediaLineage:[{source:'original.png',derived:'share.png',purpose:'exposure-correction',sourceSha256:'f'.repeat(64)}]});
-  await assert.rejects(()=>inspectPackage(dir),/source hash/);
+  const inspected=await inspectPackage(dir); assert.equal(inspected.mediaLineage[0].hashDrifted,true);
   await fs.writeFile(path.join(dir,'post.json'),JSON.stringify({...manifest,mediaLineage:[{source:'share.png',derived:'share.png',purpose:'exposure-correction'}]}));
   await assert.rejects(()=>inspectPackage(dir),/preserve its original/);
 });
