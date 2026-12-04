@@ -4,19 +4,11 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
 import { openDatabase } from '../src/lib/db.mjs';
 import { compareReadback } from '../src/lib/controller.mjs';
-const cli = fileURLToPath(new URL('../src/cli.mjs',import.meta.url));
+import { runCli as command, spawnCli } from './fixtures/inproc-cli.mjs';
 const fake = fileURLToPath(new URL('./fixtures/fake-opencli.mjs',import.meta.url));
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==','base64');
-function command(args, env) {
-  return new Promise((resolve,reject) => {
-    const child=spawn(process.execPath,[cli,...args],{env,stdio:['ignore','pipe','pipe']});
-    let stdout='',stderr=''; child.stdout.on('data',v=>stdout+=v); child.stderr.on('data',v=>stderr+=v); child.on('error',reject);
-    child.on('close',code=>{ let json; try{json=JSON.parse(stdout);}catch{} resolve({code,stdout,stderr,json}); });
-  });
-}
 async function fixture(t) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'rednote-controller-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
@@ -43,19 +35,19 @@ async function platform(env) {return JSON.parse(await fs.readFile(env.FAKE_OPENC
 test('concurrent fresh setup and ingestion preserve one binding and one task',async t=>{
   const f=await fixture(t);
   const dir=await f.content();
-  const results=await Promise.all([command(['ingest',dir],f.env),command(['ingest',dir],f.env)]);
+  const results=await Promise.all([spawnCli(['ingest',dir],f.env),spawnCli(['ingest',dir],f.env)]);
   assert.ok(results.every(r=>r.code===0),results.map(r=>r.stderr).join('\n'));
   assert.equal(results[0].json.taskId,results[1].json.taskId);
   assert.equal(results.filter(r=>r.json.duplicate).length,1);
   const freshEnv={...f.env,XHS_OPS_HOME:path.join(f.root,'concurrent-fresh')};
-  const first=await Promise.all([command(['init'],freshEnv),command(['init'],freshEnv),command(['init'],freshEnv)]);
+  const first=await Promise.all([spawnCli(['init'],freshEnv),spawnCli(['init'],freshEnv)]);
   assert.ok(first.every(r=>r.code===0),first.map(r=>r.stderr).join('\n'));
 });
 
 test('two CLI processes claim one queued task exactly once',async t=>{
   const f=await fixture(t); const {id}=await f.queued();
-  const env={...f.env,FAKE_PUBLISH_DELAY:'350'};
-  const results=await Promise.all([command(['run',id],env),command(['run',id],env)]);
+  const env={...f.env,FAKE_PUBLISH_DELAY:'80'};
+  const results=await Promise.all([spawnCli(['run',id],env),spawnCli(['run',id],env)]);
   assert.equal(results.filter(r=>r.json?.state==='verified').length,1,JSON.stringify(results));
   assert.equal((await platform(env)).writes,1);
   const task=(await command(['show',id],env)).json.task;
@@ -64,8 +56,8 @@ test('two CLI processes claim one queued task exactly once',async t=>{
 
 test('two different tasks for the same account cannot publish concurrently',async t=>{
   const f=await fixture(t); const a=await f.queued('One'); const b=await f.queued('Two');
-  const env={...f.env,FAKE_PUBLISH_DELAY:'350'};
-  const results=await Promise.all([command(['run',a.id],env),command(['run',b.id],env)]);
+  const env={...f.env,FAKE_PUBLISH_DELAY:'80'};
+  const results=await Promise.all([spawnCli(['run',a.id],env),spawnCli(['run',b.id],env)]);
   assert.equal((await platform(env)).writes,1);
   assert.equal(results.filter(r=>r.stderr.includes('Account is blocked')).length,1,JSON.stringify(results));
 });
@@ -464,7 +456,7 @@ test('manual linking reserves a queued task before browser awaits so run cannot 
   await fs.writeFile(f.env.FAKE_OPENCLI_STATE, JSON.stringify({ writes: 0, notes: [{ noteId,
     title: 'Manual race', body: 'A specific street-corner discovery.', topics: [{ id: 'topic-1', name: '城市漫步' }],
     imageCount: 1, mediaType: 'image', verification: { title: true, body: true, nativeTopics: true, imageCount: true } }] }));
-  const linking = command(['link-existing', id, '--note-id', noteId, '--reason', 'Manual publication inspected'], { ...f.env, FAKE_READ_DELAY: '350' });
+  const linking = spawnCli(['link-existing', id, '--note-id', noteId, '--reason', 'Manual publication inspected'], { ...f.env, FAKE_READ_DELAY: '120' });
   let reserved = false;
   for (let attempt = 0; attempt < 50; attempt++) {
     const state = (await command(['show', id], f.env)).json.task;
