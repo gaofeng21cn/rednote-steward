@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import vm from 'node:vm';
 import { validatePublishInput, attachFiles, submitOnce, selectPublishSurface, uploadStateScript, publishNote } from '../adapters/opencli/xiaohongshu/steward-publish.js';
 import { creatorIdentityScript, readCreatorIdentity } from '../adapters/opencli/xiaohongshu/steward-account.js';
-import { sameTopics, replaceVideo, readEditor, openEditor, submitEdit, replaceTopics } from '../adapters/opencli/xiaohongshu/editor-helpers.mjs';
+import { sameTopics, replaceVideo, readEditor, openEditor, submitEdit, replaceTopics, parseImagePaths } from '../adapters/opencli/xiaohongshu/editor-helpers.mjs';
 import { videoSourceChanged } from '../src/lib/media.mjs';
 import { PROGRESS_PREFIX } from '../src/lib/progress.mjs';
 import { assertCreatorLocation } from '../adapters/opencli/xiaohongshu/page-check.mjs';
@@ -824,3 +824,7 @@ for (const throwAtSubmit of [1, 2]) {
     assert.equal(f.observed.coverUploads, throwAtSubmit - 1);
   });
 }
+test('image path parsing accepts JSON arrays and preserves comma-delimited compatibility', () => {
+  assert.deepEqual(parseImagePaths(JSON.stringify(['/tmp/one,two.jpg', '/tmp/three.jpg'])), ['/tmp/one,two.jpg', '/tmp/three.jpg']);
+  assert.deepEqual(parseImagePaths('/tmp/one.jpg,/tmp/two.jpg'), ['/tmp/one.jpg', '/tmp/two.jpg']);
+});

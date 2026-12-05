@@ -159,7 +159,7 @@ cli({
   args: [
     { name: 'content', positional: true, required: true, help: 'Body without topic hashtags' },
     { name: 'title', required: true, help: 'Title, at most 20 characters' },
-    { name: 'images', help: 'Comma-separated image paths in display order' },
+    { name: 'images', help: 'Image paths in display order; use a JSON string array when a path contains a comma' },
     { name: 'video', help: 'Local video file; mutually exclusive with images' },
     { name: 'cover', help: 'Custom video cover image' },
     { name: 'topics', help: 'Comma-separated exact native topic names' },

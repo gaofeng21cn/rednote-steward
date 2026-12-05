@@ -47,7 +47,6 @@ function imageType(bytes) {
 }
 async function mediaFile(value, packageDir, type) {
   const file = path.resolve(packageDir, text(value, type));
-  if (file.includes(',')) throw new Error(`${type} path contains a comma unsupported by the browser adapter`);
   const stat = await fs.stat(file);
   if (!stat.isFile() || stat.size === 0) throw new Error(`${type} must be a nonempty file`);
   const handle = await fs.open(file, 'r');

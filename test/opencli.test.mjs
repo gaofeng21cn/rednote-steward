@@ -10,6 +10,15 @@ test('image replacement keeps the complete frozen order', () => {
   const args = editArgs({...base,images:[{path:'/tmp/one.jpg'},{path:'/tmp/two.jpg'}]});
   assert.equal(args[args.indexOf('--images')+1],'/tmp/one.jpg,/tmp/two.jpg');
 });
+test('image paths containing commas use a JSON array without changing the legacy delimiter', () => {
+  const images = [{path:'/tmp/one,two.jpg'},{path:'/tmp/three.jpg'}];
+  const publish = publishArgs({...base,images});
+  const edit = editArgs({...base,images});
+  assert.equal(publish[publish.indexOf('--images')+1],JSON.stringify(images.map(image=>image.path)));
+  assert.equal(edit[edit.indexOf('--images')+1],JSON.stringify(images.map(image=>image.path)));
+  const legacy = editArgs({...base,images:[{path:'/tmp/one.jpg'},{path:'/tmp/two.jpg'}]});
+  assert.equal(legacy[legacy.indexOf('--images')+1],'/tmp/one.jpg,/tmp/two.jpg');
+});
 test('video publisher uses the separate video and cover controls', () => {
   const args=publishArgs({...base,video:{path:'/tmp/clip.mp4'},cover:{path:'/tmp/cover.jpg'}});
   assert.equal(args[1],'steward-publish'); assert.equal(args.includes('--images'),false);

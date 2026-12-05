@@ -22,6 +22,14 @@ test('hashes media bytes and retains user paragraph formatting', async t => {
   assert.equal(inspected.body, 'First paragraph\nSecond line\n\nLast paragraph');
   assert.equal(inspected.imageCount, 1); assert.match(inspected.images[0].sha256, /^[a-f0-9]{64}$/);
 });
+test('accepts an image filename containing a comma', async t => {
+  const dir = await fixture(t);
+  await fs.rename(path.join(dir, 'image.png'), path.join(dir, 'image,detail.png'));
+  const raw = JSON.parse(await fs.readFile(path.join(dir, 'post.json'), 'utf8'));
+  await fs.writeFile(path.join(dir, 'post.json'), JSON.stringify({ ...raw, images: ['image,detail.png'] }));
+  const inspected = await inspectPackage(dir);
+  assert.equal(inspected.images[0].name, 'image,detail.png');
+});
 test('requires an explicit account alias', async t => {
   const dir = await fixture(t, { account: undefined });
   await assert.rejects(() => inspectPackage(dir), /account is required/);

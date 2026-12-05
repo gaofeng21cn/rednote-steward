@@ -5,6 +5,11 @@ import { createHash } from 'node:crypto';
 const args = process.argv.slice(2);
 const command = args[1];
 const option = key => args[args.indexOf(key) + 1];
+const imagePaths = value => {
+  const text = String(value ?? '').trim();
+  if (text.startsWith('[')) return JSON.parse(text);
+  return text.split(',').filter(Boolean);
+};
 const file = process.env.FAKE_OPENCLI_STATE;
 let state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { notes: [], writes: 0 };
 const save = () => fs.writeFileSync(file, JSON.stringify(state));
@@ -76,7 +81,7 @@ else if (['steward-publish','edit-note'].includes(command)) {
   const stagedCover = command === 'edit-note' && video && args.includes('--cover');
   const topics = option('--topics').split(',').filter(Boolean).map((name, i) => ({ id: `topic-${i + 1}`, name }));
   const row = { noteId: id, title: option('--title'), body: command === 'edit-note' ? option('--content') : args[2], topics,
-    imageCount: args.includes('--images') ? option('--images').split(',').length : videoNote ? 0 : 1,
+    imageCount: args.includes('--images') ? imagePaths(option('--images')).length : videoNote ? 0 : 1,
     mediaType: videoNote ? 'video' : 'image', videoPresent: videoNote,
     video: video ? (process.env.FAKE_MODE === 'keep-video' ? previous?.video
       : { src: `https://example.invalid/video-${state.writes}.mp4`, duration: 65.13 })

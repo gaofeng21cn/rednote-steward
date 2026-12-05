@@ -69,6 +69,22 @@ test('changing media after ingest continues cleanly with live local files',async
   assert.equal(result.json.state,'verified');
 });
 
+test('publishing preserves an image filename containing a comma',async t=>{
+  const f=await fixture(t);
+  const dir=await f.content('Comma image');
+  await fs.rename(path.join(dir,'image.png'),path.join(dir,'image,detail.png'));
+  const post=JSON.parse(await fs.readFile(path.join(dir,'post.json'),'utf8'));
+  await fs.writeFile(path.join(dir,'post.json'),JSON.stringify({...post,images:['image,detail.png']}));
+  const {id}=await (async()=>{
+    const ingest=await command(['ingest',dir],f.env); assert.equal(ingest.code,0,ingest.stderr);
+    await command(['approve',ingest.json.taskId,'--authorization','Owner requested this synthetic batch'],f.env);
+    return {id:ingest.json.taskId};
+  })();
+  const result=await command(['run',id],f.env);
+  assert.equal(result.json.state,'verified',result.stderr);
+  assert.equal((await platform(f.env)).notes[0].imageCount,1);
+});
+
 test('wrong stable user ID fails even when the browser nickname looks familiar',async t=>{
   const f=await fixture(t); const {id}=await f.queued();
   const result=await command(['run',id],{...f.env,FAKE_USER_ID:'someone-else'});

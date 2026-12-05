@@ -89,10 +89,14 @@ function declarationArgs(task) {
   }
   return args;
 }
+function imagePathsArg(images) {
+  const paths = images.map(image => image.path);
+  return paths.some(imagePath => String(imagePath).includes(',')) ? JSON.stringify(paths) : paths.join(',');
+}
 export function publishArgs(task, { prepareOnly = false, keepTab = false } = {}) {
   const args = ['xiaohongshu', 'steward-publish', task.body, '--title', task.title];
   if (task.video) args.push('--video', task.video.path);
-  else args.push('--images', task.images.map(image => image.path).join(','));
+  else args.push('--images', imagePathsArg(task.images));
   if (task.cover) args.push('--cover', task.cover.path);
   args.push('--topics', task.topics.join(','), ...declarationArgs(task), ...(prepareOnly ? ['--prepare-only', 'true'] : []),
     ...(keepTab ? ['--window', 'background', '--keep-tab', 'true', '-f', 'json'] : browserArgs));
@@ -101,7 +105,7 @@ export function publishArgs(task, { prepareOnly = false, keepTab = false } = {})
 export function editArgs(task, { prepareOnly = false, keepTab = false } = {}) {
   const args = ['xiaohongshu', 'edit-note', task.source_note_id, '--title', task.title,
     '--content', task.body, '--topics', task.topics.join(',')];
-  if (task.images.length) args.push('--images', task.images.map(image => image.path).join(','));
+  if (task.images.length) args.push('--images', imagePathsArg(task.images));
   if (task.video) args.push('--video', task.video.path);
   if (task.cover) args.push('--cover', task.cover.path);
   if (process.env.XHS_OPS_COVER_TIMEOUT != null) {

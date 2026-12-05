@@ -61,6 +61,20 @@ function parseList(value) {
     .filter(Boolean);
 }
 
+function parseImagePaths(value) {
+  const text = String(value ?? '').trim();
+  if (!text.startsWith('[')) return parseList(text);
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed) || parsed.some(item => typeof item !== 'string')) {
+      throw new Error('image paths must be a JSON string array');
+    }
+    return parsed.map(item => item.trim()).filter(Boolean);
+  } catch (error) {
+    throw new ArgumentError(`images must be a JSON string array or comma-separated paths: ${error.message}`);
+  }
+}
+
 function validateNoteId(value) {
   const noteId = String(value ?? '').trim();
   if (!/^[a-f0-9]{24}$/i.test(noteId)) {
@@ -94,7 +108,7 @@ function validateTopics(value) {
 }
 
 function validateImages(value) {
-  const images = parseList(value).map((item) => path.resolve(item));
+  const images = parseImagePaths(value).map((item) => path.resolve(item));
   if (images.length > 18) throw new ArgumentError('at most 18 images are supported');
   for (const image of images) {
     if (!fs.existsSync(image)) throw new ArgumentError(`image not found: ${image}`);
@@ -580,4 +594,4 @@ function sameTopics(actual, expected) {
 }
 
 
-export { normalizeText, normalizeForComparison, validateNoteId, validateTitle, validateBody, validateTopics, validateImages, validateVideo, editUrl, waitFor, waitForEditor, openEditor, readEditor, fillTitle, fillBody, addTopic, replaceTopics, replaceImages, replaceVideo, submitEdit, sameTopics, IMAGE_INPUT_SELECTOR };
+export { normalizeText, normalizeForComparison, parseImagePaths, validateNoteId, validateTitle, validateBody, validateTopics, validateImages, validateVideo, editUrl, waitFor, waitForEditor, openEditor, readEditor, fillTitle, fillBody, addTopic, replaceTopics, replaceImages, replaceVideo, submitEdit, sameTopics, IMAGE_INPUT_SELECTOR };
