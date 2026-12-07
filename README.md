@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-logo-v2-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-logo-v2.png" />
-    <img src="assets/branding/rednote-steward-logo-v2.png" alt="RedNote Steward logo" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-logo-v2-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-logo-v2.webp" />
+    <img src="assets/branding/rednote-steward-logo-v2.webp" alt="RedNote Steward logo" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -21,9 +21,9 @@ A travel photo collection, a series of finished educational videos, and an updat
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-overview-v2-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-overview-v2.png" />
-    <img src="assets/branding/rednote-steward-overview-v2.png" alt="Photos and videos enter a local account queue, are published through OpenCLI and Chrome, and are read back from the same platform note. CLI and MCP share the controller; personal data remains local." width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-overview-v2-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-overview-v2.webp" />
+    <img src="assets/branding/rednote-steward-overview-v2.webp" alt="Photos and videos enter a local account queue, are published through OpenCLI and Chrome, and are read back from the same platform note. CLI and MCP share the controller; personal data remains local." width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 

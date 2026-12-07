@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-logo-v2-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-logo-v2.png" />
-    <img src="assets/branding/rednote-steward-logo-v2.png" alt="RedNote Steward 标志" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-logo-v2-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-logo-v2.webp" />
+    <img src="assets/branding/rednote-steward-logo-v2.webp" alt="RedNote Steward 标志" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -21,9 +21,9 @@ RedNote Steward 把准备好的素材、账号配置、发布任务和平台结�
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-overview-v2-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-overview-v2.png" />
-    <img src="assets/branding/rednote-steward-overview-v2.png" alt="照片和视频进入本地账号队列，通过 OpenCLI 与 Chrome 发布，再回读同一篇平台笔记。CLI 与 MCP 共用控制器，个人数据留在本机。" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/rednote-steward-overview-v2-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/rednote-steward-overview-v2.webp" />
+    <img src="assets/branding/rednote-steward-overview-v2.webp" alt="照片和视频进入本地账号队列，通过 OpenCLI 与 Chrome 发布，再回读同一篇平台笔记。CLI 与 MCP 共用控制器，个人数据留在本机。" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 
