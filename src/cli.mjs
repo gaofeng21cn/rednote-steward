@@ -14,22 +14,43 @@ import { createBackup, previewRestore, restoreBackup } from './lib/backup.mjs';
 import { previewLegacyImport, applyLegacyImport } from './lib/migration.mjs';
 import { inspectMediaMetadata } from './lib/lineage.mjs';
 
+const REPEATABLE_OPTIONS = new Set(['keep-id', 'keep-title', 'topic']);
 function parseArgs(argv, command) {
   const positionals = [], options = {};
-  const flags = new Set(['json','help','dry-run','now','all','absent','repair','skill','mcp','skip-integrations','skip-browser-setup','status','uninstall','browser-extension','redact','prepare-only','apply','ffprobe']);
+  const flags = new Set([
+    'json','help','dry-run','now','all','absent','repair','skill','mcp','skip-integrations','skip-browser-setup',
+    'status','uninstall','browser-extension','redact','prepare-only','apply','ffprobe',
+    'force','allow-retry','allow-cover-retry','retry','no-retry','no-run',
+    'keep-untitled','no-keep-active-tasks','pause-on-breakpoint','no-pause-on-breakpoint',
+  ]);
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index];
     if (token === '--') { positionals.push(...argv.slice(index + 1)); break; }
     if (!token.startsWith('--')) { positionals.push(token); continue; }
     const separator = token.indexOf('=');
     const key = token.slice(2, separator < 0 ? undefined : separator);
-    if (separator >= 0) { options[key] = token.slice(separator + 1); continue; }
+    const assign = value => {
+      if (REPEATABLE_OPTIONS.has(key)) {
+        options[key] = [...(options[key] || []), value];
+      } else {
+        options[key] = value;
+      }
+    };
+    if (separator >= 0) { assign(token.slice(separator + 1)); continue; }
     if (flags.has(key) && !(key === 'status' && command !== 'setup') && !(key === 'ffprobe' && command === 'media-compare')) { options[key] = true; continue; }
     const next = argv[index + 1];
     if (!next || next.startsWith('--')) throw new Error(`--${key} requires a value`);
-    options[key] = next; index++;
+    assign(next); index++;
   }
   return { positionals, options };
+}
+function listValues(raw) {
+  if (raw == null) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  return items.map(value => String(value).trim()).filter(Boolean);
+}
+function listIds(raw) {
+  return listValues(raw).flatMap(value => value.split(',').map(part => part.trim()).filter(Boolean));
 }
 function integer(value, fallback, max = 10000) {
   if (value == null) return fallback;
@@ -58,26 +79,30 @@ Usage:
   xhs-ops account list
   xhs-ops account status [ALIAS]
   xhs-ops account takeover ALIAS --user-id ID --profile PROFILE --from-home DIRECTORY --reason TEXT
-  xhs-ops inventory --account ALIAS [--limit 100]
-  xhs-ops note NOTE_ID --account ALIAS [--note-type video]
+  xhs-ops inventory --account ALIAS [--limit 100] [--window background|foreground]
+  xhs-ops note NOTE_ID --account ALIAS [--note-type video] [--window background|foreground]
   xhs-ops inspect PACKAGE
-  xhs-ops ingest PACKAGE [--dry-run]
-  xhs-ops ingest-batch PACKAGE... [--batch BATCH_ID] [--dry-run]
-  xhs-ops approve TASK_ID [--authorization TEXT] [--at ISO8601|--now]
-  xhs-ops approve-batch BATCH_ID [--authorization TEXT] [--at ISO8601|--now]
+  xhs-ops ingest PACKAGE [--dry-run] [--allow-retry]
+  xhs-ops ingest-batch PACKAGE... [--batch BATCH_ID] [--dry-run] [--allow-retry]
+  xhs-ops approve TASK_ID [--authorization TEXT] [--at ISO8601|--now] [--force]
+  xhs-ops approve-batch BATCH_ID [--authorization TEXT] [--at ISO8601|--now] [--force]
+  xhs-ops repair-cover [NOTE_ID] [--package PATH | --from-task TASK_ID | --account ALIAS --note-id NOTE_ID --cover FILE] [--force] [--no-retry] [--no-run] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS]
   xhs-ops plan [--account ALIAS] [--all]
+  xhs-ops checkpoint [--account ALIAS] [--batch BATCH_ID]
   xhs-ops review [TASK_ID] [--account ALIAS] [--fingerprint HASH] [--revision REVISION]
   xhs-ops show TASK_ID
-  xhs-ops run [TASK_ID] [--dry-run]
-  xhs-ops prepare TASK_ID
-  xhs-ops run-batch BATCH_ID [--account ALIAS] [--limit N]
+  xhs-ops run [TASK_ID] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
+  xhs-ops prepare TASK_ID [--window background|foreground] [--cover-timeout SECONDS]
+  xhs-ops run-batch BATCH_ID [--account ALIAS] [--limit N] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
   xhs-ops cancel TASK_ID [--reason TEXT]
   xhs-ops supersede TASK_ID --replacement-task TASK_ID --reason TEXT
   xhs-ops pause [--account ALIAS] [--batch BATCH_ID] [--reason TEXT]
   xhs-ops resume [--account ALIAS] [--batch BATCH_ID]
-  xhs-ops reconcile TASK_ID [--note-id ID] [--absent --reason TEXT]
+  xhs-ops drafts audit --account ALIAS [--type all|video|image|article|audio] [--keep-id ID]... [--keep-title TITLE]... [--keep-recent-hours N] [--keep-untitled] [--no-keep-active-tasks] [--window background|foreground]
+  xhs-ops drafts prune --account ALIAS [--type all|video|image|article|audio] [--keep-id ID]... [--keep-title TITLE]... [--keep-recent-hours N] [--keep-untitled] [--no-keep-active-tasks] [--max-delete N] [--receipt FILE] [--apply] [--window background|foreground]
+  xhs-ops reconcile TASK_ID [--note-id ID] [--absent --reason TEXT] [--window background|foreground]
   xhs-ops handoff TASK_ID
-  xhs-ops link-existing TASK_ID --note-id NOTE_ID --reason TEXT [--cover-evidence FILE]
+  xhs-ops link-existing TASK_ID --note-id NOTE_ID --reason TEXT [--cover-evidence FILE] [--window background|foreground]
   xhs-ops cover-evidence TASK_ID --note-id NOTE_ID --platform-cover FILE --output FILE
   xhs-ops collect --account ALIAS [--limit 120]
   xhs-ops metrics-history --account ALIAS [--note-id NOTE_ID] [--limit 50]
@@ -152,52 +177,132 @@ export async function main(argv = process.argv.slice(2)) {
     else if (subcommand === 'add') result = { ok: true, account: addAccount({ alias, userId: options['user-id'], profile: options.profile, name: options.name }) };
     else if (['probe', 'discover'].includes(subcommand)) {
       const profile = requireValue(options.profile, 'account probe --profile PROFILE');
-      const response = await readAccount(profile);
+      const response = await readAccount(profile, { window: options.window });
       const identity = rowOf(response.json);
       result = { ok: response.exitCode === 0 && identity?.logged_in === true && Boolean(identity.userId), profile, identity, error: response.exitCode === 0 ? undefined : response.stderr.trim() };
     } else throw new Error(`Unknown account command: ${subcommand}`);
   } else if (command === 'doctor') {
     const report = await diagnose({ accountAlias: options.account });
     result = options.redact ? redactHealth(report) : report;
-  } else if (command === 'inventory') result = await controller.inventory(requireValue(options.account, 'inventory --account ALIAS'), integer(options.limit, 100));
-  else if (command === 'note') result = await controller.note(requireValue(options.account, 'note NOTE_ID --account ALIAS'), requireValue(positionals[0], 'note NOTE_ID --account ALIAS'), options['note-type'] || 'normal');
+  } else if (command === 'inventory') result = await controller.inventory(requireValue(options.account, 'inventory --account ALIAS'), integer(options.limit, 100), { window: options.window });
+  else if (command === 'note') result = await controller.note(requireValue(options.account, 'note NOTE_ID --account ALIAS'), requireValue(positionals[0], 'note NOTE_ID --account ALIAS'), options['note-type'] || 'normal', { window: options.window });
   else if (command === 'inspect') result = { ok: true, package: await inspectPackage(requireValue(positionals[0], 'inspect PACKAGE')) };
-  else if (command === 'ingest') result = await controller.ingest(requireValue(positionals[0], 'ingest PACKAGE'), { dryRun: Boolean(options['dry-run']), batchId: options.batch });
+  else if (command === 'ingest') result = await controller.ingest(requireValue(positionals[0], 'ingest PACKAGE'), { dryRun: Boolean(options['dry-run']), batchId: options.batch, allowCoverRetry: Boolean(options['allow-retry'] || options['allow-cover-retry']) });
   else if (command === 'ingest-batch') {
     if (!positionals.length) throw new Error('Usage: xhs-ops ingest-batch PACKAGE...');
-    result = await controller.ingestBatch(positionals, { batchId: options.batch, dryRun: Boolean(options['dry-run']) });
+    result = await controller.ingestBatch(positionals, { batchId: options.batch, dryRun: Boolean(options['dry-run']), allowCoverRetry: Boolean(options['allow-retry'] || options['allow-cover-retry']) });
   }
-  else if (['approve', 'authorize'].includes(command)) result = controller.approve(requireValue(positionals[0], 'approve TASK_ID'), { at: options.now ? new Date().toISOString() : options.at, authorization: options.authorization, fingerprint: options.fingerprint, revision: options.revision });
-  else if (command === 'approve-batch') result = controller.approveBatch(requireValue(positionals[0], 'approve-batch BATCH_ID'), { at: options.now ? new Date().toISOString() : options.at, authorization: options.authorization });
+  else if (['approve', 'authorize'].includes(command)) result = controller.approve(requireValue(positionals[0], 'approve TASK_ID'), { at: options.now ? new Date().toISOString() : options.at, authorization: options.authorization, fingerprint: options.fingerprint, revision: options.revision, force: Boolean(options.force) });
+  else if (command === 'approve-batch') result = controller.approveBatch(requireValue(positionals[0], 'approve-batch BATCH_ID'), { at: options.now ? new Date().toISOString() : options.at, authorization: options.authorization, force: Boolean(options.force) });
+  else if (command === 'repair-cover') {
+    if (options.video || options.images || options.image) {
+      throw new Error('repair-cover is cover-only and never accepts video or images');
+    }
+    const topics = options.topic != null ? listValues(options.topic) : null;
+    result = await controller.repairCover({
+      packagePath: options.package || null,
+      fromTask: options['from-task'] || null,
+      account: options.account || null,
+      noteId: options['note-id'] || positionals[0] || null,
+      cover: options.cover || null,
+      title: options.title ?? null,
+      body: options.body ?? null,
+      topics,
+      declarations: await jsonOption(options.declarations, '--declarations', null),
+      batchId: options.batch || null,
+      force: Boolean(options.force),
+      allowRetry: options['no-retry'] ? false : true,
+      dryRun: Boolean(options['dry-run']),
+      run: !options['no-run'],
+      window: options.window,
+      coverTimeout: options['cover-timeout'],
+    });
+  }
   else if (command === 'plan') result = controller.plan({ account: options.account, batchId: options.batch, all: Boolean(options.all) });
+  else if (command === 'checkpoint') result = controller.checkpoint({ account: options.account || null, batchId: options.batch || null });
   else if (command === 'review') result = await controller.review({ taskId: positionals[0], account: options.account, fingerprint: options.fingerprint, revision: options.revision });
   else if (command === 'show') result = controller.show(requireValue(positionals[0], 'show TASK_ID'));
-  else if (command === 'run') result = await controller.execute(positionals[0], { dryRun: Boolean(options['dry-run']), account: options.account, batchId: options.batch });
-  else if (command === 'prepare') result = await controller.prepare(requireValue(positionals[0], 'prepare TASK_ID'));
+  else if (command === 'run') result = await controller.execute(positionals[0], {
+    dryRun: Boolean(options['dry-run']),
+    account: options.account,
+    batchId: options.batch,
+    window: options.window,
+    coverTimeout: options['cover-timeout'],
+    pauseOnBreakpoint: !options['no-pause-on-breakpoint'],
+  });
+  else if (command === 'prepare') result = await controller.prepare(requireValue(positionals[0], 'prepare TASK_ID'), {
+    window: options.window,
+    coverTimeout: options['cover-timeout'],
+  });
   else if (command === 'worker-run') {
     const id = requireValue(positionals[0], 'worker-run TASK_ID');
     try {
-      result = options['prepare-only'] ? await controller.prepare(id) : await controller.execute(id);
+      result = options['prepare-only']
+        ? await controller.prepare(id, { window: options.window, coverTimeout: options['cover-timeout'] })
+        : await controller.execute(id, { window: options.window, coverTimeout: options['cover-timeout'], pauseOnBreakpoint: !options['no-pause-on-breakpoint'] });
       controller.recordWorkerLaunch(id, { pid: process.pid, log: options.log, status: result.ok ? 'finished' : 'failed', error: result.error });
     } catch (error) {
       controller.recordWorkerLaunch(id, { pid: process.pid, log: options.log, status: 'failed', error: error.message });
       throw error;
     }
   }
-  else if (command === 'run-batch') result = await controller.executeBatch({ account: options.account, batchId: positionals[0], limit: integer(options.limit, 10, 1000) });
+  else if (command === 'run-batch') result = await controller.executeBatch({
+    account: options.account,
+    batchId: positionals[0] || options.batch,
+    limit: integer(options.limit, 10, 1000),
+    window: options.window,
+    coverTimeout: options['cover-timeout'],
+    pauseOnBreakpoint: !options['no-pause-on-breakpoint'],
+  });
   else if (command === 'worker-batch') {
-    result = await controller.executeBatch({ account: options.account, batchId: options.batch, limit: integer(options.limit, 10, 1000) });
+    result = await controller.executeBatch({
+      account: options.account,
+      batchId: options.batch,
+      limit: integer(options.limit, 10, 1000),
+      window: options.window,
+      coverTimeout: options['cover-timeout'],
+      pauseOnBreakpoint: !options['no-pause-on-breakpoint'],
+    });
     for (const item of result.results || []) if (item.taskId) controller.recordWorkerLaunch(item.taskId,
       { pid: process.pid, log: options.log, status: item.ok ? 'finished' : 'failed', error: item.error });
   }
   else if (command === 'cancel') result = controller.cancel(requireValue(positionals[0], 'cancel TASK_ID'), { reason: options.reason });
   else if (command === 'pause') result = controller.pause({ account: options.account, batchId: options.batch, reason: options.reason });
   else if (command === 'resume') result = controller.resume({ account: options.account, batchId: options.batch });
-  else if (['reconcile', 'recover'].includes(command)) result = await controller.reconcile(requireValue(positionals[0], 'reconcile TASK_ID'), { noteId: options['note-id'], absent: Boolean(options.absent), reason: options.reason });
+  else if (command === 'drafts') {
+    const [subcommand = 'audit'] = positionals;
+    const keepRecentHours = options['keep-recent-hours'] != null ? Number(options['keep-recent-hours']) : null;
+    if (keepRecentHours != null && (!Number.isFinite(keepRecentHours) || keepRecentHours < 0)) {
+      throw new Error('--keep-recent-hours must be a non-negative number');
+    }
+    const baseOpts = {
+      account: requireValue(options.account, `drafts ${subcommand} --account ALIAS`),
+      type: options.type || 'all',
+      keepIds: listIds(options['keep-id']),
+      keepTitles: listValues(options['keep-title']),
+      keepActiveTasks: !options['no-keep-active-tasks'],
+      keepUntitled: Boolean(options['keep-untitled']),
+      keepRecentHours,
+      window: options.window,
+    };
+    if (subcommand === 'audit') {
+      result = await controller.draftsAudit(baseOpts);
+    } else if (subcommand === 'prune') {
+      result = await controller.draftsPrune({
+        ...baseOpts,
+        maxDelete: integer(options['max-delete'], 200, 1000),
+        apply: Boolean(options.apply),
+        receiptPath: options.receipt || null,
+      });
+    } else {
+      throw new Error(`Unknown drafts command: ${subcommand}`);
+    }
+  }
+  else if (['reconcile', 'recover'].includes(command)) result = await controller.reconcile(requireValue(positionals[0], 'reconcile TASK_ID'), { noteId: options['note-id'], absent: Boolean(options.absent), reason: options.reason, window: options.window });
   else if (command === 'handoff') result = controller.handoff(requireValue(positionals[0], 'handoff TASK_ID'));
   else if (command === 'link-existing') result = await controller.linkExisting(requireValue(positionals[0], 'link-existing TASK_ID'), {
     noteId: requireValue(options['note-id'], 'link-existing TASK_ID --note-id NOTE_ID'),
-    reason: options.reason, coverEvidence: options['cover-evidence'],
+    reason: options.reason, coverEvidence: options['cover-evidence'], window: options.window,
   });
   else if (command === 'cover-evidence') {
     result = await controller.coverEvidence(requireValue(positionals[0], 'cover-evidence TASK_ID'), {
@@ -211,12 +316,12 @@ export async function main(argv = process.argv.slice(2)) {
   else if (command === 'supersede') result = await controller.supersede(requireValue(positionals[0], 'supersede TASK_ID'), {
     replacementId: requireValue(options['replacement-task'], 'supersede --replacement-task TASK_ID'), reason: requireValue(options.reason, 'supersede --reason TEXT'),
   });
-  else if (['collect', 'audit'].includes(command)) result = await controller.collect(requireValue(options.account, `${command} --account ALIAS`), integer(options.limit, 120), { audit: command === 'audit' });
+  else if (['collect', 'audit'].includes(command)) result = await controller.collect(requireValue(options.account, `${command} --account ALIAS`), integer(options.limit, 120), { audit: command === 'audit', window: options.window });
   else if (command === 'metrics-history') result = controller.metricsHistory({ account: requireValue(options.account, 'metrics-history --account ALIAS'), noteId: options['note-id'], limit: integer(options.limit, 50) });
   else if (command === 'catalog') {
     const [subcommand = 'list', id] = positionals;
     if (subcommand === 'list') result = controller.catalog({ account: options.account, seriesId: options.series, contentType: options['content-type'], status: options.status, limit: integer(options.limit, 100) });
-    else if (subcommand === 'sync') result = await controller.catalogSync(requireValue(options.account, 'catalog sync --account ALIAS'), { limit: integer(options.limit, 100) });
+    else if (subcommand === 'sync') result = await controller.catalogSync(requireValue(options.account, 'catalog sync --account ALIAS'), { limit: integer(options.limit, 100), window: options.window });
     else if (subcommand === 'receipts') result = controller.catalogReceipts({ account: requireValue(options.account, 'catalog receipts --account ALIAS'), limit: integer(options.limit, 100) });
     else if (subcommand === 'set') {
       const changes = {};

@@ -94,43 +94,57 @@ cli({
 
     await page.goto(MANAGER_URL);
     await page.wait({ time: 2 });
-    const currentUrl = String(await page.evaluate('location.href'));
-    if (/login|passport/i.test(currentUrl)) throw new AuthRequiredError('creator.xiaohongshu.com');
-    const advertisedTotal = await page.evaluate(inventoryTotalScript());
-    const total = Number.isSafeInteger(advertisedTotal) && advertisedTotal >= 0
-      ? advertisedTotal
-      : null;
+    const checkEmpty = async () => Boolean(await page.evaluate(`(() => {
+      const elements = Array.from(document.querySelectorAll('[class*="empty"]'));
+      return elements.some(element => element.offsetParent !== null &&
+        /暂无笔记|还没有.*笔记|没有发布.*笔记/.test(element.innerText || ''));
+    })()`));
+    const readShellAndNotes = async () => {
+      const currentUrl = String(await page.evaluate('location.href'));
+      if (/login|passport/i.test(currentUrl)) throw new AuthRequiredError('creator.xiaohongshu.com');
+      const advertisedTotal = await page.evaluate(inventoryTotalScript());
+      let total = Number.isSafeInteger(advertisedTotal) && advertisedTotal >= 0
+        ? advertisedTotal
+        : null;
 
-    const notes = new Map();
-    let stagnantRounds = 0;
-    for (let round = 0; round < 160 && notes.size < limit; round += 1) {
-      const batch = await page.evaluate(extractCardsScript());
-      if (!Array.isArray(batch)) {
-        throw new CommandExecutionError('Creator note manager returned an unexpected card list');
+      const notes = new Map();
+      let stagnantRounds = 0;
+      for (let round = 0; round < 160 && notes.size < limit; round += 1) {
+        const batch = await page.evaluate(extractCardsScript());
+        if (!Array.isArray(batch)) {
+          throw new CommandExecutionError('Creator note manager returned an unexpected card list');
+        }
+        const previousSize = notes.size;
+        for (const note of batch) {
+          if (!notes.has(note.id)) notes.set(note.id, note);
+          if (notes.size >= limit) break;
+        }
+
+        if (notes.size > previousSize) stagnantRounds = 0;
+        else stagnantRounds += 1;
+        if (stagnantRounds >= 4) break;
+        if (total != null && notes.size >= total) break;
+
+        const scroll = await page.evaluate(scrollManagerScript());
+        // A missing scroll container bounds the read, but does not prove total.
+        if (!scroll?.found) break;
+        await page.wait({ time: 1.1 });
       }
-      const previousSize = notes.size;
-      for (const note of batch) {
-        if (!notes.has(note.id)) notes.set(note.id, note);
-        if (notes.size >= limit) break;
+      const empty = notes.size === 0 ? await checkEmpty() : false;
+      return { total, notes, empty };
+    };
+
+    let { total, notes, empty } = await readShellAndNotes();
+    // Creator note-manager can render its shell before the note list or total arrives.
+    if (notes.size === 0 && total === null && !empty) {
+      const deadline = Date.now() + 40_000;
+      while (Date.now() < deadline && notes.size === 0 && total === null && !empty) {
+        await page.wait({ time: 0.5 });
+        ({ total, notes, empty } = await readShellAndNotes());
       }
-
-      if (notes.size > previousSize) stagnantRounds = 0;
-      else stagnantRounds += 1;
-      if (stagnantRounds >= 4) break;
-      if (total != null && notes.size >= total) break;
-
-      const scroll = await page.evaluate(scrollManagerScript());
-      // A missing scroll container bounds the read, but does not prove total.
-      if (!scroll?.found) break;
-      await page.wait({ time: 1.1 });
     }
 
     if (notes.size === 0) {
-      const empty = await page.evaluate(`(() => {
-        const elements = Array.from(document.querySelectorAll('[class*="empty"]'));
-        return elements.some(element => element.offsetParent !== null &&
-          /暂无笔记|还没有.*笔记|没有发布.*笔记/.test(element.innerText || ''));
-      })()`);
       if (empty && (total === 0 || total === null)) {
         return kwargs['include-meta']
           ? { notes: [], total: 0, returned: 0, complete: true, truncated: false, requestedLimit: limit }

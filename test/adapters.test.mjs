@@ -730,7 +730,7 @@ test('custom cover timeout is configurable and invalid values fail before browse
   const option = command.args.find(arg => arg.name === 'cover-timeout');
   assert.equal(option.default, 120);
   const f = await stagedEditFixture(t);
-  await assert.rejects(f.run({ 'cover-timeout': 5 }), /cover-timeout must be between 10 and 600 seconds/);
+  await assert.rejects(f.run({ 'cover-timeout': 5 }), /cover-timeout must be between 10 and 900 seconds/);
   assert.equal(f.observed.opens.length, 0);
   assert.equal(f.observed.videoUploads, 0);
   assert.equal(f.observed.coverUploads, 0);
@@ -827,4 +827,182 @@ for (const throwAtSubmit of [1, 2]) {
 test('image path parsing accepts JSON arrays and preserves comma-delimited compatibility', () => {
   assert.deepEqual(parseImagePaths(JSON.stringify(['/tmp/one,two.jpg', '/tmp/three.jpg'])), ['/tmp/one,two.jpg', '/tmp/three.jpg']);
   assert.deepEqual(parseImagePaths('/tmp/one.jpg,/tmp/two.jpg'), ['/tmp/one.jpg', '/tmp/two.jpg']);
+});
+
+function createPublishCoverPage({ revertAfterReapply = false, quotaToast = '' } = {}) {
+  const events = [];
+  let previewUrl = 'https://example.invalid/default-frame.jpg';
+  let dialogOpen = false;
+  let coverConfirmCount = 0;
+
+  const page = {
+    goto: async () => {},
+    wait: async () => {},
+    hover: async () => { events.push('coverHover'); },
+    click: async selector => {
+      events.push(`coverClick:${selector}`);
+      if (selector === '[data-steward-cover-confirm="true"]') {
+        coverConfirmCount++;
+        dialogOpen = false;
+        previewUrl = `https://example.invalid/custom-cover-${coverConfirmCount}.jpg`;
+      }
+    },
+    setFileInput: async (_files, selector) => {
+      if (selector.includes('video')) events.push('videoUpload');
+      else events.push('coverUpload');
+    },
+    fillText: async (selector, text) => {
+      events.push(selector.includes('标题') ? 'fillTitle' : 'fillBody');
+      return { filled: true, verified: true, actual: text };
+    },
+    evaluate: async source => {
+      if (source === 'location.href') return 'https://creator.xiaohongshu.com/publish/publish';
+      if (source.startsWith('Boolean(document.querySelector(')) return true;
+      if (source.includes('composerReady')) return { pending: false, errors: [], videoPresent: true, composerReady: true, imageCount: 0 };
+      if (source.includes("return title ? 'ready' : ''")) return 'ready';
+      if (source.includes("return editor ? 'found' : ''")) return 'found';
+      if (source.includes('mediaType') && source.includes('tiptap-topic')) {
+        if (revertAfterReapply && coverConfirmCount >= 2) {
+          previewUrl = 'https://example.invalid/default-frame.jpg';
+        }
+        return {
+          url: 'https://creator.xiaohongshu.com/publish/publish',
+          title: 'Video title',
+          body: 'Video body',
+          topics: [],
+          imageCount: 0,
+          videoPresent: true,
+          mediaType: 'video',
+          cover: { url: previewUrl },
+        };
+      }
+      if (source.includes('const preview = document.querySelector')) {
+        return previewUrl;
+      }
+      if (source.includes('[data-steward-cover-preview]')) return '[data-steward-cover-preview="true"]';
+      if (source.includes('const entries = Array.from')) return { count: 1, visible: [true] };
+      if (source.includes('cover-edit-entry-text')) { dialogOpen = true; return { clicked: true, target: 'cover-edit-entry' }; }
+      if (source.includes('uploaded-thumbnail-img')) {
+        return {
+          filename: 'cover.png',
+          hasThumbnail: true,
+          editorMode: 'legacy',
+          thumbnailSource: 'blob:thumb',
+          fileSelectionEvidence: 'file-input',
+          thumbnailSelected: true,
+          confirmationClicked: true,
+        };
+      }
+      if (source.includes('findVisibleCoverDialogs') && !source.includes('上传封面') && !source.includes('setAttribute')) return dialogOpen;
+      if (source.includes('上传封面')) return { ready: true, switched: false };
+      if (source.includes("setAttribute('data-rednote-cover-input'")) return 'input[data-rednote-cover-input="true"]';
+      if (source.includes('Array.from(dialog?.querySelectorAll')) return [];
+      if (source.includes('isVis(dialog)')) return dialogOpen;
+      if (source.includes('activeElement.blur()')) {
+        events.push('blur');
+        if (revertAfterReapply) previewUrl = 'https://example.invalid/default-frame.jpg';
+        return;
+      }
+      if (source.includes('_onPublish')) {
+        events.push('submit');
+        return { invoked: true, via: 'button' };
+      }
+      if (source.includes('publishSuccess')) {
+        return quotaToast
+          ? { ok: false, href: 'https://creator.xiaohongshu.com/publish/publish', quotaToast, verifyToast: '' }
+          : { ok: true };
+      }
+      return null;
+    },
+  };
+  return { page, events };
+}
+
+test('publishNote fills copy before applying custom cover and surfaces -14000 quota immediately', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-pub-order-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const video = path.join(dir, 'clip.mp4');
+  const cover = path.join(dir, 'cover.png');
+  await fs.writeFile(video, 'synthetic video');
+  await fs.writeFile(cover, 'synthetic image');
+
+  const okFixture = createPublishCoverPage();
+  const [res] = await publishNote(okFixture.page, { title: 'Video title', content: 'Video body', video, cover, topics: '' });
+  assert.equal(res.status, 'submitted');
+  assert.ok(okFixture.events.indexOf('fillBody') < okFixture.events.indexOf('coverUpload'));
+  assert.ok(okFixture.events.indexOf('coverClick:[data-steward-cover-confirm="true"]') < okFixture.events.indexOf('blur'));
+  assert.ok(okFixture.events.indexOf('blur') < okFixture.events.indexOf('submit'));
+
+  const quotaFixture = createPublishCoverPage({ quotaToast: '今日发布数达到上限 (-14000)' });
+  await assert.rejects(
+    publishNote(quotaFixture.page, { title: 'Video title', content: 'Video body', video, cover, topics: '' }),
+    error => error.code === 'daily_quota_exceeded',
+  );
+});
+
+test('publishNote aborts before submit when custom cover reverts after settle', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-pub-drift-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const video = path.join(dir, 'clip.mp4');
+  const cover = path.join(dir, 'cover.png');
+  await fs.writeFile(video, 'synthetic video');
+  await fs.writeFile(cover, 'synthetic image');
+
+  const driftFixture = createPublishCoverPage({ revertAfterReapply: true });
+  await assert.rejects(
+    publishNote(driftFixture.page, { title: 'Video title', content: 'Video body', video, cover, topics: '' }),
+    /reverted before publish submission/,
+  );
+  assert.equal(driftFixture.events.includes('submit'), false);
+});
+
+test('submitEdit immediately classifies -14000 quota and verification toasts', async () => {
+  for (const [toastText, expectedCode] of [
+    ['今日发布数达到上限 (-14000)', 'daily_quota_exceeded'],
+    ['请先完成安全验证', 'verification_required'],
+  ]) {
+    let call = 0;
+    const host = { offsetParent: {}, getBoundingClientRect: () => ({ width: 100, height: 30 }), _onPublish() {} };
+    const toast = {
+      innerText: toastText,
+      style: { display: 'block', visibility: 'visible', opacity: '1' },
+      getBoundingClientRect: () => ({ width: 120, height: 32 }),
+    };
+    const page = {
+      wait: async () => {},
+      evaluate: async source => {
+        call++;
+        if (call === 1) {
+          return evaluate(source, { document: { querySelectorAll: () => [host] } });
+        }
+        return evaluate(source, {
+          location: { href: 'https://creator.xiaohongshu.com/publish/update?id=000000000000000000000001' },
+          document: { querySelectorAll: () => [toast], body: { innerText: '' } },
+          getComputedStyle: el => el.style,
+        });
+      },
+    };
+    await assert.rejects(submitEdit(page), error => error.code === expectedCode);
+  }
+});
+
+test('inventory waits through delayed shell render before returning loaded notes', async () => {
+  const command = getRegistry().get('xiaohongshu/inventory');
+  const delayedNote = { id: 'c'.repeat(24), title: 'Delayed Note', date: '2026-12-08 10:00', cover: '', status: 'unknown' };
+  const answers = [
+    'https://creator.xiaohongshu.com/new/note-manager',
+    null, [], { found: false }, false,
+    'https://creator.xiaohongshu.com/new/note-manager',
+    1, [delayedNote],
+  ];
+  const waitTimes = [];
+  const page = {
+    goto: async () => {},
+    wait: async opts => { waitTimes.push(opts?.time); },
+    evaluate: async () => answers.shift(),
+  };
+  const result = await command.func(page, { limit: 30 });
+  assert.deepEqual(waitTimes, [2, 0.5]);
+  assert.equal(result.length, 1);
+  assert.equal(result[0].id, delayedNote.id);
 });

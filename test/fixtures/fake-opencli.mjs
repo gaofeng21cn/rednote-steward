@@ -32,10 +32,44 @@ else if (command === 'steward-read-note') {
     return { ...note, coverContent: { sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length } };
   }));
 }
+else if (command === 'drafts') {
+  const draftType = args.includes('--type') ? option('--type') : 'image';
+  const rows = (state.drafts || []).filter(d => !draftType || d.type === draftType);
+  output(rows);
+}
+else if (command === 'draft-delete') {
+  const id = args[2];
+  const draftType = args.includes('--type') ? option('--type') : 'image';
+  const drafts = state.drafts || [];
+  const target = drafts.find(d => String(d.id) === String(id) && (!draftType || d.type === draftType));
+  if (!target) {
+    process.stderr.write(`Draft ${id} not found\n`);
+    process.exit(1);
+  }
+  if (!args.includes('--execute')) {
+    output([{ status: 'dry-run', id: target.id, type: target.type }]);
+    process.exit(0);
+  }
+  state.drafts = drafts.filter(d => !(String(d.id) === String(id) && (!draftType || d.type === draftType)));
+  save();
+  output([{ status: 'deleted', deleted: true, id: target.id, type: target.type }]);
+}
 else if (command === 'creator-notes-summary') output([{ id: '000000000000000000000001', title: 'Example', views: 500, collects: 2, comments: 7 }]);
 else if (['steward-publish','edit-note'].includes(command)) {
   if (process.env.FAKE_MODE === 'typed-error') {
     output({ error: { code: 'selector_drift', message: 'Synthetic publish control changed' } });
+    process.exit(1);
+  }
+  if (process.env.FAKE_MODE === 'daily-quota') {
+    output({ error: { code: 'daily_quota_exceeded', message: '今日发布数达到上限 (-14000)' } });
+    process.exit(1);
+  }
+  if (process.env.FAKE_MODE === 'captcha') {
+    output({ error: { code: 'verification_required', message: '安全验证 captcha required' } });
+    process.exit(1);
+  }
+  if (process.env.FAKE_MODE === 'cover-preview-mismatch') {
+    output({ error: { code: 'cover_preview_mismatch', message: 'The selected cover preview differs from the approved image (SSIM 0.86)' } });
     process.exit(1);
   }
   if (process.env.XHS_OPS_PROGRESS === '1') process.stderr.write('@@REDNOTE_PROGRESS@@{"phase":"prepared","detail":{"mediaReady":true}}\n');

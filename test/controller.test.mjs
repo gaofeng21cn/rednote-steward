@@ -650,3 +650,160 @@ test('supersession rejects a changed platform note or an unverified successor', 
   const unavailable = await command(['supersede', old, '--replacement-task', other.id, '--reason', 'Unverified successor'], f.env);
   assert.notEqual(unavailable.code, 0); assert.match(unavailable.stderr, /verified replacement/);
 });
+
+test('repair-cover retries idempotently on same note_id without fingerprint deadlock and rejects video/images', async t => {
+  const f = await fixture(t);
+  const noteId = '00000000000000000000000b';
+  const original = {
+    noteId,
+    title: 'Original title',
+    body: 'Original caption',
+    topics: [{ id: 't1', name: '城市漫步' }],
+    imageCount: 0,
+    mediaType: 'video',
+    videoPresent: true,
+    video: { src: 'https://example.invalid/source.mp4', duration: 30.5 },
+    cover: { url: 'https://example.invalid/default-cover.jpg' },
+    verification: { title: true, body: true, nativeTopics: true, imageCount: true },
+  };
+  await fs.writeFile(f.env.FAKE_OPENCLI_STATE, JSON.stringify({ notes: [original], writes: 0 }));
+  const pkgDir = await f.content('Cover repair', {
+    kind: 'edit',
+    sourceNoteId: noteId,
+    title: 'Original title',
+    body: 'Original caption',
+    topics: ['城市漫步'],
+    images: [],
+    cover: 'image.png',
+  });
+
+  // Fail once before submission due to cover_preview_mismatch -> needs_review
+  const first = await command(['repair-cover', '--package', pkgDir], { ...f.env, FAKE_MODE: 'cover-preview-mismatch' });
+  assert.equal(first.code, 1);
+  assert.equal(first.json.state, 'needs_review');
+  assert.equal(first.json.errorCode, 'cover_preview_mismatch');
+  assert.equal((await platform(f.env)).writes, 0);
+
+  // Idempotent retry on identical fingerprint supersedes stuck task and succeeds cleanly
+  const second = await command(['repair-cover', '--package', pkgDir], f.env);
+  assert.equal(second.code, 0, second.stderr);
+  assert.equal(second.json.state, 'verified');
+  assert.equal(second.json.noteId, noteId);
+  assert.equal((await command(['show', first.json.taskId], f.env)).json.task.state, 'superseded');
+
+  // Re-running repair-cover even after verified is still idempotent and not deadlocked
+  const third = await command(['repair-cover', '--package', pkgDir], f.env);
+  assert.equal(third.code, 0, third.stderr);
+  assert.equal(third.json.state, 'verified');
+  assert.equal((await command(['show', second.json.taskId], f.env)).json.task.state, 'superseded');
+
+  // Live-note builder from --note-id + --cover without local manifest
+  const extraCover = path.join(f.root, 'extra-cover.png');
+  await fs.writeFile(extraCover, png);
+  const liveBuilt = await command(['repair-cover', '--account', 'demo', '--note-id', noteId, '--cover', extraCover, '--force'], f.env);
+  assert.equal(liveBuilt.code, 0, liveBuilt.stderr);
+  assert.equal(liveBuilt.json.state, 'verified');
+
+  // Reject video/images flags strictly
+  const badVideo = await command(['repair-cover', '--package', pkgDir, '--video', '/tmp/v.mp4'], f.env);
+  assert.notEqual(badVideo.code, 0);
+  assert.match(badVideo.stderr, /never accepts video or images/);
+});
+
+test('approve permits cover-only mismatch retry without --force while keeping publish safety strict', async t => {
+  const f = await videoEdit(t, { coverOnly: true });
+  const failedCover = await command(['run', f.id], { ...f.env, FAKE_MODE: 'cover-preview-mismatch' });
+  assert.equal(failedCover.json.state, 'needs_review');
+  const retried = await command(['approve', f.id, '--authorization', 'Retry failed cover'], f.env);
+  assert.equal(retried.code, 0, retried.stderr);
+  assert.equal(retried.json.state, 'queued');
+
+  const pub = await f.queued('Strict publish');
+  await command(['run', pub.id], { ...f.env, FAKE_MODE: 'unknown' });
+  assert.equal((await command(['show', pub.id], f.env)).json.task.state, 'needs_review');
+  const blocked = await command(['approve', pub.id, '--authorization', 'Attempt skip'], f.env);
+  assert.notEqual(blocked.code, 0);
+  assert.match(blocked.stderr, /reconcile the attempt or pass force/);
+});
+
+test('drafts audit and prune honor active-task and explicit whitelists and write 0o600 receipt', async t => {
+  const f = await fixture(t);
+  await f.queued('Active Task Title');
+  const done = await f.queued('Published Title');
+  await command(['run', done.id], f.env);
+
+  await fs.writeFile(f.env.FAKE_OPENCLI_STATE, JSON.stringify({
+    notes: [],
+    writes: 1,
+    drafts: [
+      { id: 's:keep_by_active', type: 'video', title: 'Active Task Title', updated_at: '2026-12-01T00:00:00Z' },
+      { id: 's:keep_by_flag', type: 'video', title: 'Keep Me ID', updated_at: '2026-12-01T00:00:00Z' },
+      { id: 's:keep_by_title', type: 'video', title: 'Keep By Flag Title', updated_at: '2026-12-01T00:00:00Z' },
+      { id: 's:stale_published', type: 'video', title: 'Published Title', updated_at: '2026-12-01T00:00:00Z' },
+      { id: 's:stale_untitled', type: 'video', title: '(untitled)', updated_at: '2026-12-01T00:00:00Z' },
+    ],
+  }));
+
+  const audit = await command([
+    'drafts', 'audit', '--account', 'demo', '--type', 'video',
+    '--keep-id', 's:keep_by_flag', '--keep-title', 'Keep By Flag Title',
+  ], f.env);
+  assert.equal(audit.code, 0, audit.stderr);
+  assert.equal(audit.json.keepCount, 3);
+  assert.equal(audit.json.pruneCandidateCount, 2);
+
+  // Dry-run prune leaves all 5 drafts untouched
+  const preview = await command([
+    'drafts', 'prune', '--account', 'demo', '--type', 'video',
+    '--keep-id', 's:keep_by_flag', '--keep-title', 'Keep By Flag Title',
+  ], f.env);
+  assert.equal(preview.code, 0, preview.stderr);
+  assert.equal(preview.json.dryRun, true);
+  assert.equal(preview.json.wouldDeleteCount, 2);
+  assert.equal((await platform(f.env)).drafts.length, 5);
+
+  // Missing explicit keep-id refuses to prune with --apply
+  const missingKeep = await command([
+    'drafts', 'prune', '--account', 'demo', '--type', 'video', '--keep-id', 's:does_not_exist', '--apply',
+  ], f.env);
+  assert.notEqual(missingKeep.code, 0);
+  assert.match(missingKeep.stderr, /whitelisted draft IDs were not found/);
+  assert.equal((await platform(f.env)).drafts.length, 5);
+
+  // --apply removes only non-whitelisted drafts and writes 0o600 receipt
+  const applied = await command([
+    'drafts', 'prune', '--account', 'demo', '--type', 'video',
+    '--keep-id', 's:keep_by_flag', '--keep-title', 'Keep By Flag Title', '--apply',
+  ], f.env);
+  assert.equal(applied.code, 0, applied.stderr);
+  assert.equal(applied.json.deletedCount, 2);
+  assert.equal(applied.json.keptVerified, true);
+  const st = await fs.stat(applied.json.receiptPath);
+  assert.equal(st.mode & 0o777, 0o600);
+  assert.equal((await platform(f.env)).drafts.length, 3);
+});
+
+test('executeBatch stops immediately and auto-pauses queue on -14000 quota and captcha breakpoints', async t => {
+  for (const [mode, expectedKind] of [['daily-quota', 'daily_quota_exceeded'], ['captcha', 'verification_required']]) {
+    const f = await fixture(t);
+    const first = await f.queued('Batch item 1');
+    const second = await f.queued('Batch item 2');
+
+    const batch = await command(['run-batch', '--account', 'demo', '--limit', '5'], { ...f.env, FAKE_MODE: mode });
+    assert.equal(batch.code, 1);
+    assert.equal(batch.json.results.length, 1);
+    assert.equal(batch.json.stoppedByBreakpoint.kind, expectedKind);
+    assert.equal(batch.json.results[0].queuePaused, true);
+
+    assert.equal((await command(['show', first.id], f.env)).json.task.state, 'needs_review');
+    assert.equal((await command(['show', second.id], f.env)).json.task.state, 'paused');
+
+    const cp = await command(['checkpoint', '--account', 'demo'], f.env);
+    assert.equal(cp.code, 0, cp.stderr);
+    assert.equal(cp.json.paused, true);
+    assert.equal(cp.json.executableNow, 0);
+    assert.equal(cp.json.blockers.length, 1);
+    assert.equal(cp.json.latestBreakpoint.kind, expectedKind);
+    assert.ok(cp.json.nextActions.length >= 1);
+  }
+});

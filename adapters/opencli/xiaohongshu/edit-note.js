@@ -63,8 +63,8 @@ cli({
       throw new CommandExecutionError('upload-timeout must be between 10 and 3600 seconds');
     }
     const coverTimeoutSeconds = Number(kwargs['cover-timeout'] ?? process.env.XHS_OPS_COVER_TIMEOUT ?? 120);
-    if (!Number.isInteger(coverTimeoutSeconds) || coverTimeoutSeconds < 10 || coverTimeoutSeconds > 600) {
-      throw new CommandExecutionError('cover-timeout must be between 10 and 600 seconds');
+    if (!Number.isInteger(coverTimeoutSeconds) || coverTimeoutSeconds < 10 || coverTimeoutSeconds > 900) {
+      throw new CommandExecutionError('cover-timeout must be between 10 and 900 seconds');
     }
 
     const editsVideo = Boolean(video) || cover.length > 0;
@@ -94,6 +94,15 @@ cli({
     const replacement = video ? await replaceVideo(page, video, timeoutSeconds * 1000) : null;
     let coverSelection = null;
     const savedVideoSource = videoSourceIdentity(before.video?.src);
+    const applyCoverForEdit = async () => {
+      try {
+        return await applyCover(page, cover[0], { previewTimeoutMs: coverTimeoutSeconds * 1000, verifyPreview: true });
+      } catch (error) {
+        if (error?.code !== 'cover_preview_mismatch') throw error;
+        console.error(`Cover stage: preview mismatch detected (${error.message}); retrying custom cover once`);
+        return await applyCover(page, cover[0], { previewTimeoutMs: coverTimeoutSeconds * 1000, verifyPreview: true });
+      }
+    };
     if (cover.length && !video) {
       if (!savedVideoSource) throw new CommandExecutionError('The saved video source must be readable before changing its cover');
       const preCoverSource = videoSourceIdentity(before.cover?.url) ? before.cover.url : null;
@@ -104,7 +113,7 @@ cli({
         );
       }
       coverSelection = {
-        ...(await applyCover(page, cover[0], { previewTimeoutMs: coverTimeoutSeconds * 1000 })),
+        ...(await applyCoverForEdit()),
         preCoverSource,
       };
     }
@@ -113,13 +122,24 @@ cli({
     await replaceImages(page, images);
     const declarations = await applyDeclarations(page, desiredDeclarations);
 
-    const prepared = await readEditor(page);
+    let prepared = await readEditor(page);
+    if (video && prepared && (normalizeForComparison(prepared.body) !== normalizeForComparison(content)
+      || !sameTopics(prepared.topics, topics))) {
+      await fillBody(page, content);
+      await replaceTopics(page, topics);
+      await page.wait({ time: 0.4 });
+      prepared = await readEditor(page);
+    }
     if (!prepared) throw new CommandExecutionError('Could not verify the edited fields before submission');
     if (prepared.title !== title) {
       throw new CommandExecutionError(`Pre-submit title mismatch: ${JSON.stringify(prepared.title)}`);
     }
     if (normalizeForComparison(prepared.body) !== normalizeForComparison(content)) {
-      throw new CommandExecutionError('Pre-submit body mismatch');
+      const expNorm = normalizeForComparison(content);
+      const actNorm = normalizeForComparison(prepared.body);
+      throw new CommandExecutionError(
+        `Pre-submit body mismatch (expected ${expNorm.length} chars, got ${actNorm.length}; tail expected=${JSON.stringify(expNorm.slice(-40))}, actual=${JSON.stringify(actNorm.slice(-40))})`,
+      );
     }
     if (!sameTopics(prepared.topics, topics)) {
       throw new CommandExecutionError(
@@ -179,7 +199,7 @@ cli({
         preCoverSource, savedVideoSource: videoSaved.video.src,
         cover: { previousSource: preCoverSource, selectionPending: true } });
       coverSelection = {
-        ...(await applyCover(page, cover[0], { previewTimeoutMs: coverTimeoutSeconds * 1000 })),
+        ...(await applyCoverForEdit()),
         preCoverSource,
       };
       if (videoSaved.title !== title) await fillTitle(page, title);

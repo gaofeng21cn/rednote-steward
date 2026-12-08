@@ -12,6 +12,8 @@ import { auditRows, reviewCandidates } from './audit.mjs';
 import { videoSourceChanged, videoSourceIdentity } from './media.mjs';
 import { createCoverEvidence, verifyCoverEvidence } from './cover-evidence.mjs';
 import { acquireAccountWrite, resolveAccountWrite } from './owner.mjs';
+import { classifyExecutionBreakpoint } from './breakpoint.mjs';
+import { auditDrafts, pruneDrafts } from './drafts.mjs';
 import { importInventory, catalogNotes, updateCatalogNote, consolidateCatalogNotes, catalogReceipts, upsertSeries, seriesOverview,
   inspectionCandidates, getAccountPolicy, setAccountPolicy, getInspectionCursor, setInspectionCursor } from './catalog.mjs';
 
@@ -43,6 +45,21 @@ function checkNoteId(id) {
 function activeProcess(pid) {
   if (!pid) return false;
   try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+}
+function isCoverOnlyEdit(item) {
+  if (!item || item.kind !== 'edit') return false;
+  const sourceNoteId = item.sourceNoteId ?? item.source_note_id;
+  const images = Array.isArray(item.images) ? item.images : [];
+  return Boolean(sourceNoteId && item.cover && !item.video && images.length === 0);
+}
+function isReconciledCoverMismatch(task) {
+  if (!isCoverOnlyEdit(task)) return false;
+  if (task.last_error_code === 'cover_preview_mismatch') return true;
+  const checks = task.verification?.checks;
+  if (!checks) return false;
+  return checks.noteId === true && checks.title === true && checks.body === true
+    && checks.topics === true && checks.media === true
+    && checks.videoPreserved !== false && checks.customCover === false;
 }
 
 function unchangedNote(before, after) {
@@ -242,27 +259,46 @@ export class Controller {
     }
     return { ok: true, items };
   }
-  async ingest(input, { dryRun = false, batchId } = {}) {
+  async ingest(input, { dryRun = false, batchId, allowCoverRetry = false } = {}) {
     const content = await inspectPackage(input);
     batchId = batchIdentifier(batchId);
+    if (allowCoverRetry && !isCoverOnlyEdit(content)) {
+      throw new Error('--allow-retry applies only to cover-only edit tasks');
+    }
     if (dryRun) return { ok: true, dryRun: true, package: content };
     const account = getAccount(content.account);
-    return this.withDatabase(db => transaction(db, () => {
-      const duplicate = db.prepare(`SELECT id, state, batch_id FROM tasks WHERE account_user_id = ? AND kind = ?
+    const result = this.withDatabase(db => transaction(db, () => {
+      const duplicate = db.prepare(`SELECT id, state, batch_id, runner_pid, adapter_pid FROM tasks WHERE account_user_id = ? AND kind = ?
         AND fingerprint = ? AND COALESCE(source_note_id,'') = COALESCE(?,'')
         AND state NOT IN ('cancelled','superseded','failed') LIMIT 1`).get(account.userId, content.kind, content.fingerprint, content.sourceNoteId);
+      let supersededTask = null;
       if (duplicate) {
-        let assigned = false;
-        if (batchId && !duplicate.batch_id && ['draft','queued'].includes(duplicate.state)) {
-          db.prepare('UPDATE tasks SET batch_id=?,updated_at=? WHERE id=?').run(batchId,now(),duplicate.id);
-          addEvent(db,duplicate.id,'batch_assigned',{ batchId, source: 'duplicate-ingest' });
-          assigned = true;
+        const shouldSupersede = allowCoverRetry && ['needs_review', 'submitted', 'verified'].includes(duplicate.state);
+        if (allowCoverRetry && (duplicate.state === 'running' || activeProcess(duplicate.runner_pid) || activeProcess(duplicate.adapter_pid))) {
+          throw new Error(`Cover edit task ${duplicate.id} is still running; wait before retrying`);
         }
-        const existingBatch = assigned ? batchId : duplicate.batch_id;
-        const assignmentSkipped = Boolean(batchId && existingBatch !== batchId);
-        return { ok: true, duplicate: true, taskId: duplicate.id, state: duplicate.state,
-          batchId: existingBatch, ...(batchId ? { batchAssigned: assigned || existingBatch === batchId,
-            ...(assignmentSkipped ? { assignmentSkipped: true, existingBatch } : {}) } : {}) };
+        if (shouldSupersede) {
+          db.prepare("UPDATE tasks SET state='superseded', runner_pid=NULL, adapter_pid=NULL, updated_at=? WHERE id=?").run(now(), duplicate.id);
+          addEvent(db, duplicate.id, 'superseded', {
+            reason: 'Superseded by controlled idempotent cover-only retry',
+            previousState: duplicate.state,
+            sourceNoteId: content.sourceNoteId,
+            fingerprint: content.fingerprint,
+          });
+          supersededTask = { id: duplicate.id, previousState: duplicate.state };
+        } else {
+          let assigned = false;
+          if (batchId && !duplicate.batch_id && ['draft','queued'].includes(duplicate.state)) {
+            db.prepare('UPDATE tasks SET batch_id=?,updated_at=? WHERE id=?').run(batchId,now(),duplicate.id);
+            addEvent(db,duplicate.id,'batch_assigned',{ batchId, source: 'duplicate-ingest' });
+            assigned = true;
+          }
+          const existingBatch = assigned ? batchId : duplicate.batch_id;
+          const assignmentSkipped = Boolean(batchId && existingBatch !== batchId);
+          return { ok: true, duplicate: true, taskId: duplicate.id, state: duplicate.state,
+            batchId: existingBatch, ...(batchId ? { batchAssigned: assigned || existingBatch === batchId,
+              ...(assignmentSkipped ? { assignmentSkipped: true, existingBatch } : {}) } : {}) };
+        }
       }
       const id = `xhs_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       const timestamp = now();
@@ -278,16 +314,40 @@ export class Controller {
         serialize(content.mediaLineage), serialize(content.declarations), content.seriesId ?? null,
         content.episode == null ? null : String(content.episode), content.contentType ?? null,
       );
-      addEvent(db, id, 'ingested', { fingerprint: content.fingerprint, warnings: content.warnings });
-      return { ok: true, taskId: id, state: 'draft', batchId, fingerprint: content.fingerprint, warnings: content.warnings };
+      addEvent(db, id, 'ingested', {
+        fingerprint: content.fingerprint,
+        warnings: content.warnings,
+        ...(supersededTask ? { supersededTaskId: supersededTask.id, previousState: supersededTask.previousState } : {}),
+      });
+      return {
+        ok: true,
+        taskId: id,
+        state: 'draft',
+        batchId,
+        fingerprint: content.fingerprint,
+        warnings: content.warnings,
+        ...(supersededTask ? { supersededTaskId: supersededTask.id, supersededState: supersededTask.previousState } : {}),
+      };
     }));
+    if (result.supersededTaskId && ['needs_review', 'submitted'].includes(result.supersededState)) {
+      try {
+        resolveAccountWrite({
+          accountUserId: account.userId,
+          browserProfile: account.profile,
+          home: this.root,
+          taskId: result.supersededTaskId,
+          reason: 'Superseded by controlled idempotent cover-only retry',
+        });
+      } catch {}
+    }
+    return result;
   }
-  async ingestBatch(inputs, { batchId = `batch_${randomUUID().replaceAll('-', '').slice(0, 20)}`, dryRun = false } = {}) {
+  async ingestBatch(inputs, { batchId = `batch_${randomUUID().replaceAll('-', '').slice(0, 20)}`, dryRun = false, allowCoverRetry = false } = {}) {
     batchIdentifier(batchId);
     if (!Array.isArray(inputs) || !inputs.length) throw new Error('A nonempty package path list is required');
     const results = [];
     for (const input of inputs) {
-      try { results.push({ input, ...await this.ingest(input, { batchId, dryRun }) }); }
+      try { results.push({ input, ...await this.ingest(input, { batchId, dryRun, allowCoverRetry }) }); }
       catch (error) { results.push({ input, ok: false, error: error.message }); }
     }
     return { ok: results.every(result => result.ok), batchId, results,
@@ -307,7 +367,8 @@ export class Controller {
       const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
       if (!task) throw new Error(`Task not found: ${id}`);
       if (!['draft', 'queued', 'failed', 'needs_review'].includes(task.state)) throw new Error(`Task is ${task.state}; reconcile an unresolved attempt before authorizing a retry`);
-      if (task.state === 'needs_review' && task.write_started_at && !force) {
+      const parsedTask = rowToTask(task);
+      if (task.state === 'needs_review' && task.write_started_at && !force && !isReconciledCoverMismatch(parsedTask)) {
         throw new Error('Task is needs_review after a platform write started; reconcile the attempt or pass force to retry');
       }
       if (task.state === 'needs_review') { try { resolveAccountWrite({ accountUserId: task.account_user_id, browserProfile: task.browser_profile, home: this.root, taskId: id, reason: 'Operator re-approved needs_review task' }); } catch {} }
@@ -376,11 +437,11 @@ export class Controller {
       addEvent(db, id, event, payload);
     }));
   }
-  async inventory(alias, limit = 1000) {
+  async inventory(alias, limit = 1000, { window } = {}) {
     const account = getAccount(alias);
-    const identity = await verifiedIdentity(account);
+    const identity = await verifiedIdentity(account, { window });
     const payload = resultData(
-      await readInventory(limit, account.profile, { includeMeta: true }),
+      await readInventory(limit, account.profile, { includeMeta: true, window }),
       'Inventory',
     );
     const notes = Array.isArray(payload) ? payload : payload?.notes;
@@ -401,8 +462,8 @@ export class Controller {
         : {}),
     };
   }
-  async catalogSync(alias, { limit = 100 } = {}) {
-    const inventory = await this.inventory(alias, limit);
+  async catalogSync(alias, { limit = 100, window } = {}) {
+    const inventory = await this.inventory(alias, limit, { window });
     return this.withDatabase(db => importInventory(db, { account: alias, accountUserId: inventory.identity.userId,
       notes: inventory.notes, capturedAt: now() }));
   }
@@ -440,11 +501,11 @@ export class Controller {
       ? this.withReadDatabase(db => getInspectionCursor(db, { accountUserId: account.userId }), { ok: true, cursor: null })
       : this.withDatabase(db => setInspectionCursor(db, { account: alias, accountUserId: account.userId, watermark, boundaryNoteIds }));
   }
-  async note(alias, id, noteType = 'normal') {
+  async note(alias, id, noteType = 'normal', { window } = {}) {
     checkNoteId(id);
     const account = getAccount(alias);
-    const identity = await verifiedIdentity(account);
-    const note = rowOf(resultData(await readNote(id, account.profile, noteType), 'Note readback'));
+    const identity = await verifiedIdentity(account, { window });
+    const note = rowOf(resultData(await readNote(id, account.profile, noteType, { window }), 'Note readback'));
     if (note?.noteId !== id) throw new Error('Readback note ID did not match the requested note');
     return { ok: true, account: alias, identity, note };
   }
@@ -455,13 +516,13 @@ export class Controller {
     }
     return account;
   }
-  async findPublished(task, publication = null, attempts = 3) {
+  async findPublished(task, publication = null, attempts = 3, { window } = {}) {
     const before = new Set(task.baseline_ids ?? []);
     if (!task.baseline_ids) throw new Error('Pre-submit inventory is missing; supply a verified note ID to reconcile');
     const proposed = publication?.noteId;
     if (proposed && /^[a-f0-9]{24}$/i.test(proposed) && !before.has(proposed)) return proposed;
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const rows = resultData(await readInventory(100, task.browser_profile), 'Inventory');
+      const rows = resultData(await readInventory(100, task.browser_profile, { window }), 'Inventory');
       if (!Array.isArray(rows)) throw new Error('Inventory did not return an array');
       const matches = rows.filter(row => !before.has(String(row.id)) && row.title === task.title);
       if (matches.length === 1) return String(matches[0].id);
@@ -470,10 +531,10 @@ export class Controller {
     }
     return null;
   }
-  async completeReadback(task, noteId, publication = null, { reservation = null, coverEvidence = null, observedNote = null } = {}) {
+  async completeReadback(task, noteId, publication = null, { reservation = null, coverEvidence = null, observedNote = null, window } = {}) {
     checkNoteId(noteId);
     const noteType = task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
-    const row = observedNote ?? rowOf(resultData(await readNote(noteId, task.browser_profile, noteType, { coverHash: Boolean(coverEvidence) }), 'Note readback'));
+    const row = observedNote ?? rowOf(resultData(await readNote(noteId, task.browser_profile, noteType, { coverHash: Boolean(coverEvidence), window }), 'Note readback'));
     const coverContentEvidence = coverEvidence ? await verifyCoverEvidence(coverEvidence, { ...task, platform_note_id: noteId }, row) : null;
     const verification = compareReadback({ ...task, platform_note_id: noteId }, row, publication, coverContentEvidence);
     const state = verification.matched ? 'verified'
@@ -503,7 +564,7 @@ export class Controller {
     }
     return { ok: verification.matched, taskId: task.id, state, platformNoteId: noteId, verification, readback: row };
   }
-  async execute(id, { dryRun = false, account, batchId, prepareOnly = false, excludeIds = [], preclaimedTask = null } = {}) {
+  async execute(id, { dryRun = false, account, batchId, prepareOnly = false, excludeIds = [], preclaimedTask = null, window, coverTimeout, pauseOnBreakpoint = true } = {}) {
     let task = preclaimedTask;
     if (id && (account || batchId)) {
       const selected = this.show(id).task;
@@ -522,7 +583,7 @@ export class Controller {
             message: deferredTasks.length ? 'No further executable task; some due tasks are deferred by another state owner' : 'No executable due queued task' };
           id = task.id;
           const selected = task;
-          const result = await this.execute(id, { account, batchId, prepareOnly, preclaimedTask: selected });
+          const result = await this.execute(id, { account, batchId, prepareOnly, preclaimedTask: selected, window, coverTimeout, pauseOnBreakpoint });
           if (result.deferred) {
             deferredTasks.push({ taskId: result.taskId, errorCode: result.errorCode, error: result.error });
             skipped.add(result.taskId);
@@ -542,26 +603,27 @@ export class Controller {
       this.frozenAccount(task);
       await verifyFrozenPackage(task);
       return { ok: true, taskId: id, state: task.state, dryRun: true, profile: task.browser_profile,
-        argv: ['opencli', ...(task.kind === 'edit' ? editArgs(task) : publishArgs(task))] };
+        argv: ['opencli', ...(task.kind === 'edit' ? editArgs(task, { window, coverTimeout }) : publishArgs(task, { window, coverTimeout }))] };
     }
     if (!task || dryRun) task = this.withDatabase(db => claimTask(db, id));
     let writeStarted = false;
     let publication = null;
     let lease = null;
+    let lastResponse = null;
     try {
       const account = this.frozenAccount(task);
       lease = acquireAccountWrite({ accountUserId: task.account_user_id, browserProfile: task.browser_profile,
         home: this.root, taskId: id, attemptId: task.attempt_id });
       this.phase(id, 'preflight');
       await verifyFrozenPackage(task);
-      await verifiedIdentity(account);
+      await verifiedIdentity(account, { window });
       let beforeIds = null, beforeNote = null;
       if (task.kind === 'publish') {
-        const rows = resultData(await readInventory(100, account.profile), 'Pre-submit inventory');
+        const rows = resultData(await readInventory(100, account.profile, { window }), 'Pre-submit inventory');
         if (!Array.isArray(rows)) throw new Error('Pre-submit inventory is not an array');
         beforeIds = rows.map(row => String(row.id));
       } else {
-        beforeNote = rowOf(resultData(await readNote(task.source_note_id, account.profile, task.video || task.cover ? 'video' : 'normal'), 'Pre-edit note'));
+        beforeNote = rowOf(resultData(await readNote(task.source_note_id, account.profile, task.video || task.cover ? 'video' : 'normal', { window }), 'Pre-edit note'));
         if (beforeNote?.noteId !== task.source_note_id) throw new Error('Pre-edit note ID mismatch');
         if (task.images.length && beforeNote.mediaType === 'video') throw new Error('Video notes cannot replace media with images');
         if ((task.video || task.cover) && beforeNote.mediaType !== 'video') throw new Error('Video replacement and custom covers require an existing video note');
@@ -577,13 +639,16 @@ export class Controller {
       }));
       writeStarted = true;
       this.phase(id, 'adapter_started', { prepareOnly });
-      const args = task.kind === 'edit' ? editArgs(task, { prepareOnly, keepTab: prepareOnly }) : publishArgs(task, { prepareOnly, keepTab: prepareOnly });
+      const args = task.kind === 'edit'
+        ? editArgs(task, { prepareOnly, keepTab: prepareOnly, window, coverTimeout })
+        : publishArgs(task, { prepareOnly, keepTab: prepareOnly, window, coverTimeout });
       const response = await runOpencli(args, { profile: account.profile, timeoutMs: task.video || task.cover ? 1_200_000 : 300_000,
         onSpawn: pid => this.withDatabase(db => db.prepare('UPDATE tasks SET adapter_pid=? WHERE id=?').run(pid, id)),
         onProgress: event => {
           if (event?.phase) this.phase(id, event.phase, { ...event.detail, attemptId: task.attempt_id });
         },
       });
+      lastResponse = response;
       this.withDatabase(db => db.prepare('UPDATE tasks SET adapter_pid=NULL WHERE id=?').run(id));
       publication = rowOf(response.json);
       privateDirectory(path.join(this.root, 'receipts'));
@@ -600,11 +665,11 @@ export class Controller {
           recovery: 'Inspect the existing composer before continuing; uploaded media reuse is not assumed.' };
       }
       this.phase(id, 'platform_accepted', { receipt });
-      await verifiedIdentity(account);
-      const noteId = task.kind === 'edit' ? task.source_note_id : await this.findPublished(task, publication);
+      await verifiedIdentity(account, { window });
+      const noteId = task.kind === 'edit' ? task.source_note_id : await this.findPublished(task, publication, 3, { window });
       if (!noteId) throw new Error('Submission returned but no unique platform note was located');
       publication = stagedPublication(task, this.show(id).events, publication);
-      return { ...await this.completeReadback(task, noteId, publication), receipt };
+      return { ...await this.completeReadback(task, noteId, publication, { window }), receipt };
     } catch (error) {
       if (!writeStarted && ['state_owner_conflict','account_write_unresolved'].includes(error.code)) {
         this.withDatabase(db => transaction(db, () => {
@@ -615,12 +680,30 @@ export class Controller {
         }));
         return { ok: false, taskId: id, state: 'queued', deferred: true, error: error.message, errorCode: error.code };
       }
+      const breakpoint = classifyExecutionBreakpoint(error, lastResponse);
+      const detail = {
+        ...(error.detail || error.details || {}),
+        ...(breakpoint ? { breakpoint } : {}),
+      };
       const state = writeStarted ? 'needs_review' : 'failed';
       this.update(id, state, { last_error: error.message, last_error_code: error.code || null,
-        last_error_detail_json: serialize(error.detail || error.details),
+        last_error_detail_json: serialize(Object.keys(detail).length ? detail : null),
         ...(!writeStarted ? { phase: 'preflight_failed', phase_at: now() } : {}) }, state,
-      { error: error.message, code: error.code || null, detail: error.detail || error.details || null });
-      return { ok: false, taskId: id, state, error: error.message, ...(error.code ? { errorCode: error.code } : {}) };
+      { error: error.message, code: error.code || null, detail: Object.keys(detail).length ? detail : null });
+      let pausedQueue = null;
+      if (breakpoint?.pauseQueue && pauseOnBreakpoint) {
+        try {
+          pausedQueue = this.pause({ account: task.account, batchId: null, reason: `${breakpoint.kind}: ${breakpoint.summary}` });
+        } catch {}
+      }
+      return {
+        ok: false,
+        taskId: id,
+        state,
+        error: error.message,
+        ...(error.code ? { errorCode: error.code } : {}),
+        ...(breakpoint ? { breakpoint, queuePaused: Boolean(pausedQueue?.ok) } : {}),
+      };
     } finally {
       if (lease) {
         const current = this.show(id).task;
@@ -628,16 +711,17 @@ export class Controller {
       }
     }
   }
-  prepare(id) { return this.execute(id, { prepareOnly: true }); }
-  async executeBatch({ account, batchId, limit = 10 } = {}) {
+  prepare(id, options = {}) { return this.execute(id, { ...options, prepareOnly: true }); }
+  async executeBatch({ account, batchId, limit = 10, window, coverTimeout, pauseOnBreakpoint = true } = {}) {
     if (!account && !batchId) throw new Error('Batch execution requires an account or batch ID');
     if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error('Batch limit must be 1–1000');
     const results = [];
     const deferredIds = [];
     const deferredTasks = [];
+    let stoppedByBreakpoint = null;
     for (let index = 0; index < limit; index++) {
       let result;
-      try { result = await this.execute(null, { account, batchId, excludeIds: deferredIds }); }
+      try { result = await this.execute(null, { account, batchId, excludeIds: deferredIds, window, coverTimeout, pauseOnBreakpoint }); }
       catch (error) { results.push({ ok: false, state: 'blocked', error: error.message }); break; }
       for (const deferred of result.deferredTasks || []) {
         if (!deferredIds.includes(deferred.taskId)) deferredIds.push(deferred.taskId);
@@ -649,12 +733,265 @@ export class Controller {
         deferredIds.push(result.taskId);
         deferredTasks.push({ taskId: result.taskId, errorCode: result.errorCode, error: result.error });
       }
+      if (result.breakpoint?.stopBatch) {
+        stoppedByBreakpoint = result.breakpoint;
+        break;
+      }
     }
-    return { ok: results.every(result => result.ok) && deferredTasks.length === 0, account, batchId, results,
+    return {
+      ok: results.every(result => result.ok) && deferredTasks.length === 0 && !stoppedByBreakpoint,
+      account,
+      batchId,
+      results,
       deferredTasks,
-      summary: results.reduce((counts, result) => ({ ...counts, [result.state]: (counts[result.state] || 0) + 1 }), {}) };
+      ...(stoppedByBreakpoint ? { stoppedByBreakpoint } : {}),
+      summary: results.reduce((counts, result) => ({ ...counts, [result.state]: (counts[result.state] || 0) + 1 }), {}),
+    };
   }
-  async reconcile(id, { noteId, absent = false, reason } = {}) {
+  async repairCover({
+    packagePath = null,
+    fromTask = null,
+    account = null,
+    noteId = null,
+    cover = null,
+    title = null,
+    body = null,
+    topics = null,
+    declarations = null,
+    video = null,
+    images = null,
+    batchId = null,
+    force = false,
+    allowRetry = true,
+    dryRun = false,
+    run = true,
+    window,
+    coverTimeout,
+  } = {}) {
+    if (video || (Array.isArray(images) && images.length)) {
+      throw new Error('repair-cover is cover-only and never accepts video or images');
+    }
+    let manifestInput = null;
+    let resolvedNoteId = null;
+    let resolvedAccount = account;
+    let tempPackageDir = null;
+
+    try {
+      if (packagePath) {
+        const inspected = await inspectPackage(packagePath);
+        if (!isCoverOnlyEdit(inspected)) {
+          throw new Error('repair-cover requires a cover-only edit package without video or images');
+        }
+        manifestInput = inspected.manifestPath;
+        resolvedNoteId = inspected.sourceNoteId;
+        resolvedAccount = inspected.account;
+      } else {
+        const sourceTask = fromTask ? this.show(fromTask).task : null;
+        resolvedAccount = resolvedAccount || sourceTask?.account || null;
+        if (!resolvedAccount) {
+          throw new Error('repair-cover requires --package, --from-task, or --account with --note-id and --cover');
+        }
+        getAccount(resolvedAccount);
+        resolvedNoteId = checkNoteId(noteId || sourceTask?.source_note_id || sourceTask?.platform_note_id);
+        const resolvedCoverPath = cover || sourceTask?.cover?.path;
+        if (!resolvedCoverPath) {
+          throw new Error('repair-cover requires --cover PATH or a source task with a cover asset');
+        }
+        let resolvedTitle = title ?? sourceTask?.title ?? null;
+        let resolvedBody = body ?? sourceTask?.body ?? null;
+        let resolvedTopics = topics != null ? topics : (sourceTask?.topics ?? null);
+        const resolvedDeclarations = declarations != null
+          ? declarations
+          : (sourceTask?.declarations && Object.keys(sourceTask.declarations).length ? sourceTask.declarations : null);
+
+        if (resolvedTitle == null || resolvedBody == null || resolvedTopics == null) {
+          const live = await this.note(resolvedAccount, resolvedNoteId, 'video', { window });
+          if (live.note?.mediaType !== 'video') {
+            throw new Error('Custom cover repair requires an existing video note');
+          }
+          resolvedTitle ??= live.note.title;
+          resolvedBody ??= live.note.body ?? '';
+          resolvedTopics ??= (live.note.topics || []).map(t => typeof t === 'string' ? t : t?.name).filter(Boolean);
+        }
+
+        const stamp = `${resolvedAccount}-${resolvedNoteId}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+        const packageDir = path.join(this.root, 'repair-packages', stamp);
+        if (dryRun) tempPackageDir = packageDir;
+        privateDirectory(packageDir);
+        const sourceCoverAbs = path.resolve(resolvedCoverPath);
+        const coverExt = path.extname(sourceCoverAbs).toLowerCase() || '.png';
+        const coverFile = `cover${coverExt}`;
+        await fs.copyFile(sourceCoverAbs, path.join(packageDir, coverFile));
+        const manifest = {
+          schemaVersion: 1,
+          platform: 'xiaohongshu',
+          kind: 'edit',
+          account: resolvedAccount,
+          sourceNoteId: resolvedNoteId,
+          title: resolvedTitle,
+          body: resolvedBody,
+          topics: resolvedTopics,
+          cover: coverFile,
+          ...(resolvedDeclarations ? { declarations: resolvedDeclarations } : {}),
+          ...(sourceTask?.series_id ? { seriesId: sourceTask.series_id } : {}),
+          ...(sourceTask?.episode != null ? { episode: sourceTask.episode } : {}),
+          ...(sourceTask?.content_type ? { contentType: sourceTask.content_type } : {}),
+        };
+        manifestInput = path.join(packageDir, 'post.json');
+        await fs.writeFile(manifestInput, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+        await inspectPackage(manifestInput);
+      }
+
+      if (dryRun) {
+        const preview = await this.ingest(manifestInput, { dryRun: true, batchId, allowCoverRetry: allowRetry });
+        return { ...preview, noteId: resolvedNoteId };
+      }
+
+      if (force && allowRetry) {
+        const acct = getAccount(resolvedAccount);
+        const supersededRows = this.withDatabase(db => transaction(db, () => {
+          const rows = db.prepare(`SELECT * FROM tasks WHERE account_user_id = ? AND kind = 'edit'
+            AND source_note_id = ? AND state IN ('needs_review', 'submitted')`).all(acct.userId, resolvedNoteId);
+          const cleared = [];
+          for (const raw of rows) {
+            const parsed = rowToTask(raw);
+            if (!isCoverOnlyEdit(parsed)) continue;
+            if (activeProcess(parsed.runner_pid) || activeProcess(parsed.adapter_pid)) {
+              throw new Error(`Cover edit task ${parsed.id} is still running; wait before retrying`);
+            }
+            db.prepare("UPDATE tasks SET state='superseded', runner_pid=NULL, adapter_pid=NULL, updated_at=? WHERE id=?").run(now(), parsed.id);
+            addEvent(db, parsed.id, 'superseded', {
+              reason: 'Superseded by forced cover-only repair retry',
+              previousState: parsed.state,
+              sourceNoteId: resolvedNoteId,
+            });
+            cleared.push(parsed.id);
+          }
+          return cleared;
+        }));
+        for (const oldId of supersededRows) {
+          try {
+            resolveAccountWrite({
+              accountUserId: acct.userId,
+              browserProfile: acct.profile,
+              home: this.root,
+              taskId: oldId,
+              reason: 'Superseded by forced cover-only repair retry',
+            });
+          } catch {}
+        }
+      }
+
+      const ingested = await this.ingest(manifestInput, { batchId, allowCoverRetry: allowRetry });
+      const approved = this.approve(ingested.taskId, {
+        force,
+        authorization: 'Controlled cover-repair operator action',
+      });
+      if (!run) {
+        return {
+          ok: true,
+          executed: false,
+          noteId: resolvedNoteId,
+          taskId: ingested.taskId,
+          state: approved.state,
+          ingested,
+          approved,
+        };
+      }
+      const executed = await this.execute(ingested.taskId, { window, coverTimeout });
+      return { ...executed, noteId: resolvedNoteId, ingested, approved };
+    } finally {
+      if (tempPackageDir) {
+        try { await fs.rm(tempPackageDir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  }
+  checkpoint({ account = null, batchId = null } = {}) {
+    if (account) getAccount(account);
+    if (batchId) batchIdentifier(batchId);
+    return this.withReadDatabase(db => {
+      const filters = ['1 = 1'];
+      const params = [];
+      if (account) { filters.push('account = ?'); params.push(account); }
+      if (batchId) { filters.push('batch_id = ?'); params.push(batchIdentifier(batchId)); }
+      const tasks = db.prepare(`SELECT * FROM tasks WHERE ${filters.join(' AND ')} ORDER BY updated_at DESC`)
+        .all(...params).map(rowToTask);
+      const counts = tasks.reduce((acc, task) => ({ ...acc, [task.state]: (acc[task.state] || 0) + 1 }), {});
+      const pauseRows = db.prepare('SELECT account, batch_id, reason, created_at FROM queue_pauses ORDER BY created_at DESC').all()
+        .filter(pause => (!account || pause.account == null || pause.account === account)
+          && (!batchId || pause.batch_id == null || pause.batch_id === batchId))
+        .map(pause => ({ account: pause.account ?? null, batchId: pause.batch_id ?? null, reason: pause.reason, createdAt: pause.created_at }));
+      const blockers = tasks
+        .filter(task => ['running', 'submitted', 'needs_review'].includes(task.state))
+        .map(task => ({
+          id: task.id,
+          account: task.account,
+          kind: task.kind,
+          title: task.title,
+          state: task.state,
+          phase: task.phase ?? null,
+          sourceNoteId: task.source_note_id ?? null,
+          platformNoteId: task.platform_note_id ?? null,
+          lastError: task.last_error ?? null,
+          lastErrorCode: task.last_error_code ?? null,
+          breakpoint: task.last_error_detail?.breakpoint ?? null,
+          updatedAt: task.updated_at,
+        }));
+      const executableNow = tasks.filter(task => {
+        if (task.state !== 'queued') return false;
+        if (task.scheduled_at && task.scheduled_at > now()) return false;
+        const hasBlocker = blockers.some(b => b.id !== task.id && b.account === task.account);
+        if (hasBlocker) return false;
+        const pausedForTask = pauseRows.some(p => (p.account == null || p.account === task.account)
+          && (p.batchId == null || p.batchId === task.batch_id));
+        return !pausedForTask;
+      }).length;
+      const latestWithBreakpoint = tasks.find(task => task.last_error_detail?.breakpoint);
+      const latestBreakpoint = latestWithBreakpoint
+        ? {
+            taskId: latestWithBreakpoint.id,
+            account: latestWithBreakpoint.account,
+            state: latestWithBreakpoint.state,
+            updatedAt: latestWithBreakpoint.updated_at,
+            ...latestWithBreakpoint.last_error_detail.breakpoint,
+          }
+        : null;
+      const nextActions = [];
+      for (const b of blockers) {
+        nextActions.push(`Reconcile ${b.state} task ${b.id} (${b.kind}) before starting further writes on ${b.account}.`);
+      }
+      if (pauseRows.length > 0) {
+        const scopes = pauseRows.map(p => p.account || p.batchId || 'global').join(', ');
+        nextActions.push(`Queue is paused (${scopes}); resume when ready with xhs-ops resume.`);
+      }
+      return {
+        ok: true,
+        account: account ?? null,
+        batchId: batchId ?? null,
+        paused: pauseRows.length > 0,
+        pauses: pauseRows,
+        counts,
+        executableNow,
+        blockers,
+        latestBreakpoint,
+        nextActions,
+      };
+    }, {
+      ok: true,
+      account: account ?? null,
+      batchId: batchId ?? null,
+      paused: false,
+      pauses: [],
+      counts: {},
+      executableNow: 0,
+      blockers: [],
+      latestBreakpoint: null,
+      nextActions: [],
+    });
+  }
+  draftsAudit(options = {}) { return auditDrafts(this, options); }
+  draftsPrune(options = {}) { return pruneDrafts(this, options); }
+  async reconcile(id, { noteId, absent = false, reason, window } = {}) {
     let { task, events } = this.show(id);
     if (task.state === 'verified') {
       const account = this.frozenAccount(task);
@@ -671,7 +1008,7 @@ export class Controller {
         taskId: id, reason: 'Worker ended before any adapter submission was started' });
       return { ok: true, taskId: id, state: 'failed', retryRequiresAuthorization: true };
     }
-    await verifiedIdentity(account);
+    await verifiedIdentity(account, { window });
     if (noteId) checkNoteId(noteId);
     const publication = stagedPublication(task, events);
     if (task.kind === 'edit') {
@@ -679,7 +1016,7 @@ export class Controller {
       if (absent) {
         if (!String(reason ?? '').trim()) throw new Error('--absent requires --reason describing the inspected note and composer');
         const current = rowOf(resultData(await readNote(task.source_note_id, task.browser_profile,
-          task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal'), 'Unchanged edit target'));
+          task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal', { window }), 'Unchanged edit target'));
         if (!unchangedNote(task.baseline_note, current)) {
           throw new Error('The edit target changed or its baseline is incomplete; inspect the saved note before retrying');
         }
@@ -691,9 +1028,9 @@ export class Controller {
       noteId = task.source_note_id;
     } else if (!noteId) {
       if (task.platform_note_id) noteId = task.platform_note_id;
-      else if (task.baseline_ids) noteId = await this.findPublished(task, publication, 1);
+      else if (task.baseline_ids) noteId = await this.findPublished(task, publication, 1, { window });
       else {
-        const rows = resultData(await readInventory(100, task.browser_profile), 'Missing-baseline reconciliation inventory');
+        const rows = resultData(await readInventory(100, task.browser_profile, { window }), 'Missing-baseline reconciliation inventory');
         if (!Array.isArray(rows)) throw new Error('Inventory did not return an array');
         const candidates = rows.filter(row => row.title === task.title).map(row => ({ noteId: String(row.id), title: row.title }));
         if (candidates.length) {
@@ -713,7 +1050,7 @@ export class Controller {
     }
     if (noteId) {
       if (absent) throw new Error('A candidate note exists; reconcile it before considering another submission');
-      const completed = await this.completeReadback(task, noteId, publication);
+      const completed = await this.completeReadback(task, noteId, publication, { window });
       if (completed.state === 'verified') resolveAccountWrite({ accountUserId: account.userId, browserProfile: account.profile,
         home: this.root, taskId: id, reason: 'Same-note platform readback matched the frozen task' });
       return completed;
@@ -743,7 +1080,7 @@ export class Controller {
         ? `Inspect the cover on this same note and keep the saved video. Read back with xhs-ops reconcile ${id} before another submission. Without recorded selected-cover source evidence, the cover remains needs_review.`
         : `After completing this exact package manually, link its note ID with xhs-ops link-existing ${id} --note-id NOTE_ID --reason TEXT.` };
   }
-  async linkExisting(id, { noteId, reason, coverEvidence = null } = {}) {
+  async linkExisting(id, { noteId, reason, coverEvidence = null, window } = {}) {
     checkNoteId(noteId);
     if (!String(reason || '').trim()) throw new Error('A reason describing the manual publication or existing-note match is required');
     const { task, events } = this.show(id);
@@ -762,10 +1099,10 @@ export class Controller {
       addEvent(db,id,'manual_link_reserved',{ noteId, reservation, previousState: task.state });
     }));
     try {
-    await verifiedIdentity(account);
+    await verifiedIdentity(account, { window });
     const publication = stagedPublication(task, events);
     const noteType = task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
-    const row = rowOf(resultData(await readNote(noteId, task.browser_profile, noteType, { coverHash: Boolean(coverEvidence) }), 'Manual publication readback'));
+    const row = rowOf(resultData(await readNote(noteId, task.browser_profile, noteType, { coverHash: Boolean(coverEvidence), window }), 'Manual publication readback'));
     const verification = compareReadback({ ...task, platform_note_id: noteId }, row, publication);
     if (!verification.checks.noteId || !verification.checks.title || !verification.checks.body || !verification.checks.topics) {
       throw new Error('The specified note does not match this account task’s frozen title, body and native topics');
@@ -776,7 +1113,7 @@ export class Controller {
       const current = db.prepare('SELECT state,phase FROM tasks WHERE id=?').get(id);
       if (current.state !== 'needs_review' || current.phase !== reservation) throw new Error('Manual linkage reservation changed; inspect the current task');
     });
-    const completed = await this.completeReadback(task, noteId, publication, { reservation, coverEvidence, observedNote: row });
+    const completed = await this.completeReadback(task, noteId, publication, { reservation, coverEvidence, observedNote: row, window });
     if (completed.state === 'verified') resolveAccountWrite({ accountUserId: account.userId, browserProfile: account.profile,
       home: this.root, taskId: id, reason: 'Manually identified note matched by same-note platform readback' });
     return { ...completed, source: 'manual-link', publishedByThisCall: false };
@@ -838,10 +1175,10 @@ export class Controller {
       reason: `Exact note is owned by verified replacement ${replacementId}; original task is superseded, not verified` });
     return { ok: true, taskId: id, state: 'superseded', replacementId, platformNoteId: noteId, verified: false, publishedByThisCall: false };
   }
-  async collect(alias, limit = 120, { audit = false } = {}) {
+  async collect(alias, limit = 120, { audit = false, window } = {}) {
     const account = getAccount(alias);
-    await verifiedIdentity(account);
-    const rows = resultData(await readMetrics(limit, account.profile), 'Metrics');
+    await verifiedIdentity(account, { window });
+    const rows = resultData(await readMetrics(limit, account.profile, { window }), 'Metrics');
     if (!Array.isArray(rows)) throw new Error('Metrics did not return an array');
     if (audit) return { ok: true, account: alias, capturedAt: now(), scanned: rows.length,
       candidates: reviewCandidates(auditRows(rows)), policy: 'Review signals preserve the author’s intent; they do not authorize edits.' };
