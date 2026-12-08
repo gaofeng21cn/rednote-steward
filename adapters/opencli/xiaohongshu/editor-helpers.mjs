@@ -575,16 +575,89 @@ async function submitEdit(page) {
     );
   }
 
-  await waitFor(
-    page,
-    async () => {
-      const url = String(await page.evaluate('location.href'));
-      return url.includes(SUCCESS_PATH);
-    },
-    60000,
-    500,
-    'Xiaohongshu edit confirmation',
-  );
+  try {
+    await waitFor(
+      page,
+      async () => {
+        const res = await page.evaluate(`(() => {
+          const url = String(location.href);
+          if (url.includes(${JSON.stringify(SUCCESS_PATH)})) return { url, quotaToast: '', verifyToast: '' };
+          const isVis = el => {
+            if (!el) return false;
+            if (typeof getComputedStyle === 'function') {
+              const cs = getComputedStyle(el);
+              if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+              if (typeof el.getBoundingClientRect === 'function') {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              }
+              return true;
+            }
+            return el.offsetParent !== null;
+          };
+          let toasts = [];
+          if (typeof getComputedStyle === 'function') {
+            try {
+              toasts = Array.from(document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast'))
+                .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
+            } catch {}
+          }
+          const bodyLines = (typeof document !== 'undefined' && document.body?.innerText ? document.body.innerText : '')
+            .split(String.fromCharCode(10)).map(s => s.trim()).filter(s => s && s.length < 160);
+          const candidates = [...toasts, ...bodyLines];
+          const quotaToast = candidates.find(t => /今日发布数达到上限|发布数达到上限|发布次数已达上限|明天再试|-14000/.test(t)) || '';
+          const verifyToast = candidates.find(t => /验证码|人机验证|安全验证|滑块验证/.test(t)) || '';
+          return { url, quotaToast, verifyToast };
+        })()`);
+        const url = typeof res === 'string' ? res : String(res?.url || '');
+        if (typeof res === 'object' && res?.quotaToast) {
+          const err = new CommandExecutionError(`daily_quota_exceeded (-14000): ${res.quotaToast}`);
+          err.code = 'daily_quota_exceeded';
+          throw err;
+        }
+        if (typeof res === 'object' && (res?.verifyToast || /captcha|x-verify/i.test(url))) {
+          const err = new CommandExecutionError(`verification_required: ${res?.verifyToast || url}`);
+          err.code = 'verification_required';
+          throw err;
+        }
+        return url.includes(SUCCESS_PATH);
+      },
+      60000,
+      500,
+      'Xiaohongshu edit confirmation',
+    );
+  } catch (error) {
+    if (!['daily_quota_exceeded', 'verification_required'].includes(error?.code)) {
+      try {
+        const state = await page.evaluate(`(() => {
+          const isVis = el => {
+            if (!el) return false;
+            if (typeof getComputedStyle === 'function') {
+              const cs = getComputedStyle(el);
+              if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+              if (typeof el.getBoundingClientRect === 'function') {
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              }
+              return true;
+            }
+            return el.offsetParent !== null;
+          };
+          const toasts = Array.from(document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast'))
+            .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
+          const lines = (document.body?.innerText || '').split(String.fromCharCode(10)).map(s => s.trim())
+            .filter(s => s && s.length < 120 && /失败|限制|审核|频繁|错误|不可|编辑|保存|发布|超过|次数|异常|验证码/.test(s));
+          const hints = [...new Set([...toasts, ...lines])].slice(0, 20);
+          const btns = Array.from(document.querySelectorAll('xhs-publish-btn, button')).filter(isVis)
+            .filter(el => el.tagName === 'XHS-PUBLISH-BTN' || /保存|发布|确认|完成/.test(el.innerText || ''))
+            .map(el => ({ tag: el.tagName, text: (el.innerText || '').trim().slice(0, 40), disabled: Boolean(el.disabled || el.getAttribute('disabled')) })).slice(0, 8);
+          return { url: location.href, hints, btns };
+        })()`);
+        console.error('Edit submit timeout state:', JSON.stringify(state));
+      } catch {}
+    }
+    throw error;
+  }
   return invoked.name;
 }
 

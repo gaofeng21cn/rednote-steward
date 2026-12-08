@@ -169,3 +169,101 @@ test('MCP package inspection and ingestion accept a cover-only existing video ed
     await client.close();
   }
 });
+
+test('MCP first-class tools expose queue_checkpoint, drafts_audit/prune and cover_repair', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rednote-mcp-ops-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const fake = path.join(dir, 'fake-opencli');
+  await fs.copyFile(path.join(root, 'test/fixtures/fake-opencli.mjs'), fake);
+  await fs.chmod(fake, 0o700);
+  const platformState = path.join(dir, 'synthetic-platform.json');
+  const noteId = '00000000000000000000000c';
+  await fs.writeFile(platformState, JSON.stringify({
+    writes: 0,
+    notes: [{
+      noteId,
+      title: 'Video note',
+      body: 'Keep saved video.',
+      topics: [{ id: 't1', name: '城市漫步' }],
+      imageCount: 0,
+      mediaType: 'video',
+      videoPresent: true,
+      video: { src: 'https://example.invalid/source.mp4', duration: 25.0 },
+      cover: { url: 'https://example.invalid/default.jpg' },
+      verification: { title: true, body: true, nativeTopics: true, imageCount: true },
+    }],
+    drafts: [
+      { id: 's:keep_mcp', type: 'video', title: 'Keep MCP', updated_at: '2026-12-01T00:00:00Z' },
+      { id: 's:prune_mcp', type: 'video', title: '(untitled)', updated_at: '2026-12-01T00:00:00Z' },
+    ],
+  }));
+  const env = {
+    ...process.env,
+    XHS_OPS_HOME: path.join(dir, 'private data'),
+    XHS_OPS_OWNER_HOME: path.join(dir, 'owners'),
+    XHS_OPS_OPENCLI_BIN: fake,
+    FAKE_OPENCLI_STATE: platformState,
+  };
+  await fs.copyFile(path.join(root, 'examples/image-post/sample.png'), path.join(dir, 'cover.png'));
+  const manifest = path.join(dir, 'cover-repair.json');
+  await fs.writeFile(manifest, JSON.stringify({
+    schemaVersion: 1,
+    platform: 'xiaohongshu',
+    account: 'demo',
+    kind: 'edit',
+    sourceNoteId: noteId,
+    title: 'Video note',
+    body: 'Keep saved video.',
+    topics: ['城市漫步'],
+    cover: 'cover.png',
+  }));
+  const client = new Client({ name: 'rednote-ops-test', version: '1.0.0' });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(root, 'src/mcp.mjs')],
+      env,
+      stderr: 'pipe',
+    }));
+    await client.callTool({
+      name: 'account_bind',
+      arguments: { account: 'demo', userId: 'demo-user-001', profile: 'demo-profile', name: 'Synthetic author' },
+    });
+
+    const cp = await client.callTool({ name: 'queue_checkpoint', arguments: { account: 'demo' } });
+    assert.notEqual(cp.isError, true, JSON.stringify(cp));
+    assert.equal(cp.structuredContent.paused, false);
+
+    const audited = await client.callTool({
+      name: 'drafts_audit',
+      arguments: { account: 'demo', type: 'video', keepIds: ['s:keep_mcp'], window: 'foreground' },
+    });
+    assert.notEqual(audited.isError, true, JSON.stringify(audited));
+    assert.equal(audited.structuredContent.keepCount, 1);
+    assert.equal(audited.structuredContent.pruneCandidateCount, 1);
+
+    const pruned = await client.callTool({
+      name: 'drafts_prune',
+      arguments: { account: 'demo', type: 'video', keepIds: ['s:keep_mcp'], apply: true },
+    });
+    assert.notEqual(pruned.isError, true, JSON.stringify(pruned));
+    assert.equal(pruned.structuredContent.deletedCount, 1);
+
+    const dryRepair = await client.callTool({
+      name: 'cover_repair',
+      arguments: { packagePath: manifest, dryRun: true },
+    });
+    assert.notEqual(dryRepair.isError, true, JSON.stringify(dryRepair));
+    assert.equal(dryRepair.structuredContent.dryRun, true);
+
+    const liveRepair = await client.callTool({
+      name: 'cover_repair',
+      arguments: { packagePath: manifest, window: 'foreground', coverTimeout: 300 },
+    });
+    assert.notEqual(liveRepair.isError, true, JSON.stringify(liveRepair));
+    assert.equal(liveRepair.structuredContent.state, 'verified');
+    assert.equal(liveRepair.structuredContent.noteId, noteId);
+  } finally {
+    await client.close();
+  }
+});

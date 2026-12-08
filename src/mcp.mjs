@@ -24,6 +24,7 @@ const noteId = z.string().regex(/^[a-f0-9]{24}$/i);
 const packagePath = z.string().refine(path.isAbsolute, 'Use an absolute local path.');
 const limit = z.number().int().min(1).max(1000).default(30);
 const batchId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
+const windowMode = z.enum(['background', 'foreground']);
 const workerController = new Controller();
 const result = (data, isError = false) => ({
   content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
@@ -31,10 +32,10 @@ const result = (data, isError = false) => ({
   ...(isError ? { isError: true } : {}),
 });
 
-async function callCli(args) {
+async function callCli(args, { timeout = 180_000 } = {}) {
   try {
     const { stdout } = await execFileAsync(process.execPath, [cli, ...args], {
-      env: process.env, timeout: 180_000, maxBuffer: 8 * 1024 * 1024,
+      env: process.env, timeout, maxBuffer: 8 * 1024 * 1024,
     });
     return JSON.parse(stdout);
   } catch (error) {
@@ -64,7 +65,7 @@ function tool(name, description, inputSchema, execute, { readOnly = true, browse
   });
 }
 
-async function startTaskWorker(taskId, { prepareOnly = false } = {}) {
+async function startTaskWorker(taskId, { prepareOnly = false, window, coverTimeout } = {}) {
   const current = await callCli(['show', taskId]);
   if (!current.ok || !current.task) return current;
   if (current.task.state !== 'queued') return {
@@ -76,7 +77,12 @@ async function startTaskWorker(taskId, { prepareOnly = false } = {}) {
   const log = await fs.open(logPath, 'wx', 0o600);
   workerController.recordWorkerLaunch(taskId, { log: logPath, status: 'starting' });
   try {
-    const child = spawn(process.execPath, [cli, 'worker-run', taskId, '--log', logPath, ...(prepareOnly ? ['--prepare-only'] : [])], {
+    const child = spawn(process.execPath, [
+      cli, 'worker-run', taskId, '--log', logPath,
+      ...(prepareOnly ? ['--prepare-only'] : []),
+      ...(window ? ['--window', window] : []),
+      ...(coverTimeout != null ? ['--cover-timeout', String(coverTimeout)] : []),
+    ], {
       env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd],
     });
     await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
@@ -105,20 +111,24 @@ tool('doctor', 'Check the local installation and browser connection; optionally 
 }, ({ account, redact }) => callCli(['doctor', ...(account ? ['--account', account] : []), ...(redact ? ['--redact'] : [])]), { browser: true });
 tool('account_status', 'Read local bindings and same-machine owner conflicts without a browser call.', { account: account.optional() },
   ({ account }) => callCli(['account', 'status', ...(account ? [account] : [])]));
-tool('notes_list', 'Read the account creator inventory.', { account, limit },
-  ({ account, limit }) => callCli(['inventory', '--account', account, '--limit', String(limit)]), { browser: true });
+tool('notes_list', 'Read the account creator inventory.', { account, limit, window: windowMode.optional() },
+  ({ account, limit, window }) => callCli(['inventory', '--account', account, '--limit', String(limit), ...(window ? ['--window', window] : [])]), { browser: true });
 tool('note_get', 'Read the same platform note title, body, native topics and exposed media fields.', {
-  account, noteId, noteType: z.enum(['normal', 'video']).default('normal'),
-}, ({ account, noteId, noteType }) => callCli(['note', noteId, '--account', account, '--note-type', noteType]), { browser: true });
+  account, noteId, noteType: z.enum(['normal', 'video']).default('normal'), window: windowMode.optional(),
+}, ({ account, noteId, noteType, window }) => callCli(['note', noteId, '--account', account, '--note-type', noteType, ...(window ? ['--window', window] : [])]), { browser: true });
 tool('package_inspect', 'Validate a local image or video package and calculate its content fingerprint.', { path: packagePath },
   ({ path }) => callCli(['inspect', path, '--json']));
-tool('package_ingest', 'Import a local package as a draft task. Duplicate content is detected.', { path: packagePath },
-  ({ path }) => callCli(['ingest', path]), { readOnly: false });
+tool('package_ingest', 'Import a local package as a draft task. Duplicate content is detected unless allowCoverRetry supersedes an earlier cover-only retry.', {
+  path: packagePath, allowCoverRetry: z.boolean().default(false),
+}, ({ path, allowCoverRetry }) => callCli(['ingest', path, ...(allowCoverRetry ? ['--allow-retry'] : [])]), { readOnly: false });
 tool('packages_ingest', 'Import an explicit set of packages into one batch. Existing tasks remain linked through duplicate detection.', {
-  paths: z.array(packagePath).min(1).max(1000), batchId: batchId.optional(), dryRun: z.boolean().default(false),
-}, ({ paths, batchId, dryRun }) => callCli(['ingest-batch', ...paths, ...(batchId ? ['--batch', batchId] : []), ...(dryRun ? ['--dry-run'] : [])]), { readOnly: false });
+  paths: z.array(packagePath).min(1).max(1000), batchId: batchId.optional(), dryRun: z.boolean().default(false), allowCoverRetry: z.boolean().default(false),
+}, ({ paths, batchId, dryRun, allowCoverRetry }) => callCli(['ingest-batch', ...paths, ...(batchId ? ['--batch', batchId] : []), ...(dryRun ? ['--dry-run'] : []), ...(allowCoverRetry ? ['--allow-retry'] : [])]), { readOnly: false });
 tool('tasks_list', 'List tasks, eligibility and blockers in the shared queue.', { account: account.optional(), batchId: batchId.optional(), all: z.boolean().default(false) },
   ({ account, batchId, all }) => callCli(['plan', ...(account ? ['--account', account] : []), ...(batchId ? ['--batch', batchId] : []), ...(all ? ['--all'] : [])]));
+tool('queue_checkpoint', 'Inspect queue pause state, active blockers, latest execution breakpoint and eligible task counts.', {
+  account: account.optional(), batchId: batchId.optional(),
+}, ({ account, batchId }) => callCli(['checkpoint', ...(account ? ['--account', account] : []), ...(batchId ? ['--batch', batchId] : [])]));
 tool('task_review', 'Read exact task content, frozen media, field differences and owner readback without a browser call or publication.', {
   taskId: taskId.optional(), account: account.optional(), fingerprint: z.string().optional(), revision: z.string().optional(),
 }, ({ taskId, account, fingerprint, revision }) => callCli(['review', ...(taskId ? [taskId] : []),
@@ -130,13 +140,15 @@ tool('task_authorize', 'Record existing user authorization and queue this task. 
   at: z.iso.datetime({ offset: true }).optional(),
   fingerprint: z.string().optional().describe('Expected content fingerprint from task_review.'),
   revision: z.string().optional().describe('Expected task revision from task_review; a changed task requires reopening.'),
-}, ({ taskId, authorization, at, fingerprint, revision }) => callCli([
+  force: z.boolean().default(false),
+}, ({ taskId, authorization, at, fingerprint, revision, force }) => callCli([
   'approve', taskId, '--authorization', authorization, ...(at ? ['--at', at] : ['--now']),
   ...(fingerprint ? ['--fingerprint', fingerprint] : []), ...(revision ? ['--revision', revision] : []),
+  ...(force ? ['--force'] : []),
 ]), { readOnly: false });
 tool('batch_authorize', 'Record one existing user instruction for the frozen tasks in a batch.', {
-  batchId, authorization: z.string().min(1), at: z.iso.datetime({ offset: true }).optional(),
-}, ({ batchId, authorization, at }) => callCli(['approve-batch', batchId, '--authorization', authorization, ...(at ? ['--at', at] : ['--now'])]), { readOnly: false });
+  batchId, authorization: z.string().min(1), at: z.iso.datetime({ offset: true }).optional(), force: z.boolean().default(false),
+}, ({ batchId, authorization, at, force }) => callCli(['approve-batch', batchId, '--authorization', authorization, ...(at ? ['--at', at] : ['--now']), ...(force ? ['--force'] : [])]), { readOnly: false });
 tool('task_cancel', 'Cancel an unstarted task; an unresolved platform write must be reconciled instead.', {
   taskId, reason: z.string().min(1).optional(),
 }, ({ taskId, reason }) => callCli(['cancel', taskId, ...(reason ? ['--reason', reason] : [])]), { readOnly: false });
@@ -147,13 +159,49 @@ tool('queue_resume', 'Resume paused tasks for an account or batch under their ex
   account: account.optional(), batchId: batchId.optional(),
 }, ({ account, batchId }) => callCli(['resume', ...(account ? ['--account', account] : []), ...(batchId ? ['--batch', batchId] : [])]), { readOnly: false });
 tool('task_execute', 'Start one authorized task in a separate worker. Returns immediately; use task_get for the outcome.', {
-  taskId,
-}, ({ taskId }) => startTaskWorker(taskId), { readOnly: false, browser: true });
+  taskId, window: windowMode.optional(), coverTimeout: z.number().int().min(10).max(900).optional(),
+}, ({ taskId, window, coverTimeout }) => startTaskWorker(taskId, { window, coverTimeout }), { readOnly: false, browser: true });
+tool('cover_repair', 'Repair an existing video note custom cover without uploading video or images, supporting idempotent retries on the same note.', {
+  account: account.optional(),
+  noteId: noteId.optional(),
+  fromTask: taskId.optional(),
+  packagePath: packagePath.optional(),
+  cover: packagePath.optional(),
+  title: z.string().optional(),
+  body: z.string().optional(),
+  topics: z.array(z.string()).max(10).optional(),
+  declarations: z.object({ original: z.boolean().optional(), aiGenerated: z.boolean().optional() }).optional(),
+  batchId: batchId.optional(),
+  force: z.boolean().default(false),
+  retry: z.boolean().default(true),
+  dryRun: z.boolean().default(false),
+  run: z.boolean().default(true),
+  window: windowMode.optional(),
+  coverTimeout: z.number().int().min(10).max(900).optional(),
+}, ({ account, noteId, fromTask, packagePath: pkg, cover, title, body, topics, declarations, batchId, force, retry, dryRun, run, window, coverTimeout }) => callCli([
+  'repair-cover',
+  ...(account ? ['--account', account] : []),
+  ...(noteId ? ['--note-id', noteId] : []),
+  ...(fromTask ? ['--from-task', fromTask] : []),
+  ...(pkg ? ['--package', pkg] : []),
+  ...(cover ? ['--cover', cover] : []),
+  ...(title != null ? ['--title', title] : []),
+  ...(body != null ? ['--body', body] : []),
+  ...(topics ? topics.flatMap(t => ['--topic', t]) : []),
+  ...(declarations ? ['--declarations', JSON.stringify(declarations)] : []),
+  ...(batchId ? ['--batch', batchId] : []),
+  ...(force ? ['--force'] : []),
+  ...(!retry ? ['--no-retry'] : []),
+  ...(dryRun ? ['--dry-run'] : []),
+  ...(!run ? ['--no-run'] : []),
+  ...(window ? ['--window', window] : []),
+  ...(coverTimeout != null ? ['--cover-timeout', String(coverTimeout)] : []),
+], { timeout: run && !dryRun ? 1_000_000 : 180_000 }), { readOnly: false, browser: true });
 tool('task_reconcile', 'Read platform state to resolve an interrupted or uncertain attempt. This never submits a post.', {
-  taskId, noteId: noteId.optional(), absent: z.boolean().default(false), reason: z.string().optional(),
-}, ({ taskId, noteId, absent, reason }) => callCli([
+  taskId, noteId: noteId.optional(), absent: z.boolean().default(false), reason: z.string().optional(), window: windowMode.optional(),
+}, ({ taskId, noteId, absent, reason, window }) => callCli([
   'reconcile', taskId, ...(noteId ? ['--note-id', noteId] : []),
-  ...(absent ? ['--absent'] : []), ...(reason ? ['--reason', reason] : []),
+  ...(absent ? ['--absent'] : []), ...(reason ? ['--reason', reason] : []), ...(window ? ['--window', window] : []),
 ]), { readOnly: false, browser: true });
 tool('task_handoff', 'Read a frozen task handoff with last phase, intended fields and manual recovery instructions.', { taskId },
   ({ taskId }) => callCli(['handoff', taskId]));
@@ -246,9 +294,51 @@ tool('backend_qualify', 'Benchmark read-only identity and inventory probes for t
 tool('backend_compare', 'Compare saved read-only backend qualification receipts for the same hashed account/profile.', {
   paths: z.array(packagePath).min(2).max(20),
 }, ({ paths }) => callCli(['compare-qualifications',...paths]));
+tool('drafts_audit', 'Audit creator drafts with active-task and explicit ID/title preservation whitelists.', {
+  account,
+  type: z.string().default('all'),
+  keepIds: z.array(z.string()).default([]),
+  keepTitles: z.array(z.string()).default([]),
+  keepActiveTasks: z.boolean().default(true),
+  keepUntitled: z.boolean().default(false),
+  keepRecentHours: z.number().min(0).optional(),
+  window: windowMode.optional(),
+}, ({ account, type, keepIds, keepTitles, keepActiveTasks, keepUntitled, keepRecentHours, window }) => callCli([
+  'drafts', 'audit', '--account', account, '--type', type,
+  ...keepIds.flatMap(id => ['--keep-id', id]),
+  ...keepTitles.flatMap(t => ['--keep-title', t]),
+  ...(!keepActiveTasks ? ['--no-keep-active-tasks'] : []),
+  ...(keepUntitled ? ['--keep-untitled'] : []),
+  ...(keepRecentHours != null ? ['--keep-recent-hours', String(keepRecentHours)] : []),
+  ...(window ? ['--window', window] : []),
+]), { readOnly: true, browser: true });
+tool('drafts_prune', 'Preview or apply safe draft cleanup preserving whitelisted draft IDs, active tasks and titles.', {
+  account,
+  type: z.string().default('all'),
+  keepIds: z.array(z.string()).default([]),
+  keepTitles: z.array(z.string()).default([]),
+  keepActiveTasks: z.boolean().default(true),
+  keepUntitled: z.boolean().default(false),
+  keepRecentHours: z.number().min(0).optional(),
+  maxDelete: z.number().int().min(1).max(1000).default(200),
+  apply: z.boolean().default(false),
+  receiptPath: packagePath.optional(),
+  window: windowMode.optional(),
+}, ({ account, type, keepIds, keepTitles, keepActiveTasks, keepUntitled, keepRecentHours, maxDelete, apply, receiptPath, window }) => callCli([
+  'drafts', 'prune', '--account', account, '--type', type,
+  ...keepIds.flatMap(id => ['--keep-id', id]),
+  ...keepTitles.flatMap(t => ['--keep-title', t]),
+  ...(!keepActiveTasks ? ['--no-keep-active-tasks'] : []),
+  ...(keepUntitled ? ['--keep-untitled'] : []),
+  ...(keepRecentHours != null ? ['--keep-recent-hours', String(keepRecentHours)] : []),
+  '--max-delete', String(maxDelete),
+  ...(receiptPath ? ['--receipt', receiptPath] : []),
+  ...(apply ? ['--apply'] : []),
+  ...(window ? ['--window', window] : []),
+]), { readOnly: false, browser: true });
 tool('queue_execute', 'Execute due authorized tasks for one bounded batch or account. A blocked account does not stop other eligible accounts.', {
-  account: account.optional(), batchId: batchId.optional(), limit: z.number().int().min(1).max(1000).default(10),
-}, async ({ account, batchId, limit }) => {
+  account: account.optional(), batchId: batchId.optional(), limit: z.number().int().min(1).max(1000).default(10), window: windowMode.optional(), coverTimeout: z.number().int().min(10).max(900).optional(),
+}, async ({ account, batchId, limit, window, coverTimeout }) => {
   if (!account && !batchId) throw new Error('queue_execute requires account or batchId');
   const plan = workerController.plan({ account, batchId });
   const intended = plan.tasks.filter(task => task.execution?.eligible).slice(0, limit);
@@ -258,8 +348,12 @@ tool('queue_execute', 'Execute due authorized tasks for one bounded batch or acc
   const logPath = path.join(logDir, `batch-${Date.now()}.log`);
   const log = await fs.open(logPath, 'wx', 0o600);
   try {
-    const child = spawn(process.execPath, [cli, 'worker-batch', ...(batchId ? ['--batch', batchId] : []),
-      ...(account ? ['--account', account] : []), '--limit', String(limit), '--log', logPath], {
+    const child = spawn(process.execPath, [
+      cli, 'worker-batch', ...(batchId ? ['--batch', batchId] : []),
+      ...(account ? ['--account', account] : []), '--limit', String(limit), '--log', logPath,
+      ...(window ? ['--window', window] : []),
+      ...(coverTimeout != null ? ['--cover-timeout', String(coverTimeout)] : []),
+    ], {
       env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd],
     });
     await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
@@ -268,8 +362,8 @@ tool('queue_execute', 'Execute due authorized tasks for one bounded batch or acc
       taskIds: intended.map(task => task.id), message: 'Use tasks_list and task_get for per-task outcomes; start is not submission.' };
   } finally { await log.close(); }
 }, { readOnly: false, browser: true });
-tool('account_audit', 'Read metrics and surface review candidates for the requested account.', { account, limit },
-  ({ account, limit }) => callCli(['audit', '--account', account, '--limit', String(limit)]), { browser: true });
+tool('account_audit', 'Read metrics and surface review candidates for the requested account.', { account, limit, window: windowMode.optional() },
+  ({ account, limit, window }) => callCli(['audit', '--account', account, '--limit', String(limit), ...(window ? ['--window', window] : [])]), { browser: true });
 
 server.registerResource('capabilities', 'rednote://capabilities', {
   description: 'RedNote Steward entry points and operating boundaries.', mimeType: 'application/json',

@@ -80,11 +80,19 @@ pending. Ordinary cover verification uses the recorded selection and a saved res
 change from before that stage. Historical tasks can use the independent cover-content
 evidence path above. Platform transformation may change its path; resource equality
 and image content comparison are recorded separately.
-If only the cover needs repair, use an edit package with `cover` and no `video`.
-The controller reads the existing video first and the adapter changes only the
-cover and copy, so recovery never uploads an already-saved video again. The
-cover preview wait defaults to 120 seconds and accepts `XHS_OPS_COVER_TIMEOUT`
-from 10 to 600 seconds.
+If only the cover needs repair, use `cover_repair` / `xhs-ops repair-cover` (or an edit package with `cover` and no `video`).
+It never uploads `--video` or `--images`, reads the existing video note first, and modifies only cover and copy.
+Controlled idempotent retries are supported (`--allow-retry` on `ingest` / `repair-cover` retry mode) so a failed cover repair on the same note does not deadlock on the identical task fingerprint (`--force` can also clear an unresolved cover-only attempt).
+Cover upload switches explicitly to the `上传封面` tab, verifies custom cover readiness before submission (legacy thumbnail or Mojito clear control plus rendered CDN preview comparison), and fails closed with `cover_preview_mismatch` before submit instead of falling back to an automatic first-frame crop.
+The cover preview wait defaults to 120 seconds and accepts `--cover-timeout` / `XHS_OPS_COVER_TIMEOUT` from 10 to 900 seconds (`XHS_OPS_UPLOAD_TIMEOUT` from 10 to 3600 seconds).
+
+## Foreground windows, drafts hygiene, and breakpoints
+
+Pass `--window foreground` (or configure `XHS_OPS_WINDOW`, `XHS_OPS_READ_WINDOW`, `XHS_OPS_WRITE_WINDOW`, and `XHS_OPS_TRACE`) when creator pages or cover uploads require an active foreground window or diagnostic trace.
+
+Use `drafts_audit` / `xhs-ops drafts audit --account ALIAS` and `drafts_prune` / `xhs-ops drafts prune --account ALIAS` to clean stale drafts safely. Whitelists automatically preserve active non-terminal queue tasks and explicit `--keep-id` / `--keep-title` protections; `prune` defaults to dry-run preview and requires `--apply`, refusing execution if any explicit `--keep-id` is missing.
+
+If execution hits a platform daily quota limit (`-14000`, `daily_quota_exceeded`), captcha/human verification (`verification_required`), or expired login (`auth_required`), the controller stops the current batch immediately and pauses the account queue (unless `--no-pause-on-breakpoint` is passed). Inspect blocker state and next actions with `queue_checkpoint` / `xhs-ops checkpoint` before resuming (`queue_resume` / `xhs-ops resume`).
 
 Metrics collection appends observations. Keep capture time, account, note and content version visible, and distinguish missing values from zero. Window changes are observations, not causal proof or instructions to rewrite.
 

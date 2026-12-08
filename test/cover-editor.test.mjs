@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import vm from 'node:vm';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
-import { applyCover } from '../adapters/opencli/xiaohongshu/cover-editor.mjs';
+import vm from 'node:vm';
+import { applyCover, verifyCoverPreview } from '../adapters/opencli/xiaohongshu/cover-editor.mjs';
 
 function coverPage(options = {}) {
   const observed = { uploads: 0, confirmations: 0, outsideClicks: 0, hovered: false, entryActivations: 0 };
@@ -24,6 +26,7 @@ function coverPage(options = {}) {
   const input = node({ accept: 'image/png,image/jpeg', files: [], closest: () => dialog });
   const button = node({ innerText: '完成', disabled: Boolean(options.disabled), click() {
     observed.confirmations++;
+    closed = true;
     preview.style.backgroundImage = options.unquoted
       ? 'url(https://example.invalid/selected.jpg?token=new)'
       : 'url("https://example.invalid/selected.jpg?token=new")';
@@ -177,4 +180,200 @@ test('two distinct active cover file inputs stop before attachment', async () =>
   await assert.rejects(applyCover(page, '/synthetic/cover.png'), /unique custom cover file input/);
   assert.equal(observed.uploads, 0);
   assert.equal(observed.confirmations, 0);
+});
+
+function advancedCoverPage({ mojito = false, requireTabSwitch = false, fixedModal = false, withNativeClick = true, removeInputAfterUpload = false } = {}) {
+  const observed = { uploads: 0, confirmations: 0, tabSwitches: 0, clicks: [] };
+  let opened = false;
+  let closed = false;
+  let tabSwitched = !requireTabSwitch;
+  let uploadedReady = false;
+
+  const node = (properties = {}) => {
+    const attrs = {};
+    const cls = String(properties.className || '').split(/\s+/).filter(Boolean);
+    return Object.defineProperties({
+      offsetParent: fixedModal ? null : {},
+      style: { display: 'block', visibility: 'visible', opacity: '1' },
+      attributes: attrs,
+      classList: { contains: name => cls.includes(name) },
+      getBoundingClientRect: () => ({ left: 10, top: 20, width: 320, height: 240 }),
+      setAttribute(name, value) { attrs[name] = value; },
+      removeAttribute(name) { delete attrs[name]; },
+      hasAttribute(name) { return Object.hasOwn(attrs, name); },
+      getAttribute(name) { return attrs[name] ?? null; },
+    }, Object.getOwnPropertyDescriptors(properties));
+  };
+
+  const preview = node({
+    className: 'default',
+    style: { display: 'block', visibility: 'visible', opacity: '1', backgroundImage: 'url("https://sns-img-bd.xhscdn.com/first-frame.jpg")' },
+  });
+  const decoyInput = node({
+    accept: 'image/png',
+    className: 'decoy-input',
+    closest: selector => selector?.includes('cover-plugin-preview') ? previewBox : null,
+  });
+  const previewBox = node({
+    className: 'cover-plugin-preview',
+    querySelectorAll: () => [decoyInput],
+  });
+  decoyInput.parentElement = previewBox;
+
+  const uploadInput = node({
+    accept: 'image/png,image/jpeg',
+    files: [],
+    closest: selector => selector?.includes('dialog') || selector?.includes('modal') ? dialog : null,
+  });
+  const tabButton = node({
+    innerText: '上传封面',
+    dispatchEvent() {},
+    click() {
+      observed.tabSwitches++;
+      tabSwitched = true;
+    },
+  });
+  const clearButton = node({
+    attributes: { 'aria-label': '清除已上传封面' },
+    getBoundingClientRect: () => (uploadedReady ? { left: 10, top: 10, width: 24, height: 24 } : { width: 0, height: 0 }),
+  });
+  clearButton.getAttribute = name => clearButton.attributes[name] ?? null;
+  clearButton.hasAttribute = name => Object.hasOwn(clearButton.attributes, name);
+
+  const confirmButton = node({
+    innerText: '完成',
+    disabled: false,
+    click() {
+      observed.confirmations++;
+      closed = true;
+      preview.style.backgroundImage = 'url("https://sns-img-bd.xhscdn.com/custom-cover.jpg")';
+    },
+  });
+  const thumbnailImg = node({
+    src: 'blob:https://example.invalid/uploaded-thumb',
+    complete: true,
+    naturalWidth: 240,
+    className: 'uploaded-thumbnail-img',
+    click() {},
+  });
+
+  const entry = node({
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 80, height: 30 }),
+    dispatchEvent() { opened = true; },
+    querySelector: () => null,
+  });
+  const dialog = node({
+    className: 'd-modal',
+    getBoundingClientRect: () => (opened && !closed ? { left: 0, top: 0, width: 600, height: 500 } : { width: 0, height: 0 }),
+    contains: el => (tabSwitched && !(removeInputAfterUpload && uploadedReady) ? el === uploadInput : false),
+    querySelector: selector => {
+      if (selector === '[aria-label="清除已上传封面"]') return uploadedReady && mojito ? clearButton : null;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (selector === 'input[type="file"]') return tabSwitched && !(removeInputAfterUpload && uploadedReady) ? [uploadInput] : [];
+      if (selector === 'img') return mojito ? [] : (uploadedReady ? [thumbnailImg] : []);
+      if (selector === '[class*="loading"], [class*="uploading"]') return [];
+      if (selector === 'button, [role="button"]') {
+        return [tabButton, ...(mojito && uploadedReady ? [clearButton] : []), confirmButton];
+      }
+      if (selector === '*') return [tabButton, confirmButton];
+      return [];
+    },
+  });
+
+  const all = [preview, previewBox, decoyInput, uploadInput, dialog, tabButton, clearButton, confirmButton, entry];
+  const document = {
+    querySelector(selector) {
+      if (selector.startsWith('.cover-plugin-preview .default[style')) return preview;
+      if (selector === 'input[data-rednote-cover-input="true"]') {
+        return !(removeInputAfterUpload && uploadedReady) && uploadInput.attributes['data-rednote-cover-input'] ? uploadInput : null;
+      }
+      if (selector === '[data-rednote-cover-dialog="true"]') return dialog.attributes['data-rednote-cover-dialog'] ? dialog : null;
+      if (selector === '.cover-plugin-preview .cover-edit-entry') return entry;
+      if (selector === '[data-steward-cover-choice="true"]') return thumbnailImg;
+      if (selector === '[data-steward-cover-confirm="true"]') return confirmButton;
+      return null;
+    },
+    querySelectorAll(selector) {
+      if (selector.startsWith('[data-steward-cover-preview]')) return all;
+      if (selector.includes('.cover-plugin-preview .default')) return [preview];
+      if (selector === '.cover-plugin-preview .cover-edit-entry') return [entry];
+      if (selector === 'input[type="file"]') return tabSwitched ? [decoyInput, uploadInput] : [decoyInput];
+      if (selector.startsWith('[role="dialog"]')) return opened && !closed ? [dialog] : [];
+      if (selector === 'button, [role="button"]') return [confirmButton];
+      return [];
+    },
+  };
+
+  const page = {
+    evaluate: async source => {
+      const result = vm.runInNewContext(`(${source})`, {
+        document,
+        window: {
+          getComputedStyle: el => el.style || { display: 'block', visibility: 'visible', opacity: '1' },
+        },
+        getComputedStyle: el => el.style || { display: 'block', visibility: 'visible', opacity: '1' },
+        MouseEvent: class { constructor(t, o) { this.type = t; this.options = o; } },
+        PointerEvent: class { constructor(t, o) { this.type = t; this.options = o; } },
+      });
+      return typeof result === 'function' ? result() : result;
+    },
+    hover: async () => {},
+    setFileInput: async (files, selector) => {
+      observed.uploads++;
+      assert.equal(selector, 'input[data-rednote-cover-input="true"]');
+      uploadInput.files = [{ name: path.basename(files[0]) }];
+      uploadedReady = true;
+    },
+    ...(withNativeClick ? {
+      click: async selector => {
+        observed.clicks.push(selector);
+        if (selector === '[data-steward-cover-confirm="true"]') confirmButton.click();
+      },
+    } : {}),
+    wait: async () => {},
+  };
+  return { page, observed };
+}
+
+test('fixed modal with offsetParent=null switches to 上传封面 tab and excludes .cover-plugin-preview', async () => {
+  const { page, observed } = advancedCoverPage({ fixedModal: true, requireTabSwitch: true, mojito: false });
+  const result = await applyCover(page, '/synthetic/cover.png', { verifyPreview: false });
+  assert.equal(observed.tabSwitches, 1);
+  assert.equal(observed.uploads, 1);
+  assert.equal(result.selectionMode, 'cdp-native');
+  assert.equal(result.editorMode, 'legacy');
+  assert.deepEqual(observed.clicks, ['[data-steward-cover-choice="true"]', '[data-steward-cover-confirm="true"]']);
+});
+
+test('Mojito cover dialog uses clear-button readiness and native CDP confirmation by default', async () => {
+  const { page, observed } = advancedCoverPage({ fixedModal: true, mojito: true, removeInputAfterUpload: true });
+  const result = await applyCover(page, '/synthetic/cover.png', { verifyPreview: false });
+  assert.equal(observed.uploads, 1);
+  assert.equal(result.editorMode, 'mojito');
+  assert.equal(result.selectionMode, 'cdp-native');
+  assert.equal(result.fileSelectionEvidence, 'mojito-clear-button-and-ready');
+  assert.deepEqual(observed.clicks, ['[data-steward-cover-confirm="true"]']);
+});
+
+test('verifyCoverPreview rejects first-frame fallback mismatch and passes when CDN cover matches', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rednote-cover-preview-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const coverFile = path.join(dir, 'cover.png');
+  await fs.writeFile(coverFile, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64'));
+
+  await assert.rejects(
+    verifyCoverPreview(coverFile, 'https://sns-img-bd.xhscdn.com/first-frame.jpg', {
+      fetchPreview: async () => Buffer.from('first-frame-bytes'),
+      compare: async () => ({ matched: false, score: 0.8606, method: 'ffmpeg-ssim' }),
+    }),
+    error => error.code === 'cover_preview_mismatch' && /0\.8606/.test(error.message),
+  );
+
+  const ok = await verifyCoverPreview(coverFile, 'https://sns-img-bd.xhscdn.com/custom.jpg', {
+    fetchPreview: async () => Buffer.from('custom-bytes'),
+    compare: async () => ({ matched: true, score: 0.992, method: 'ffmpeg-ssim' }),
+  });
+  assert.equal(ok.matched, true);
 });

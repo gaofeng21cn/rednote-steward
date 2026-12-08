@@ -3,7 +3,44 @@ import { fileURLToPath } from 'node:url';
 import { createProgressReader } from './progress.mjs';
 
 const runner = fileURLToPath(new URL('../opencli-runner.mjs', import.meta.url));
-const browserArgs = ['--window', 'background', '--keep-tab', 'false', '-f', 'json'];
+const VALID_WINDOWS = new Set(['background', 'foreground']);
+const VALID_TRACES = new Set(['off', 'on', 'retain-on-failure']);
+
+export function resolveWindow(mode = 'read', explicitWindow) {
+  const envWindow = mode === 'write' ? process.env.XHS_OPS_WRITE_WINDOW : process.env.XHS_OPS_READ_WINDOW;
+  const candidate = [explicitWindow, envWindow, process.env.XHS_OPS_WINDOW, 'background']
+    .find(value => typeof value === 'string' && value.trim().length > 0);
+  const value = String(candidate || 'background').trim();
+  if (!VALID_WINDOWS.has(value)) {
+    throw new Error(`Invalid browser window "${value}"; expected background or foreground`);
+  }
+  return value;
+}
+
+export function resolveTrace(mode = 'read', explicitTrace) {
+  const raw = explicitTrace ?? (mode === 'write' ? process.env.XHS_OPS_TRACE : undefined);
+  if (raw == null || String(raw).trim() === '') return null;
+  const trimmed = String(raw).trim().toLowerCase();
+  const normalized = ['1', 'true'].includes(trimmed) ? 'on'
+    : ['0', 'false'].includes(trimmed) ? 'off'
+    : trimmed;
+  if (!VALID_TRACES.has(normalized)) {
+    throw new Error(`Invalid trace mode "${raw}"; expected off, on, or retain-on-failure`);
+  }
+  return normalized;
+}
+
+export function browserArgsFor({ mode = 'read', window, keepTab = false, trace } = {}) {
+  const resolvedWindow = resolveWindow(mode, window);
+  const resolvedTrace = resolveTrace(mode, trace);
+  const args = ['--window', resolvedWindow, '--keep-tab', keepTab ? 'true' : 'false'];
+  if (resolvedTrace) {
+    args.push('--trace', resolvedTrace);
+  }
+  args.push('-f', 'json');
+  return args;
+}
+
 export function extractJson(stdout) {
   try { return JSON.parse(stdout.trim()); } catch { /* OpenCLI may prefix diagnostics. */ }
   for (const [index, char] of [...stdout].entries()) {
@@ -12,6 +49,7 @@ export function extractJson(stdout) {
   }
   return null;
 }
+
 export function runOpencli(args, { timeoutMs = 300_000, profile, onSpawn, onProgress } = {}) {
   return new Promise(resolve => {
     const override = process.env.XHS_OPS_OPENCLI_BIN;
@@ -22,7 +60,13 @@ export function runOpencli(args, { timeoutMs = 300_000, profile, onSpawn, onProg
     if (onProgress) env.XHS_OPS_PROGRESS = '1';
     if (profile) env.OPENCLI_PROFILE = profile;
     // Let OpenCLI report a timeout before the outer process deadline kills it.
-    const browserSeconds = Math.max(1, Math.floor((timeoutMs - Math.min(5000, timeoutMs / 2)) / 1000));
+    const defaultBrowserSeconds = Math.max(1, Math.floor((timeoutMs - Math.min(5000, timeoutMs / 2)) / 1000));
+    const configuredBrowserTimeout = process.env.XHS_OPS_BROWSER_TIMEOUT != null
+      ? Number(process.env.XHS_OPS_BROWSER_TIMEOUT)
+      : null;
+    const browserSeconds = Number.isInteger(configuredBrowserTimeout) && configuredBrowserTimeout >= 1
+      ? Math.min(configuredBrowserTimeout, Math.max(1, Math.floor(timeoutMs / 1000)))
+      : defaultBrowserSeconds;
     env.OPENCLI_BROWSER_COMMAND_TIMEOUT = String(browserSeconds);
     const child = spawn(executable, argv, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '', timedOut = false, settled = false, escalation, spawnSetupError = false;
@@ -59,25 +103,68 @@ export function runOpencli(args, { timeoutMs = 300_000, profile, onSpawn, onProg
     child.on('close', finish);
   });
 }
-export function readAccount(profile) {
-  return runOpencli(['xiaohongshu', 'steward-account', ...browserArgs], { timeoutMs: 60_000, profile });
+
+export function readAccount(profile, { window } = {}) {
+  return runOpencli(['xiaohongshu', 'steward-account', ...browserArgsFor({ mode: 'read', window })], { timeoutMs: 60_000, profile });
 }
-export function readInventory(limit = 30, profile, { includeMeta = false } = {}) {
+
+export function readInventory(limit = 30, profile, { includeMeta = false, window } = {}) {
   return runOpencli([
     'xiaohongshu',
     'inventory',
     '--limit',
     String(limit),
     ...(includeMeta ? ['--include-meta', 'true'] : []),
-    ...browserArgs,
+    ...browserArgsFor({ mode: 'read', window }),
   ], { profile });
 }
-export function readNote(id, profile, noteType = 'normal', { coverHash = false } = {}) {
-  return runOpencli(['xiaohongshu', 'steward-read-note', id, '--note-type', noteType, ...(coverHash ? ['--cover-hash', 'true'] : []), ...browserArgs], { profile });
+
+export function readNote(id, profile, noteType = 'normal', { coverHash = false, window } = {}) {
+  return runOpencli([
+    'xiaohongshu',
+    'steward-read-note',
+    id,
+    '--note-type',
+    noteType,
+    ...(coverHash ? ['--cover-hash', 'true'] : []),
+    ...browserArgsFor({ mode: 'read', window }),
+  ], { profile });
 }
-export function readMetrics(limit = 120, profile) {
-  return runOpencli(['xiaohongshu', 'creator-notes-summary', '--limit', String(limit), '--timeout', '600', ...browserArgs], { timeoutMs: 660_000, profile });
+
+export function readMetrics(limit = 120, profile, { window } = {}) {
+  return runOpencli([
+    'xiaohongshu',
+    'creator-notes-summary',
+    '--limit',
+    String(limit),
+    '--timeout',
+    '600',
+    ...browserArgsFor({ mode: 'read', window }),
+  ], { timeoutMs: 660_000, profile });
 }
+
+export function readDrafts(type = 'video', profile, { window } = {}) {
+  return runOpencli([
+    'xiaohongshu',
+    'drafts',
+    '--type',
+    type,
+    ...browserArgsFor({ mode: 'read', window }),
+  ], { timeoutMs: 120_000, profile });
+}
+
+export function deleteDraft(id, type = 'video', profile, { execute = false, window } = {}) {
+  return runOpencli([
+    'xiaohongshu',
+    'draft-delete',
+    id,
+    '--type',
+    type,
+    ...(execute ? ['--execute'] : []),
+    ...browserArgsFor({ mode: 'write', window }),
+  ], { timeoutMs: 120_000, profile });
+}
+
 function declarationArgs(task) {
   const desired = task.declarations;
   if (!desired) return [];
@@ -89,39 +176,72 @@ function declarationArgs(task) {
   }
   return args;
 }
+
 function imagePathsArg(images) {
   const paths = images.map(image => image.path);
   return paths.some(imagePath => String(imagePath).includes(',')) ? JSON.stringify(paths) : paths.join(',');
 }
-export function publishArgs(task, { prepareOnly = false, keepTab = false } = {}) {
+
+function resolveUploadTimeout(uploadTimeout) {
+  const raw = uploadTimeout ?? process.env.XHS_OPS_UPLOAD_TIMEOUT;
+  if (raw == null || raw === '') return null;
+  const seconds = Number(raw);
+  if (!Number.isInteger(seconds) || seconds < 10 || seconds > 3600) {
+    throw new Error('XHS_OPS_UPLOAD_TIMEOUT must be between 10 and 3600 seconds');
+  }
+  return seconds;
+}
+
+function resolveCoverTimeout(coverTimeout) {
+  const raw = coverTimeout ?? process.env.XHS_OPS_COVER_TIMEOUT;
+  if (raw == null || raw === '') return null;
+  const seconds = Number(raw);
+  if (!Number.isInteger(seconds) || seconds < 10 || seconds > 900) {
+    throw new Error('XHS_OPS_COVER_TIMEOUT must be between 10 and 900 seconds');
+  }
+  return seconds;
+}
+
+export function publishArgs(task, { prepareOnly = false, keepTab = false, window, uploadTimeout, coverTimeout, trace } = {}) {
   const args = ['xiaohongshu', 'steward-publish', task.body, '--title', task.title];
   if (task.video) args.push('--video', task.video.path);
   else args.push('--images', imagePathsArg(task.images));
   if (task.cover) args.push('--cover', task.cover.path);
-  args.push('--topics', task.topics.join(','), ...declarationArgs(task), ...(prepareOnly ? ['--prepare-only', 'true'] : []),
-    ...(keepTab ? ['--window', 'background', '--keep-tab', 'true', '-f', 'json'] : browserArgs));
+  args.push('--topics', task.topics.join(','));
+  const uploadSeconds = resolveUploadTimeout(uploadTimeout);
+  if (task.video && uploadSeconds != null) args.push('--upload-timeout', String(uploadSeconds));
+  const coverSeconds = resolveCoverTimeout(coverTimeout);
+  if (coverSeconds != null) args.push('--cover-timeout', String(coverSeconds));
+  args.push(
+    ...declarationArgs(task),
+    ...(prepareOnly ? ['--prepare-only', 'true'] : []),
+    ...browserArgsFor({ mode: 'write', window, keepTab, trace }),
+  );
   return args;
 }
-export function editArgs(task, { prepareOnly = false, keepTab = false } = {}) {
+
+export function editArgs(task, { prepareOnly = false, keepTab = false, window, uploadTimeout, coverTimeout, trace } = {}) {
   const args = ['xiaohongshu', 'edit-note', task.source_note_id, '--title', task.title,
     '--content', task.body, '--topics', task.topics.join(',')];
   if (task.images.length) args.push('--images', imagePathsArg(task.images));
   if (task.video) args.push('--video', task.video.path);
   if (task.cover) args.push('--cover', task.cover.path);
-  if (process.env.XHS_OPS_COVER_TIMEOUT != null) {
-    const seconds = Number(process.env.XHS_OPS_COVER_TIMEOUT);
-    if (!Number.isInteger(seconds) || seconds < 10 || seconds > 600) {
-      throw new Error('XHS_OPS_COVER_TIMEOUT must be between 10 and 600 seconds');
-    }
-    args.push('--cover-timeout', String(seconds));
-  }
-  args.push(...declarationArgs(task), ...(prepareOnly ? ['--prepare-only', 'true'] : []),
-    ...(keepTab ? ['--window', 'background', '--keep-tab', 'true', '-f', 'json'] : browserArgs));
+  const uploadSeconds = resolveUploadTimeout(uploadTimeout);
+  if (task.video && uploadSeconds != null) args.push('--upload-timeout', String(uploadSeconds));
+  const coverSeconds = resolveCoverTimeout(coverTimeout);
+  if (coverSeconds != null) args.push('--cover-timeout', String(coverSeconds));
+  args.push(
+    ...declarationArgs(task),
+    ...(prepareOnly ? ['--prepare-only', 'true'] : []),
+    ...browserArgsFor({ mode: 'write', window, keepTab, trace }),
+  );
   return args;
 }
+
 export function rowOf(value) { return Array.isArray(value) ? value[0] : value; }
-export async function verifiedIdentity(account) {
-  const response = await readAccount(account.profile);
+
+export async function verifiedIdentity(account, { window } = {}) {
+  const response = await readAccount(account.profile, { window });
   const identity = rowOf(response.json);
   if (response.exitCode !== 0 || identity?.logged_in !== true) {
     throw new Error(response.stderr.trim() || 'Xiaohongshu login required');
