@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "packageFormat": "opl.package.v2",
+  "product": "rednote-steward",
+  "version": "0.2.16",
+  "sourceRevision": "dbf538e958e39df2b9fa8a423c5cf8262e0b1662",
+  "sourceDirty": true,
+  "generatedAt": "2026-12-09T05:04:50.975Z",
+  "content": {
+    "algorithm": "sha256",
+    "canonicalization": "ordered_path_length_file_length_bytes",
+    "digest": "sha256:e0da5073b8064a53964f0915efba0da83b11b7ce4461bcf03721b3c2af4c4275",
+    "files": 80
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "4.6.7",
+    "@jackwener/opencli": "1.8.5"
+  },
+  "browserBridge": {
+    "version": "1.0.26",
+    "url": "https://github.com/jackwener/OpenCLI/releases/download/v2.0.2/opencli-extension-v1.0.26.zip",
+    "sha256": "2b2eff46fe4a21a0b02516e743005066e6317b48f15455c1c7b07f69ad7af211"
+  },
+  "qualification": []
+}
