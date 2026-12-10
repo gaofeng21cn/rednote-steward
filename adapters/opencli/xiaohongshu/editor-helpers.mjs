@@ -11,6 +11,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { emitProgress } from '../../../src/lib/progress.mjs';
+import { ensureLockFreePage, pumpCompositorFrame } from './lockfree.mjs';
 import { assertCreatorLocation } from './page-check.mjs';
 import {
   ArgumentError,
@@ -139,12 +140,14 @@ async function waitFor(page, predicate, timeoutMs, intervalMs, label) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (await predicate()) return;
+    await pumpCompositorFrame(page);
     await page.wait({ time: intervalMs / 1000 });
   }
   throw new TimeoutError(label, Math.ceil(timeoutMs / 1000));
 }
 
 async function waitForEditor(page) {
+  await ensureLockFreePage(page);
   await waitFor(
     page,
     async () =>
@@ -162,6 +165,7 @@ async function waitForEditor(page) {
 
 async function openEditor(page, noteId, noteType = 'normal') {
   await page.goto(editUrl(noteId, noteType));
+  await ensureLockFreePage(page);
   await waitForEditor(page);
   const currentUrl = String(await page.evaluate('location.href'));
   assertCreatorLocation(currentUrl);

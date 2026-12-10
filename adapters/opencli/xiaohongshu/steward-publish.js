@@ -18,6 +18,7 @@ import {
   waitFor, waitForEditor, readEditor, fillTitle, fillBody, replaceTopics,
   normalizeForComparison, sameTopics, IMAGE_INPUT_SELECTOR,
 } from './editor-helpers.mjs';
+import { ensureLockFreePage } from './lockfree.mjs';
 import { withOwnedTabCleanup } from './owned-tab.mjs';
 
 const VIDEO_INPUT = 'input[type="file"][accept*="video"], input[type="file"][accept*=".mp4"], input[type="file"][accept*=".mov"]';
@@ -48,6 +49,7 @@ export function validatePublishInput(kwargs) {
 
 export async function selectPublishSurface(page, kind) {
   await page.goto(`${PUBLISH_URL}&target=${kind}`);
+  await ensureLockFreePage(page);
   await page.wait({ time: 1 });
   const url = String(await page.evaluate('location.href'));
   assertCreatorLocation(url);

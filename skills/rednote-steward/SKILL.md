@@ -86,9 +86,9 @@ Controlled idempotent retries are supported (`--allow-retry` on `ingest` / `repa
 Cover upload switches explicitly to the `上传封面` tab, verifies custom cover readiness before submission (legacy thumbnail or Mojito clear control plus rendered CDN preview comparison), and fails closed with `cover_preview_mismatch` before submit instead of falling back to an automatic first-frame crop.
 The cover preview wait defaults to 120 seconds and accepts `--cover-timeout` / `XHS_OPS_COVER_TIMEOUT` from 10 to 900 seconds (`XHS_OPS_UPLOAD_TIMEOUT` from 10 to 3600 seconds).
 
-## Foreground windows, drafts hygiene, and breakpoints
+## Foreground windows, lock-screen immunity, drafts hygiene, and breakpoints
 
-Pass `--window foreground` (or configure `XHS_OPS_WINDOW`, `XHS_OPS_READ_WINDOW`, `XHS_OPS_WRITE_WINDOW`, and `XHS_OPS_TRACE`) when creator pages or cover uploads require an active foreground window or diagnostic trace.
+Pass `--window foreground` (or configure `XHS_OPS_WINDOW=foreground`, `XHS_OPS_READ_WINDOW=foreground`, `XHS_OPS_WRITE_WINDOW=foreground`, and `XHS_OPS_TRACE=retain-on-failure`) for unattended creator operations and cover uploads. Starting in `v0.2.18`, the Xiaohongshu OpenCLI adapters include built-in macOS lock-screen and window-occlusion immunity (`lockfree.mjs`: `visibilityState` normalization, 24ms `requestAnimationFrame` watchdog, zero-duration modal transitions when natively occluded, and a `32x32 Page.captureScreenshot` C++ compositor `BeginMainFrame` pump), so publishing, in-place video/copy replacement, Mojito canvas custom-cover confirmation, and same-note readback run unattended under `caffeinate -dimsu` without physically unlocking the macOS screen (`CGSSessionScreenIsLocked = true` is NOT a blocker; never halt or ask the user to unlock the screen). Keep a single unminimized Chrome window positioned inside the primary display bounds (e.g. `{40, 40, 1440, 920}`).
 
 Use `drafts_audit` / `xhs-ops drafts audit --account ALIAS` and `drafts_prune` / `xhs-ops drafts prune --account ALIAS` to clean stale drafts safely. Whitelists automatically preserve active non-terminal queue tasks and explicit `--keep-id` / `--keep-title` protections; `prune` defaults to dry-run preview and requires `--apply`, refusing execution if any explicit `--keep-id` is missing.
 

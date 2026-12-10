@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { compareCoverImages } from '../../../src/lib/cover-evidence.mjs';
 import { waitFor } from './editor-helpers.mjs';
+import { ensureLockFreePage, pumpCompositorFrame } from './lockfree.mjs';
 
 const DIALOG_SELECTOR = '[role="dialog"], .d-modal, .d-drawer, [class*="cover-dialog"], [class*="cover-modal"]';
 const INPUT_SELECTOR = 'input[data-rednote-cover-input="true"]';
@@ -198,6 +199,7 @@ export async function applyCover(page, cover, {
   compare = compareCoverImages,
 } = {}) {
   const filename = path.basename(cover);
+  await ensureLockFreePage(page);
   const before = await page.evaluate(previewSourceScript);
   const previewSelector = await page.evaluate(`() => {
     ${IS_VIS_HELPER}
@@ -353,6 +355,7 @@ export async function applyCover(page, cover, {
   console.error('Cover stage: file input ready');
   await attachFiles(page, [cover], selector, { direct: process.env.XHS_HANDOFF_DIRECT_COVER === '1' });
   console.error('Cover stage: file attachment acknowledged');
+  await ensureLockFreePage(page);
 
   try {
     await waitFor(page, async () => Boolean(await page.evaluate(selectionStateScript(filename, previousSources))),
@@ -411,10 +414,16 @@ export async function applyCover(page, cover, {
     if (choice.hasThumbnail) {
       await page.click('[data-steward-cover-choice="true"]');
       await page.wait({ time: 0.5 });
+    } else if (typeof page.cdp === 'function') {
+      // Let Mojito's cropper canvas finish decoding and painting the uploaded file under lock screen.
+      await pumpCompositorFrame(page);
+      await page.wait({ time: 0.6 });
+      await pumpCompositorFrame(page);
     }
     await waitFor(page, async () => Boolean(await page.evaluate(
       selectionStateScript(filename, previousSources, 'locate-confirm'))), 12_000, 400, 'uploaded cover confirmation');
     await page.click('[data-steward-cover-confirm="true"]');
+    await pumpCompositorFrame(page);
     selected = { ...choice, thumbnailSelected: true, confirmationClicked: true, selectionMode: 'cdp-native' };
   } else {
     const readyState = await page.evaluate(selectionStateScript(filename, previousSources));
@@ -424,11 +433,16 @@ export async function applyCover(page, cover, {
         throw new CommandExecutionError('The newly uploaded cover thumbnail could not be selected');
       }
       await page.wait({ time: 1 });
+    } else if (typeof page.cdp === 'function') {
+      await pumpCompositorFrame(page);
+      await page.wait({ time: 0.6 });
+      await pumpCompositorFrame(page);
     }
     await waitFor(page, async () => {
       selected = await page.evaluate(selectionStateScript(filename, previousSources, 'confirm'));
       return selected?.confirmationClicked === true;
     }, 12_000, 400, 'confirming the uploaded cover');
+    await pumpCompositorFrame(page);
     selected = { ...selected, thumbnailSelected: true, selectionMode: 'dom-fallback' };
   }
 
@@ -438,31 +452,56 @@ export async function applyCover(page, cover, {
 
   // Keep submission outside a visibly open cover editor.
   let after = before;
+  const confirmStartedAt = Date.now();
+  let confirmRetries = 0;
   try {
     await waitFor(page, async () => {
+      await pumpCompositorFrame(page);
       after = await page.evaluate(previewSourceScript);
       const visible = await page.evaluate(`() => {
         ${IS_VIS_HELPER}
         const dialog = document.querySelector(${JSON.stringify(ACTIVE_DIALOG_SELECTOR)});
         return isVis(dialog);
       }`);
-      return Boolean(!visible && after && after !== before);
+      if (!visible && after && after !== before) return true;
+      if (visible && typeof page.cdp === 'function' && confirmRetries < 2 && Date.now() - confirmStartedAt >= (confirmRetries === 0 ? 2_500 : 6_000)) {
+        const busy = await page.evaluate(`() => {
+          ${IS_VIS_HELPER}
+          const dialog = document.querySelector(${JSON.stringify(ACTIVE_DIALOG_SELECTOR)});
+          if (!isVis(dialog)) return true;
+          return Array.from(dialog.querySelectorAll('[class*="loading"], [class*="uploading"], .d-spin')).some(isVis);
+        }`);
+        if (!busy) {
+          confirmRetries += 1;
+          await ensureLockFreePage(page);
+          const ready = await page.evaluate(selectionStateScript(filename, previousSources, confirmRetries === 1 && nativeClickEnabled ? 'locate-confirm' : 'confirm'));
+          if (ready && confirmRetries === 1 && nativeClickEnabled) {
+            try { await page.click('[data-steward-cover-confirm="true"]'); } catch {}
+          }
+          await pumpCompositorFrame(page);
+        }
+      }
+      return false;
     }, Math.min(previewTimeoutMs, 60_000), 400, 'confirmed cover and closed editor');
   } catch (error) {
     const state = await page.evaluate(`() => {
       ${IS_VIS_HELPER}
       const dialog = document.querySelector(${JSON.stringify(ACTIVE_DIALOG_SELECTOR)});
+      const canvases = Array.from(dialog?.querySelectorAll('canvas') || []).map(c => ({ w: c.width, h: c.height }));
       return {
         open: isVis(dialog),
+        nativelyOccluded: typeof window !== 'undefined' && typeof window.__stewardIsNativelyOccluded === 'function' ? window.__stewardIsNativelyOccluded() : null,
+        canvases,
         messages: (document.body?.innerText || '').split(String.fromCharCode(10)).map(s => s.trim())
           .filter(s => /PK|封面|裁剪|上传失败|确定|完成|取消/.test(s) && s.length < 100).slice(-35),
         controls: Array.from(dialog?.querySelectorAll('button,[role="button"],[role="switch"],input[type="checkbox"]') || [])
           .filter(isVis)
           .map(el => ({ text: (el.innerText || '').trim(), title: el.title,
+            disabled: Boolean(el.disabled || el.hasAttribute?.('disabled') || el.getAttribute?.('aria-disabled') === 'true'),
             checked: el.checked ?? el.getAttribute?.('aria-checked'), role: el.getAttribute?.('role') })),
       };
     }`);
-    console.error('Cover confirmation feedback:', JSON.stringify(state));
+    console.error('Cover confirmation feedback:', JSON.stringify({ ...state, before, after, confirmRetries }));
     throw error;
   }
 
