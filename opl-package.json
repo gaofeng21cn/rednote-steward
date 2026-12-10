@@ -2,7 +2,7 @@
   "schema_version": "opl.package.v2",
   "identity": {
     "id": "rednote-steward",
-    "version": "0.2.18",
+    "version": "0.3.0",
     "intent": "extension",
     "name": {
       "zh-CN": "RedNote Steward",
@@ -48,7 +48,7 @@
       {
         "id": "rednote-steward",
         "path": "./skills/rednote-steward",
-        "exposure": "default"
+        "exposure": "opt_in"
       }
     ],
     "mcp_servers": [

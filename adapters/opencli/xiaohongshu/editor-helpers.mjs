@@ -11,6 +11,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { emitProgress } from '../../../src/lib/progress.mjs';
+import {
+  SEMANTIC_BODY_SELECTOR,
+  SEMANTIC_TITLE_SELECTOR,
+  captureDomDriftSnapshot,
+} from '../../../src/lib/resilience.mjs';
 import { ensureLockFreePage, pumpCompositorFrame } from './lockfree.mjs';
 import { assertCreatorLocation } from './page-check.mjs';
 import {
@@ -22,8 +27,8 @@ import {
 const CREATOR_ORIGIN = 'https://creator.xiaohongshu.com';
 const EDIT_PATH = '/publish/update';
 const SUCCESS_PATH = '/publish/editSuccess';
-const TITLE_SELECTOR = 'input[placeholder*="标题"]';
-const BODY_SELECTOR = '.tiptap.ProseMirror';
+const TITLE_SELECTOR = SEMANTIC_TITLE_SELECTOR;
+const BODY_SELECTOR = SEMANTIC_BODY_SELECTOR;
 const IMAGE_INPUT_SELECTOR = [
   'input[type="file"][accept*="image"]',
   'input[type="file"][accept*=".jpg"]',
@@ -148,19 +153,27 @@ async function waitFor(page, predicate, timeoutMs, intervalMs, label) {
 
 async function waitForEditor(page) {
   await ensureLockFreePage(page);
-  await waitFor(
-    page,
-    async () =>
-      Boolean(await page.evaluate(
-        `(titleSelector => {
-          const title = Array.from(document.querySelectorAll(titleSelector)).find((el) => el.offsetParent !== null);
-          return title ? 'ready' : '';
-        })(${JSON.stringify(TITLE_SELECTOR)})`,
-      )),
-    60000,
-    500,
-    'Xiaohongshu note editor',
-  );
+  try {
+    await waitFor(
+      page,
+      async () =>
+        Boolean(await page.evaluate(
+          `(titleSelector => {
+            const title = Array.from(document.querySelectorAll(titleSelector)).find((el) => el.offsetParent !== null);
+            return title ? 'ready' : '';
+          })(${JSON.stringify(TITLE_SELECTOR)})`,
+        )),
+      60000,
+      500,
+      'Xiaohongshu note editor',
+    );
+  } catch (error) {
+    await captureDomDriftSnapshot(page, {
+      workspaceDir: process.env.REDNOTE_STEWARD_WORKSPACE || null,
+      reason: 'waitForEditor_timeout',
+    });
+    throw error;
+  }
 }
 
 async function openEditor(page, noteId, noteType = 'normal') {
