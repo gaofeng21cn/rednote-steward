@@ -237,3 +237,10 @@ xhs-ops report
 ```
 
 Metrics and inspection candidates help decide what deserves attention. Collection appends observations; `metrics-history` retains the account, note and capture time for comparison. Keep content judgment with the author and assistant: understand what a post was sharing, improve the concrete issue, and preserve a mature series when its content already works. For photographs, retain the original and make requested exposure, white-balance, contrast or light sharpening adjustments as separate derivatives. [Account operations](operations.md) covers the catalog, incremental inspection policy, media lineage, metric history and backups.
+
+## Unattended macOS lock-screen resilience
+
+On macOS, `loginwindow` screen lock (`CGSSessionScreenIsLocked`) or window occlusion triggers Chromium `MacWebContentsOcclusion`, pausing Blink's native `requestAnimationFrame` loop and CSS modal close transitions while leaving an already-running Chrome session's cookies decrypted in memory.
+
+Starting in `0.2.18`, the packaged Xiaohongshu adapter (`lockfree.mjs`) automatically normalizes occluded visibility state, installs a 24 ms self-healing `requestAnimationFrame` watchdog, zeroes modal transition durations while natively occluded, and pumps real compositor `BeginMainFrame` cycles through a minimal `32x32` `Page.captureScreenshot` CDP clip. Keep the host awake with `caffeinate -dimsu`, run write and readback commands with `XHS_OPS_WINDOW=foreground`, and do not restart Chrome while the macOS Keychain is locked.
+
