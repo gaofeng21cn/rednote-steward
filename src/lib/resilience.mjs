@@ -16,10 +16,11 @@ export const CREATOR_SEMANTIC_ANCHORS = Object.freeze({
     '[role="textbox"][aria-label*="标题"]',
   ],
   bodySelectors: [
+    '[role="textbox"][aria-multiline="true"]',
     '[role="textbox"][contenteditable="true"]',
     '.tiptap.ProseMirror[contenteditable="true"]',
     '.tiptap.ProseMirror',
-    '[contenteditable="true"][data-placeholder]',
+    'div[contenteditable="true"]:not([role="button"])',
   ],
   publishButtonLabels: ['发布', '保存修改', '确认发布', '保存'],
   topicTriggerLabels: ['话题', '#话题'],
