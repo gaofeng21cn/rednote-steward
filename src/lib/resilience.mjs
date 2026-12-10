@@ -16,8 +16,8 @@ export const CREATOR_SEMANTIC_ANCHORS = Object.freeze({
     '[role="textbox"][aria-label*="标题"]',
   ],
   bodySelectors: [
-    '[role="textbox"][aria-multiline="true"]',
     '[role="textbox"][contenteditable="true"]',
+    '[role="textbox"][aria-multiline="true"]',
     '.tiptap.ProseMirror[contenteditable="true"]',
     '.tiptap.ProseMirror',
     'div[contenteditable="true"]:not([role="button"])',
