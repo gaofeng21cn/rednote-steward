@@ -807,3 +807,74 @@ test('executeBatch stops immediately and auto-pauses queue on -14000 quota and c
     assert.ok(cp.json.nextActions.length >= 1);
   }
 });
+
+test('Regression (SM-013 & SM-025): update CAS guards reject stale attemptId/state, and repair-cover recovers dead preflight-crashed running tasks while blocking live PIDs', async t => {
+  const { Controller } = await import('../src/lib/controller.mjs');
+  const f = await fixture(t);
+  const noteId = '00000000000000000000000c';
+  const original = {
+    noteId,
+    title: 'Original CAS title',
+    body: 'Original caption',
+    topics: [{ id: 't1', name: '城市漫步' }],
+    imageCount: 0,
+    mediaType: 'video',
+    videoPresent: true,
+    video: { src: 'https://example.invalid/source-cas.mp4', duration: 22.0 },
+    cover: { url: 'https://example.invalid/default-cas-cover.jpg' },
+    verification: { title: true, body: true, nativeTopics: true, imageCount: true },
+  };
+  await fs.writeFile(f.env.FAKE_OPENCLI_STATE, JSON.stringify({ notes: [original], writes: 0 }));
+
+  const pkgDir = await f.content('Cover orphan recovery', {
+    kind: 'edit',
+    sourceNoteId: noteId,
+    title: 'Original CAS title',
+    body: 'Original caption',
+    topics: ['城市漫步'],
+    images: [],
+    cover: 'image.png',
+  });
+
+  const firstIngest = await command(['ingest', pkgDir], f.env);
+  assert.equal(firstIngest.code, 0, firstIngest.stderr);
+  const tid = firstIngest.json.taskId;
+
+  // 1) SM-013: update() CAS guard rejects stale attemptId or mismatched expectedStates
+  const dbPath = path.join(f.env.XHS_OPS_HOME, 'xhs-ops.sqlite');
+  const db = openDatabase(dbPath);
+  db.prepare("UPDATE tasks SET state='running', attempt_id='attempt_v2', runner_pid=99999991, write_started_at=NULL WHERE id=?").run(tid);
+  db.close();
+
+  const ctrl = new Controller(f.env.XHS_OPS_HOME);
+  assert.throws(
+    () => ctrl.update(tid, 'failed', { last_error: 'stale' }, 'stale_fail', {}, { expectedAttemptId: 'attempt_v1' }),
+    /changed concurrently/i,
+  );
+  assert.throws(
+    () => ctrl.update(tid, 'failed', { last_error: 'wrong state' }, 'stale_fail', {}, { expectedStates: ['queued'] }),
+    /changed concurrently/i,
+  );
+  assert.equal((await command(['show', tid], f.env)).json.task.state, 'running');
+
+  // 2) SM-025a: If runner_pid is LIVE (process.pid), allowCoverRetry MUST still refuse superseding
+  const dbLive = openDatabase(dbPath);
+  dbLive.prepare('UPDATE tasks SET runner_pid=? WHERE id=?').run(process.pid, tid);
+  dbLive.close();
+  const blockedLive = await command(['repair-cover', '--package', pkgDir], f.env);
+  assert.notEqual(blockedLive.code, 0);
+  assert.match(blockedLive.stderr, /still running/);
+
+  // 3) SM-025b: If runner_pid and adapter_pid are BOTH dead and write_started_at is NULL (crashed preflight worker),
+  // repair-cover supersedes the dead orphan cleanly and verifies the cover edit
+  const dbDead = openDatabase(dbPath);
+  dbDead.prepare('UPDATE tasks SET runner_pid=99999991, adapter_pid=NULL, write_started_at=NULL WHERE id=?').run(tid);
+  dbDead.close();
+  const recovered = await command(['repair-cover', '--package', pkgDir], f.env);
+  assert.equal(recovered.code, 0, recovered.stderr);
+  assert.equal(recovered.json.state, 'verified');
+  const supersededShow = (await command(['show', tid], f.env)).json;
+  assert.equal(supersededShow.task.state, 'superseded');
+  assert.equal(supersededShow.events.at(-1).payload.preflightOrphanRecovered, true);
+});
+

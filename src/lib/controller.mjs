@@ -268,13 +268,15 @@ export class Controller {
     if (dryRun) return { ok: true, dryRun: true, package: content };
     const account = getAccount(content.account);
     const result = this.withDatabase(db => transaction(db, () => {
-      const duplicate = db.prepare(`SELECT id, state, batch_id, runner_pid, adapter_pid FROM tasks WHERE account_user_id = ? AND kind = ?
+      const duplicate = db.prepare(`SELECT id, state, batch_id, runner_pid, adapter_pid, write_started_at FROM tasks WHERE account_user_id = ? AND kind = ?
         AND fingerprint = ? AND COALESCE(source_note_id,'') = COALESCE(?,'')
         AND state NOT IN ('cancelled','superseded','failed') LIMIT 1`).get(account.userId, content.kind, content.fingerprint, content.sourceNoteId);
       let supersededTask = null;
       if (duplicate) {
-        const shouldSupersede = allowCoverRetry && ['needs_review', 'submitted', 'verified'].includes(duplicate.state);
-        if (allowCoverRetry && (duplicate.state === 'running' || activeProcess(duplicate.runner_pid) || activeProcess(duplicate.adapter_pid))) {
+        const workerAlive = activeProcess(duplicate.runner_pid) || activeProcess(duplicate.adapter_pid);
+        const deadPreflightRunning = duplicate.state === 'running' && !workerAlive && !duplicate.write_started_at;
+        const shouldSupersede = allowCoverRetry && (['needs_review', 'submitted', 'verified'].includes(duplicate.state) || deadPreflightRunning);
+        if (allowCoverRetry && (workerAlive || (duplicate.state === 'running' && !deadPreflightRunning))) {
           throw new Error(`Cover edit task ${duplicate.id} is still running; wait before retrying`);
         }
         if (shouldSupersede) {
@@ -282,6 +284,7 @@ export class Controller {
           addEvent(db, duplicate.id, 'superseded', {
             reason: 'Superseded by controlled idempotent cover-only retry',
             previousState: duplicate.state,
+            ...(deadPreflightRunning ? { preflightOrphanRecovered: true } : {}),
             sourceNoteId: content.sourceNoteId,
             fingerprint: content.fingerprint,
           });
@@ -329,7 +332,7 @@ export class Controller {
         ...(supersededTask ? { supersededTaskId: supersededTask.id, supersededState: supersededTask.previousState } : {}),
       };
     }));
-    if (result.supersededTaskId && ['needs_review', 'submitted'].includes(result.supersededState)) {
+    if (result.supersededTaskId && ['needs_review', 'submitted', 'running'].includes(result.supersededState)) {
       try {
         resolveAccountWrite({
           accountUserId: account.userId,
@@ -396,30 +399,40 @@ export class Controller {
   }
   pause({ account, batchId, reason = 'Paused by the current operator' } = {}) {
     if (!account && !batchId) throw new Error('Pause requires an account or batch ID');
-    const selected = this.plan({ account, batchId, all: true }).tasks.filter(task => task.state === 'queued');
+    const checkedBatch = batchIdentifier(batchId);
     return this.withDatabase(db => transaction(db, () => {
       const timestamp = now();
-      const scope = JSON.stringify([account ?? null,batchId ?? null]);
+      const scope = JSON.stringify([account ?? null, checkedBatch ?? null]);
       db.prepare(`INSERT INTO queue_pauses (id,account,batch_id,reason,created_at) VALUES (?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at`)
-        .run(scope,account ?? null,batchId ?? null,String(reason),timestamp);
+        .run(scope, account ?? null, checkedBatch ?? null, String(reason), timestamp);
+      const where = ["state = 'queued'"];
+      const params = [];
+      if (account) { where.push('account = ?'); params.push(account); }
+      if (checkedBatch) { where.push('batch_id = ?'); params.push(checkedBatch); }
+      const selected = db.prepare(`SELECT id FROM tasks WHERE ${where.join(' AND ')} ORDER BY COALESCE(scheduled_at,created_at),created_at`).all(...params);
       const result = [];
       for (const task of selected) {
         const changed = db.prepare("UPDATE tasks SET state='paused',paused_at=?,pause_reason=?,updated_at=? WHERE id=? AND state='queued'").run(timestamp, String(reason), timestamp, task.id);
         if (changed.changes) { addEvent(db, task.id, 'paused', { reason: String(reason) }); result.push(task.id); }
       }
-      return { ok: true, paused: result, account: account ?? null, batchId: batchId ?? null,
+      return { ok: true, paused: result, account: account ?? null, batchId: checkedBatch ?? null,
         persistent: true, activeWritesUnaffected: true };
     }));
   }
   resume({ account, batchId } = {}) {
     if (!account && !batchId) throw new Error('Resume requires an account or batch ID');
-    const selected = this.plan({ account, batchId, all: true }).tasks.filter(task => task.state === 'paused');
+    const checkedBatch = batchIdentifier(batchId);
     return this.withDatabase(db => transaction(db, () => {
-      db.prepare('DELETE FROM queue_pauses WHERE id=?').run(JSON.stringify([account ?? null,batchId ?? null]));
+      db.prepare('DELETE FROM queue_pauses WHERE id=?').run(JSON.stringify([account ?? null, checkedBatch ?? null]));
+      const where = ["state = 'paused'"];
+      const params = [];
+      if (account) { where.push('account = ?'); params.push(account); }
+      if (checkedBatch) { where.push('batch_id = ?'); params.push(checkedBatch); }
+      const selected = db.prepare(`SELECT id, account, batch_id FROM tasks WHERE ${where.join(' AND ')} ORDER BY COALESCE(scheduled_at,created_at),created_at`).all(...params);
       const result = [];
       for (const task of selected) {
-        if (taskPause(db,task)) continue;
+        if (taskPause(db, task)) continue;
         const changed = db.prepare("UPDATE tasks SET state='queued',paused_at=NULL,pause_reason=NULL,updated_at=? WHERE id=? AND state='paused'").run(now(), task.id);
         if (changed.changes) { addEvent(db, task.id, 'resumed'); result.push(task.id); }
       }
@@ -428,12 +441,27 @@ export class Controller {
   }
   phase(id, phase, detail) { return this.withDatabase(db => setTaskPhase(db, id, phase, detail)); }
   recordWorkerLaunch(id, launch) { return this.withDatabase(db => recordWorkerLaunch(db, id, launch)); }
-  update(id, state, fields = {}, event = state, payload = {}) {
+  update(id, state, fields = {}, event = state, payload = {}, guards = {}) {
     return this.withDatabase(db => transaction(db, () => {
       const allowed = new Set(['last_error','last_error_code','last_error_detail_json','platform_note_id','readback_json','verification_json','baseline_ids_json','baseline_note_json','write_started_at','runner_pid','adapter_pid','phase','phase_at']);
       for (const key of Object.keys(fields)) if (!allowed.has(key)) throw new Error(`Unknown task field ${key}`);
-      db.prepare(`UPDATE tasks SET state=?, updated_at=?, ${Object.keys(fields).map(key => `${key}=?`).concat('runner_pid=NULL').join(',')} WHERE id=?`)
-        .run(state, now(), ...Object.values(fields), id);
+      const where = ['id = ?'];
+      const whereParams = [id];
+      if (Array.isArray(guards.expectedStates) && guards.expectedStates.length > 0) {
+        where.push(`state IN (${guards.expectedStates.map(() => '?').join(',')})`);
+        whereParams.push(...guards.expectedStates);
+      }
+      if ('expectedAttemptId' in guards) {
+        where.push("COALESCE(attempt_id, '') = COALESCE(?, '')");
+        whereParams.push(guards.expectedAttemptId ?? null);
+      }
+      const sets = Object.keys(fields).map(key => `${key}=?`);
+      if (!('runner_pid' in fields)) sets.push('runner_pid=NULL');
+      const changed = db.prepare(`UPDATE tasks SET state=?, updated_at=?${sets.length ? `, ${sets.join(',')}` : ''} WHERE ${where.join(' AND ')}`)
+        .run(state, now(), ...Object.values(fields), ...whereParams);
+      if (changed.changes !== 1) {
+        throw new Error(`Task ${id} state or attempt changed concurrently before ${event} transition`);
+      }
       addEvent(db, id, event, payload);
     }));
   }
@@ -551,7 +579,7 @@ export class Controller {
       }));
     } else this.update(task.id, state, { platform_note_id: noteId, readback_json: serialize(row), verification_json: serialize(verification), last_error: error,
       phase: verification.matched ? 'readback_verified' : 'readback_needs_review', phase_at: now() },
-    'platform_readback', { noteId, verification });
+    'platform_readback', { noteId, verification }, { expectedStates: ['running', 'submitted', 'needs_review'], expectedAttemptId: task.attempt_id });
     try {
       this.withDatabase(db => {
         importInventory(db, { account: task.account, accountUserId: task.account_user_id, notes: [row], capturedAt: now(), source: 'readback' });
@@ -660,7 +688,7 @@ export class Controller {
       if (prepareOnly) {
         if (publication?.status !== 'prepared' || publication?.submitted !== false) throw new Error('Adapter did not confirm a prepared-only composer');
         this.update(id, 'needs_review', { phase: 'prepared', phase_at: now(), write_started_at: null }, 'prepared_for_handoff',
-          { receipt, fingerprint: task.fingerprint, publication });
+          { receipt, fingerprint: task.fingerprint, publication }, { expectedStates: ['running'], expectedAttemptId: task.attempt_id });
         return { ok: true, taskId: id, state: 'needs_review', phase: 'prepared', submitted: false, receipt,
           recovery: 'Inspect the existing composer before continuing; uploaded media reuse is not assumed.' };
       }
@@ -689,7 +717,8 @@ export class Controller {
       this.update(id, state, { last_error: error.message, last_error_code: error.code || null,
         last_error_detail_json: serialize(Object.keys(detail).length ? detail : null),
         ...(!writeStarted ? { phase: 'preflight_failed', phase_at: now() } : {}) }, state,
-      { error: error.message, code: error.code || null, detail: Object.keys(detail).length ? detail : null });
+      { error: error.message, code: error.code || null, detail: Object.keys(detail).length ? detail : null },
+      { expectedStates: ['running', 'submitted', 'needs_review'], expectedAttemptId: task.attempt_id });
       let pausedQueue = null;
       if (breakpoint?.pauseQueue && pauseOnBreakpoint) {
         try {
@@ -851,7 +880,7 @@ export class Controller {
         const acct = getAccount(resolvedAccount);
         const supersededRows = this.withDatabase(db => transaction(db, () => {
           const rows = db.prepare(`SELECT * FROM tasks WHERE account_user_id = ? AND kind = 'edit'
-            AND source_note_id = ? AND state IN ('needs_review', 'submitted')`).all(acct.userId, resolvedNoteId);
+            AND source_note_id = ? AND (state IN ('needs_review', 'submitted') OR (state = 'running' AND write_started_at IS NULL))`).all(acct.userId, resolvedNoteId);
           const cleared = [];
           for (const raw of rows) {
             const parsed = rowToTask(raw);
@@ -1002,8 +1031,9 @@ export class Controller {
     if (!['running', 'submitted', 'needs_review'].includes(task.state)) throw new Error(`Task is ${task.state}; reconciliation applies to unresolved attempts`);
     if (activeProcess(task.runner_pid) || activeProcess(task.adapter_pid)) throw new Error('The task worker or browser writer is still running; wait for its result before reconciling');
     const account = this.frozenAccount(task);
+    const reconcileGuards = { expectedStates: ['running', 'submitted', 'needs_review'], expectedAttemptId: task.attempt_id };
     if (task.state === 'running' && !task.write_started_at) {
-      this.update(id, 'failed', { last_error: 'Worker exited before submission began' }, 'preflight_interrupted');
+      this.update(id, 'failed', { last_error: 'Worker exited before submission began' }, 'preflight_interrupted', {}, reconcileGuards);
       resolveAccountWrite({ accountUserId: account.userId, browserProfile: account.profile, home: this.root,
         taskId: id, reason: 'Worker ended before any adapter submission was started' });
       return { ok: true, taskId: id, state: 'failed', retryRequiresAuthorization: true };
@@ -1021,7 +1051,7 @@ export class Controller {
           throw new Error('The edit target changed or its baseline is incomplete; inspect the saved note before retrying');
         }
         this.update(id, 'failed', { last_error: `Operator confirmed no edit applied: ${reason}`, readback_json: serialize(current) },
-          'unchanged_edit_confirmed', { reason, noteId: task.source_note_id });
+          'unchanged_edit_confirmed', { reason, noteId: task.source_note_id }, reconcileGuards);
         resolveAccountWrite({ accountUserId: account.userId, browserProfile: account.profile, home: this.root, taskId: id, reason });
         return { ok: true, taskId: id, state: 'failed', retryRequiresAuthorization: true };
       }
@@ -1035,13 +1065,13 @@ export class Controller {
         const candidates = rows.filter(row => row.title === task.title).map(row => ({ noteId: String(row.id), title: row.title }));
         if (candidates.length) {
           this.update(id, 'needs_review', { last_error: 'No pre-submit baseline is available and title-matching notes exist; link the exact note ID' },
-            'missing_baseline_candidates', { candidates });
+            'missing_baseline_candidates', { candidates }, reconcileGuards);
           return { ok: false, taskId: id, state: 'needs_review', candidates,
             message: 'A title match cannot establish which note belongs to this attempt; reconcile or link the exact note ID' };
         }
         if (!absent) {
           this.update(id, 'needs_review', { last_error: 'No pre-submit baseline is available; inspect the account and active composer before confirming absence' },
-            'missing_baseline_unresolved', { inventoryRead: true, titleMatches: 0 });
+            'missing_baseline_unresolved', { inventoryRead: true, titleMatches: 0 }, reconcileGuards);
           return { ok: false, taskId: id, state: 'needs_review', message: 'Missing baseline requires explicit inspected absence or an exact existing note ID' };
         }
       }
@@ -1057,11 +1087,11 @@ export class Controller {
     }
     if (absent) {
       if (!String(reason ?? '').trim()) throw new Error('--absent requires --reason describing confirmation that no note or active composer remains');
-      this.update(id, 'failed', { last_error: `Operator confirmed absent: ${reason}` }, 'absence_confirmed', { reason });
+      this.update(id, 'failed', { last_error: `Operator confirmed absent: ${reason}` }, 'absence_confirmed', { reason }, reconcileGuards);
       resolveAccountWrite({ accountUserId: account.userId, browserProfile: account.profile, home: this.root, taskId: id, reason });
       return { ok: true, taskId: id, state: 'failed', retryRequiresAuthorization: true };
     }
-    this.update(id, 'needs_review', { last_error: 'No matching note observed; this does not prove the submission was absent' }, 'reconciled_unresolved');
+    this.update(id, 'needs_review', { last_error: 'No matching note observed; this does not prove the submission was absent' }, 'reconciled_unresolved', {}, reconcileGuards);
     return { ok: false, taskId: id, state: 'needs_review', message: 'No matching note observed; inspect the account and active composer before retrying' };
   }
   handoff(id) {
