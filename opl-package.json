@@ -2,7 +2,7 @@
   "schema_version": "opl.package.v2",
   "identity": {
     "id": "rednote-steward",
-    "version": "0.3.1",
+    "version": "0.3.2",
     "intent": "extension",
     "name": {
       "zh-CN": "RedNote Steward",
