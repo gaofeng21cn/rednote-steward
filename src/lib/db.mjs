@@ -25,7 +25,7 @@ export function openDatabase(dbPath) {
   const deadline = Date.now() + 5000;
   const pause = new Int32Array(new SharedArrayBuffer(4));
   while (true) {
-    try { db.exec('PRAGMA journal_mode = WAL'); break; }
+    try { db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;'); break; }
     catch (error) {
       const sqliteCode = Number(error.errcode) & 255;
       if (![5, 6].includes(sqliteCode) || Date.now() >= deadline) { db.close(); throw error; }

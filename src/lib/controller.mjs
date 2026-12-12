@@ -188,7 +188,8 @@ export class Controller {
   withDatabase(fn) { const db = this.database(); try { return fn(db); } finally { db.close(); } }
   withReadDatabase(fn, empty = { ok: true, notes: [] }) {
     if (!existsSync(this.dbPath)) return empty;
-    const db = new DatabaseSync(this.dbPath, { readOnly: true });
+    const db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: 5000 });
+    db.exec('PRAGMA busy_timeout = 5000');
     try { return fn(db); } finally { db.close(); }
   }
   init() {
@@ -230,7 +231,8 @@ export class Controller {
       return { ok: true, items: [] };
     }
     // A preview neither initializes/migrates the database nor adds review state.
-    const db = new DatabaseSync(this.dbPath, { readOnly: true });
+    const db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: 5000 });
+    db.exec('PRAGMA busy_timeout = 5000');
     let snapshots;
     try {
       db.exec('BEGIN');

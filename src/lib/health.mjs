@@ -177,7 +177,8 @@ export async function diagnose({ accountAlias, root = PACKAGE_ROOT, home = state
   let state = { exists: false, schemaVersion: null, unresolved: [] };
   try {
     await fs.access(path.join(home, 'xhs-ops.sqlite'));
-    const database = new DatabaseSync(path.join(home, 'xhs-ops.sqlite'), { readOnly: true });
+    const database = new DatabaseSync(path.join(home, 'xhs-ops.sqlite'), { readOnly: true, timeout: 5000 });
+    database.exec('PRAGMA busy_timeout = 5000');
     try {
       const schema = database.prepare('PRAGMA user_version').get();
       state = { exists: true, schemaVersion: schema.user_version,

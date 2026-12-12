@@ -37,6 +37,16 @@ function registry({ readOnly = false } = {}) {
   const db = new DatabaseSync(file, { readOnly, timeout: 5000 });
   db.exec('PRAGMA busy_timeout = 5000');
   if (!readOnly) {
+    const deadline = Date.now() + 5000;
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    while (true) {
+      try { db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;'); break; }
+      catch (error) {
+        const sqliteCode = Number(error.errcode) & 255;
+        if (![5, 6].includes(sqliteCode) || Date.now() >= deadline) { db.close(); throw error; }
+        Atomics.wait(pause, 0, 0, Math.min(25, deadline - Date.now()));
+      }
+    }
     db.exec(`CREATE TABLE IF NOT EXISTS account_owners (
       account_user_id TEXT PRIMARY KEY, browser_profile TEXT NOT NULL UNIQUE,
       home TEXT NOT NULL, alias TEXT NOT NULL, registered_at TEXT NOT NULL
@@ -74,15 +84,44 @@ function register(db, owner) {
     .run(owner.accountUserId, owner.browserProfile, owner.home, owner.alias || previous[0]?.alias || '', registeredAt);
   return { ...owner, registeredAt };
 }
+let cachedSelfPid = null;
+let cachedSelfStart = null;
+function selfProcessStart() {
+  if (cachedSelfPid === process.pid && cachedSelfStart !== null) return cachedSelfStart;
+  cachedSelfPid = process.pid;
+  cachedSelfStart = processStart(process.pid);
+  return cachedSelfStart;
+}
 function processStart(pid) {
+  if (Number(pid) === process.pid && cachedSelfPid === process.pid && cachedSelfStart !== null) {
+    return cachedSelfStart;
+  }
   const result = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 2000 });
   return result.status === 0 ? result.stdout.trim() || null : null;
 }
-function activeLease(row) {
+function isPidAlive(pid) {
+  try { process.kill(Number(pid), 0); return true; }
+  catch (error) { return error.code !== 'ESRCH'; }
+}
+function preSampleObservedStarts(owner) {
+  const starts = new Map([[Number(process.pid), selfProcessStart()]]);
+  const db = registry({ readOnly: true });
+  if (!db) return starts;
+  try {
+    for (const row of matching(db, 'write_leases', owner)) {
+      const pid = Number(row.pid);
+      if (row.state === 'active' && !starts.has(pid) && isPidAlive(pid)) {
+        starts.set(pid, processStart(pid));
+      }
+    }
+  } finally { db.close(); }
+  return starts;
+}
+function activeLease(row, preSampledStarts = null) {
   if (row.state !== 'active') return false;
-  try { process.kill(Number(row.pid), 0); }
-  catch (error) { if (error.code === 'ESRCH') return false; return true; }
-  const start = processStart(row.pid);
+  const pid = Number(row.pid);
+  if (!isPidAlive(pid)) return false;
+  const start = preSampledStarts?.has(pid) ? preSampledStarts.get(pid) : processStart(pid);
   return !row.process_start || !start || start === row.process_start;
 }
 
@@ -116,19 +155,23 @@ export function inspectAccountOwner(account, options = {}) {
 export function acquireAccountWrite(input) {
   const owner = identity(input);
   if (!input.taskId) throw new Error('A task ID is required for an account write lease');
+  // Sample self and any candidate lease PIDs BEFORE entering BEGIN IMMEDIATE so
+  // external subprocess spawning (`ps`) never stalls inside the SQLite write lock.
+  const sampledStarts = preSampleObservedStarts(owner);
+  const selfStart = sampledStarts.get(Number(process.pid)) ?? null;
   const lease = mutate(db => {
     register(db, owner);
     let previous = matching(db, 'write_leases', owner)[0];
-    if (previous && previous.state === 'active' && !activeLease(previous) && previous.home === owner.home && previous.task_id === String(input.taskId)) {
+    if (previous && previous.state === 'active' && !activeLease(previous, sampledStarts) && previous.home === owner.home && previous.task_id === String(input.taskId)) {
       db.prepare('DELETE FROM write_leases WHERE token=?').run(previous.token);
       previous = matching(db, 'write_leases', owner)[0];
     }
     if (previous) throw failure('account_write_unresolved',
       `Account is blocked by ${previous.task_id} in ${previous.home}; reconcile that attempt before another write`,
-      { lease: { ...previous, process_active: activeLease(previous) } });
+      { lease: { ...previous, process_active: activeLease(previous, sampledStarts) } });
     const timestamp = new Date().toISOString();
     const row = { token: randomUUID(), ...owner, taskId: String(input.taskId), attemptId: input.attemptId == null ? null : String(input.attemptId),
-      pid: process.pid, processStart: processStart(process.pid), startedAt: timestamp };
+      pid: process.pid, processStart: selfStart, startedAt: timestamp };
     db.prepare(`INSERT INTO write_leases (token,account_user_id,browser_profile,home,task_id,attempt_id,pid,process_start,state,started_at,updated_at)
       VALUES (?,?,?,?,?,?,?,?,'active',?,?)`).run(row.token, owner.accountUserId, owner.browserProfile, owner.home, row.taskId, row.attemptId,
       row.pid, row.processStart, timestamp, timestamp);
@@ -150,10 +193,11 @@ export function acquireAccountWrite(input) {
 export function resolveAccountWrite(input) {
   const owner = identity(input);
   if (!input.taskId || !String(input.reason || '').trim()) throw new Error('Resolved task ID and reconciliation reason are required');
+  const sampledStarts = preSampleObservedStarts(owner);
   return mutate(db => {
     const leases = matching(db, 'write_leases', owner);
     if (leases.some(row => row.home !== owner.home || row.task_id !== String(input.taskId))) throw failure('account_write_unresolved', 'A different task owns the account write lease');
-    if (leases.some(row => activeLease(row))) throw failure('account_write_active', 'The account write process is still active; wait before resolving its lease');
+    if (leases.some(row => activeLease(row, sampledStarts))) throw failure('account_write_active', 'The account write process is still active; wait before resolving its lease');
     const count = db.prepare('DELETE FROM write_leases WHERE home=? AND task_id=? AND (account_user_id=? OR browser_profile=?)')
       .run(owner.home, String(input.taskId), owner.accountUserId, owner.browserProfile).changes;
     return { released: true, leases: Number(count), reason: String(input.reason).trim() };
@@ -163,7 +207,8 @@ export function resolveAccountWrite(input) {
 function unresolvedInHome(home, owner, alias) {
   const file = path.join(home, 'xhs-ops.sqlite');
   if (!fs.existsSync(file)) throw failure('owner_source_unavailable', 'The previous owner database is unavailable; restore it before transferring ownership');
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  db.exec('PRAGMA busy_timeout = 5000');
   try {
     const columns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map(row => row.name));
     if (!columns.has('state')) throw failure('owner_source_unavailable', 'The previous owner database cannot be inspected');

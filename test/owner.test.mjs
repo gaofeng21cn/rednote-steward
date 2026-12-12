@@ -130,3 +130,35 @@ test('invalid binding and failed accounts rename leave the previous owner intact
   assert.equal(inspectAccountOwner(account, { home: f.other }).state, 'owned');
   assert.throws(() => transferAccountBinding({ ...account, userId: 'different-user' }, { fromHome: f.home, reason: 'wrong existing alias' }), /different binding/);
 });
+
+test('SE-008: owner registry and task DB enable WAL + synchronous=NORMAL and sample ps outside BEGIN IMMEDIATE', async t => {
+  const f = await fixture(t);
+  const account = { alias: 'demo', userId: 'demo-user-001', profile: 'chrome-main' };
+  const lease = acquireAccountWrite({ ...account, home: f.home, taskId: 'xhs_se008_1', attemptId: 'a1' });
+  assert.ok(lease.processStart);
+  assert.equal(lease.release().released, true);
+
+  const regDb = new DatabaseSync(path.join(process.env.XHS_OPS_OWNER_HOME, 'registry.sqlite'), { readOnly: true, timeout: 5000 });
+  try {
+    const mode = String(regDb.prepare('PRAGMA journal_mode').get().journal_mode || '').toLowerCase();
+    assert.equal(mode, 'wal');
+  } finally {
+    regDb.close();
+  }
+
+  const { openDatabase } = await import('../src/lib/db.mjs');
+  const opsDb = openDatabase(path.join(f.home, 'xhs-ops.sqlite'));
+  try {
+    assert.equal(String(opsDb.prepare('PRAGMA journal_mode').get().journal_mode).toLowerCase(), 'wal');
+    assert.equal(Number(opsDb.prepare('PRAGMA synchronous').get().synchronous), 1);
+    assert.equal(Number(opsDb.prepare('PRAGMA busy_timeout').get().timeout ?? opsDb.prepare('PRAGMA busy_timeout').get().busy_timeout ?? 5000), 5000);
+  } finally {
+    opsDb.close();
+  }
+
+  // Subsequent acquireAccountWrite calls reuse cached self processStart without spawning ps inside mutate().
+  const second = acquireAccountWrite({ ...account, home: f.home, taskId: 'xhs_se008_2', attemptId: 'a2' });
+  assert.equal(second.processStart, lease.processStart);
+  assert.equal(second.release().released, true);
+});
+

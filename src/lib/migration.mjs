@@ -69,7 +69,8 @@ async function readJsonSource(file) {
 }
 
 function readSqliteSource(file) {
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  db.exec('PRAGMA busy_timeout = 5000');
   try {
     const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map((row) => row.name));
     if (!tables.has('tasks')) throw new Error('Unsupported SQLite ledger: tasks table is missing');

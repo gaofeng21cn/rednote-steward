@@ -37,7 +37,8 @@ async function emptyTarget(target, source) {
   }
 }
 function inspectDatabase(file) {
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+  db.exec('PRAGMA busy_timeout = 5000');
   try {
     const check = db.prepare('PRAGMA quick_check').get();
     if (Object.values(check)[0] !== 'ok') throw new Error('SQLite integrity check failed');
@@ -211,7 +212,8 @@ export async function restoreBackup(options) {
       await fs.mkdir(path.dirname(path.join(stage, file.path)), { recursive: true, mode: 0o700 });
       await fs.writeFile(path.join(stage, file.path), await regularFile(path.join(root, file.path)), { mode: 0o600 });
     }
-    const db = new DatabaseSync(path.join(stage, DATABASE));
+    const db = new DatabaseSync(path.join(stage, DATABASE), { timeout: 5000 });
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     try {
       const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(item => item.name));
       if (tables.has('tasks')) {
