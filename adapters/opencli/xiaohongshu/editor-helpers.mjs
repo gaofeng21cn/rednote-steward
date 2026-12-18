@@ -534,7 +534,57 @@ async function replaceVideo(page, video, timeoutMs = 600000) {
   // Exactly one upload attempt. If the bridge loses the result after the
   // file reaches the platform, the controller retains the task as unknown.
   emitProgress('uploading', { mediaType: 'video', replacement: true });
-  await page.setFileInput([video], videoInput);
+  try {
+    await page.setFileInput([video], videoInput);
+  } catch (error) {
+    const msg = String(error?.message || error || '');
+    if (!(/Not allowed/i.test(msg) || msg.includes('-32000')) || typeof page.evaluate !== 'function') {
+      throw error;
+    }
+    await page.evaluate('window.__stewardReplaceParts = []; true');
+    try {
+      const bytes = fs.readFileSync(video);
+      const chunkSize = 192 * 1024;
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        const chunk = bytes.subarray(offset, offset + chunkSize);
+        const received = await page.evaluate(
+          `(encoded => {
+            const binary = atob(encoded);
+            const part = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) part[i] = binary.charCodeAt(i);
+            window.__stewardReplaceParts.push(part);
+            return part.byteLength;
+          })(${JSON.stringify(chunk.toString('base64'))})`,
+        );
+        if (Number(received) !== chunk.length) {
+          throw new CommandExecutionError('Incomplete replacement video chunk transfer');
+        }
+      }
+      const ext = path.extname(video).toLowerCase();
+      const mimeMap = { '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.m4v': 'video/x-m4v' };
+      const attached = await page.evaluate(
+        `((meta, selector) => {
+          const input = document.querySelector(selector);
+          if (!input) return { ok: false, error: 'Replacement video input disappeared' };
+          const parts = window.__stewardReplaceParts;
+          if (!Array.isArray(parts)) return { ok: false, error: 'Missing replacement video chunks' };
+          const file = new File(parts, meta.name, { type: meta.mimeType, lastModified: Date.now() });
+          delete window.__stewardReplaceParts;
+          const transfer = new DataTransfer();
+          transfer.items.add(file);
+          Object.defineProperty(input, 'files', { configurable: true, value: transfer.files });
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true, count: input.files?.length ?? 0, bytes: file.size };
+        })(${JSON.stringify({ name: path.basename(video), mimeType: mimeMap[ext] || 'video/mp4' })}, ${JSON.stringify(videoInput)})`,
+      );
+      if (!attached?.ok || attached.count !== 1) {
+        throw new CommandExecutionError(`Replacement video DataTransfer failed: ${attached?.error ?? 'unknown'}`);
+      }
+    } finally {
+      await page.evaluate('delete window.__stewardReplaceParts; true').catch(() => {});
+    }
+  }
   emitProgress('processing', { mediaType: 'video', replacement: true });
   const selectedFile = await page.evaluate(`(selector => {
     const input = document.querySelector(selector);

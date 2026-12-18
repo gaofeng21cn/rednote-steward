@@ -92,23 +92,124 @@ function activateCoverEntryScript() {
   })(${JSON.stringify('.cover-plugin-preview .cover-edit-entry')})`;
 }
 
-export async function attachFiles(page, files, selector, { direct = false } = {}) {
-  if (typeof page.setFileInput === 'function' && direct) {
-    await page.setFileInput(files, selector);
-    return;
+const UPLOAD_MIME_TYPES = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+  '.webm': 'video/webm',
+};
+
+function isFileUrlPermissionBlocked(error) {
+  const msg = String(error?.message || error || '');
+  return /Not allowed/i.test(msg) || msg.includes('-32000');
+}
+
+export async function attachFilesViaDataTransfer(page, files, selector) {
+  if (!Array.isArray(files) || !files.length) {
+    throw new CommandExecutionError('No files were provided for DataTransfer upload');
   }
-  if (typeof page.uploadFiles === 'function') {
-    const result = await page.uploadFiles(selector, files);
-    if (result?.uploaded !== true || Number(result?.files) !== files.length) {
-      throw new CommandExecutionError('The media file input did not confirm the upload');
+  await page.evaluate('window.__stewardUploadFiles = []; window.__stewardUploadParts = []; true');
+  const chunkSize = 192 * 1024;
+  try {
+    for (const filePath of files) {
+      const bytes = await readFile(filePath);
+      const ext = path.extname(filePath).toLowerCase();
+      const mimeType = UPLOAD_MIME_TYPES[ext] || 'application/octet-stream';
+      const name = path.basename(filePath);
+      await page.evaluate('window.__stewardUploadParts = []; true');
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        const chunk = bytes.subarray(offset, offset + chunkSize);
+        const received = await page.evaluate(
+          `(encoded => {
+            const binary = atob(encoded);
+            const part = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) part[i] = binary.charCodeAt(i);
+            window.__stewardUploadParts.push(part);
+            return part.byteLength;
+          })(${JSON.stringify(chunk.toString('base64'))})`,
+        );
+        if (Number(received) !== chunk.length) {
+          throw new CommandExecutionError(`Incomplete chunk transfer for ${name}`);
+        }
+      }
+      const staged = await page.evaluate(
+        `(meta => {
+          const parts = window.__stewardUploadParts;
+          if (!Array.isArray(parts)) return { ok: false, error: 'Missing file parts' };
+          const file = new File(parts, meta.name, { type: meta.mimeType, lastModified: Date.now() });
+          window.__stewardUploadParts = [];
+          window.__stewardUploadFiles.push(file);
+          return { ok: true, size: file.size };
+        })(${JSON.stringify({ name, mimeType })})`,
+      );
+      if (!staged?.ok || Number(staged.size) !== bytes.length) {
+        throw new CommandExecutionError(`Failed to reconstruct ${name} in browser memory`);
+      }
     }
+    const attached = await page.evaluate(
+      `((inputSelector, expectedCount) => {
+        const candidates = Array.from(document.querySelectorAll(inputSelector));
+        const input = candidates.find(el => el.offsetParent !== null) || candidates[0];
+        if (!input) return { ok: false, error: 'No matching file input found' };
+        const stagedFiles = window.__stewardUploadFiles;
+        if (!Array.isArray(stagedFiles) || stagedFiles.length !== expectedCount) {
+          return { ok: false, error: 'Staged file count mismatch' };
+        }
+        const transfer = new DataTransfer();
+        for (const f of stagedFiles) transfer.items.add(f);
+        delete window.__stewardUploadFiles;
+        delete window.__stewardUploadParts;
+        Object.defineProperty(input, 'files', {
+          configurable: true,
+          value: transfer.files,
+        });
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        return { ok: true, count: input.files?.length ?? 0 };
+      })(${JSON.stringify(selector)}, ${JSON.stringify(files.length)})`,
+    );
+    if (!attached?.ok || Number(attached.count) !== files.length) {
+      throw new CommandExecutionError(
+        `The media file input did not accept DataTransfer files: ${attached?.error ?? 'unknown error'}`,
+      );
+    }
+  } finally {
+    await page.evaluate('delete window.__stewardUploadFiles; delete window.__stewardUploadParts; true').catch(() => {});
+  }
+}
+
+export async function attachFiles(page, files, selector, { direct = false, forceDataTransfer = false } = {}) {
+  if (forceDataTransfer) {
+    await attachFilesViaDataTransfer(page, files, selector);
     return;
   }
-  if (typeof page.setFileInput !== 'function') {
-    throw new CommandExecutionError('Update OpenCLI Browser Bridge: local file upload is unavailable');
+  try {
+    if (typeof page.setFileInput === 'function' && direct) {
+      await page.setFileInput(files, selector);
+      return;
+    }
+    if (typeof page.uploadFiles === 'function') {
+      const result = await page.uploadFiles(selector, files);
+      if (result?.uploaded !== true || Number(result?.files) !== files.length) {
+        throw new CommandExecutionError('The media file input did not confirm the upload');
+      }
+      return;
+    }
+    if (typeof page.setFileInput !== 'function') {
+      throw new CommandExecutionError('Update OpenCLI Browser Bridge: local file upload is unavailable');
+    }
+    // No retry after an ambiguous CDP upload. The controller retains the attempt.
+    await page.setFileInput(files, selector);
+  } catch (error) {
+    if (!isFileUrlPermissionBlocked(error) || typeof page.evaluate !== 'function') {
+      throw error;
+    }
+    await attachFilesViaDataTransfer(page, files, selector);
   }
-  // No retry after an ambiguous CDP upload. The controller retains the attempt.
-  await page.setFileInput(files, selector);
 }
 
 // The upload command attaches the selected file once. Some creator versions

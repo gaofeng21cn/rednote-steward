@@ -232,7 +232,13 @@ export async function publishNote(page, kwargs) {
   emitProgress('selected', { kind: 'publish', mediaType: input.video ? 'video' : 'image' });
   emitProgress('uploading', { mediaCount: input.video ? 1 : input.images.length });
   if (input.video && process.env.XHS_HANDOFF_VIDEO_UPLOAD !== 'high-level' && typeof page.setFileInput === 'function') {
-    await page.setFileInput([input.video], selector);
+    try {
+      await page.setFileInput([input.video], selector);
+    } catch (error) {
+      const msg = String(error?.message || error || '');
+      if (!(/Not allowed/i.test(msg) || msg.includes('-32000'))) throw error;
+      await attachFiles(page, [input.video], selector, { forceDataTransfer: true });
+    }
   } else {
     await attachFiles(page, input.video ? [input.video] : input.images, selector);
   }
