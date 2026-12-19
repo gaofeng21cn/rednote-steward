@@ -72,6 +72,10 @@ else if (['steward-publish','edit-note'].includes(command)) {
     output({ error: { code: 'cover_preview_mismatch', message: 'The selected cover preview differs from the approved image (SSIM 0.86)' } });
     process.exit(1);
   }
+  if (process.env.FAKE_MODE === 'deleted-manuscript') {
+    output({ error: { code: 'deleted_manuscript_requires_republish', message: 'deleted_manuscript_requires_republish: 此笔记原稿不存在，必须重新发布' } });
+    process.exit(1);
+  }
   if (process.env.XHS_OPS_PROGRESS === '1') process.stderr.write('@@REDNOTE_PROGRESS@@{"phase":"prepared","detail":{"mediaReady":true}}\n');
   if (args.includes('--prepare-only')) {
     output([{ status: 'prepared', submitted: false, snapshot: { title: option('--title') }, recovery: { persistedDraftVerified: false } }]);

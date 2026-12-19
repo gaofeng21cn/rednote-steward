@@ -711,14 +711,36 @@ export class Controller {
         return { ok: false, taskId: id, state: 'queued', deferred: true, error: error.message, errorCode: error.code };
       }
       const breakpoint = classifyExecutionBreakpoint(error, lastResponse);
+      const errSignal = [
+        error?.code || '',
+        error?.message || '',
+        lastResponse?.stderr || '',
+        lastResponse?.stdout || '',
+      ].join('\n');
+      const deletedManuscriptRejected = task.kind === 'edit'
+        && /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布/i.test(errSignal)
+        && !this.show(id).events.some(ev => ev.event === 'phase'
+          && ev.payload?.phase === 'platform_accepted'
+          && (!ev.payload?.detail?.attemptId || ev.payload.detail.attemptId === task.attempt_id));
+      if (deletedManuscriptRejected && (!error.code || error.code === 'adapter_failed')) {
+        error.code = 'deleted_manuscript_requires_republish';
+      }
       const detail = {
         ...(error.detail || error.details || {}),
         ...(breakpoint ? { breakpoint } : {}),
+        ...(deletedManuscriptRejected ? {
+          republishRequired: true,
+          remediation: 'Ingest a fresh kind="publish" package with replacesNoteId pointing to the takedown note, then run catalog consolidate.',
+        } : {}),
       };
-      const state = writeStarted ? 'needs_review' : 'failed';
+      const state = (!writeStarted || deletedManuscriptRejected) ? 'failed' : 'needs_review';
       this.update(id, state, { last_error: error.message, last_error_code: error.code || null,
         last_error_detail_json: serialize(Object.keys(detail).length ? detail : null),
-        ...(!writeStarted ? { phase: 'preflight_failed', phase_at: now() } : {}) }, state,
+        ...(!writeStarted
+          ? { phase: 'preflight_failed', phase_at: now() }
+          : deletedManuscriptRejected
+            ? { phase: 'deleted_manuscript_requires_republish', phase_at: now() }
+            : {}) }, state,
       { error: error.message, code: error.code || null, detail: Object.keys(detail).length ? detail : null },
       { expectedStates: ['running', 'submitted', 'needs_review'], expectedAttemptId: task.attempt_id });
       let pausedQueue = null;

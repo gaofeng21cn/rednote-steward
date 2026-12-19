@@ -981,10 +981,11 @@ test('publishNote aborts before submit when custom cover reverts after settle', 
   assert.equal(driftFixture.events.includes('submit'), false);
 });
 
-test('submitEdit immediately classifies -14000 quota and verification toasts', async () => {
+test('submitEdit immediately classifies -14000 quota, verification, and deleted-manuscript toasts', async () => {
   for (const [toastText, expectedCode] of [
     ['今日发布数达到上限 (-14000)', 'daily_quota_exceeded'],
     ['请先完成安全验证', 'verification_required'],
+    ['此笔记原稿不存在，必须重新发布', 'deleted_manuscript_requires_republish'],
   ]) {
     let call = 0;
     const host = { offsetParent: {}, getBoundingClientRect: () => ({ width: 100, height: 30 }), _onPublish() {} };

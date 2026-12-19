@@ -890,7 +890,7 @@ async function submitEdit(page) {
       async () => {
         const res = await page.evaluate(`(() => {
           const url = String(location.href);
-          if (url.includes(${JSON.stringify(SUCCESS_PATH)})) return { url, quotaToast: '', verifyToast: '', onEditPage: false, uploadPending: false, btnIdle: false };
+          if (url.includes(${JSON.stringify(SUCCESS_PATH)})) return { url, quotaToast: '', verifyToast: '', missingManuscriptToast: '', onEditPage: false, uploadPending: false, btnIdle: false };
           const isVis = el => {
             if (!el) return false;
             if (typeof getComputedStyle === 'function') {
@@ -917,6 +917,7 @@ async function submitEdit(page) {
           const candidates = [...toasts, ...bodyLines];
           const quotaToast = candidates.find(t => /今日发布数达到上限|发布数达到上限|发布次数已达上限|明天再试|-14000/.test(t)) || '';
           const verifyToast = candidates.find(t => /验证码|人机验证|安全验证|滑块验证/.test(t)) || '';
+          const missingManuscriptToast = candidates.find(t => /此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布|原稿已不存在/.test(t)) || '';
           const progressEls = qsa('[class*="uploading"], [class*="upload"][class*="progress"], [class*="transcoding"], [class*="progress-bar"], [role="progressbar"]').filter(isVis);
           const net = typeof window !== 'undefined' ? window.__stewardReplaceNet : null;
           const netBusy = Boolean(net && net.epoch > 0 && (net.inFlight > 0 || (net.started > 0 && Date.now() - net.lastActivityAt < 1800)));
@@ -935,7 +936,8 @@ async function submitEdit(page) {
             url,
             quotaToast,
             verifyToast,
-            hasToastError: toasts.some(t => /失败|错误|异常|限制|频繁/.test(t)),
+            missingManuscriptToast,
+            hasToastError: toasts.some(t => /失败|错误|异常|限制|频繁|原稿不存在|必须重新发布|已删除|不可编辑/.test(t)),
             onEditPage: url.includes(${JSON.stringify(EDIT_PATH)}),
             uploadPending: progressEls.length > 0 || netBusy,
             btnIdle,
@@ -950,6 +952,13 @@ async function submitEdit(page) {
         if (typeof res === 'object' && (res?.verifyToast || /captcha|x-verify/i.test(url))) {
           const err = new CommandExecutionError(`verification_required: ${res?.verifyToast || url}`);
           err.code = 'verification_required';
+          throw err;
+        }
+        if (typeof res === 'object' && res?.missingManuscriptToast) {
+          const err = new CommandExecutionError(
+            `deleted_manuscript_requires_republish: ${res.missingManuscriptToast} — Xiaohongshu purges backing video manuscripts on takedown; publish a fresh replacement note (kind: "publish", replacesNoteId) and run catalog consolidate`,
+          );
+          err.code = 'deleted_manuscript_requires_republish';
           throw err;
         }
         if (url.includes(SUCCESS_PATH)) return true;
@@ -971,7 +980,7 @@ async function submitEdit(page) {
       'Xiaohongshu edit confirmation',
     );
   } catch (error) {
-    if (!['daily_quota_exceeded', 'verification_required'].includes(error?.code)) {
+    if (!['daily_quota_exceeded', 'verification_required', 'deleted_manuscript_requires_republish'].includes(error?.code)) {
       try {
         const state = await page.evaluate(`(() => {
           const isVis = el => {
@@ -990,7 +999,7 @@ async function submitEdit(page) {
           const toasts = Array.from(document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast'))
             .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
           const lines = (document.body?.innerText || '').split(String.fromCharCode(10)).map(s => s.trim())
-            .filter(s => s && s.length < 120 && /失败|限制|审核|频繁|错误|不可|编辑|保存|发布|超过|次数|异常|验证码/.test(s));
+            .filter(s => s && s.length < 120 && /失败|限制|审核|频繁|错误|不可|编辑|保存|发布|超过|次数|异常|验证码|原稿|不存在|重新发布|下架|违规/.test(s));
           const hints = [...new Set([...toasts, ...lines])].slice(0, 20);
           const btns = Array.from(document.querySelectorAll('xhs-publish-btn, button')).filter(isVis)
             .filter(el => el.tagName === 'XHS-PUBLISH-BTN' || /保存|发布|确认|完成/.test(el.innerText || ''))
