@@ -512,6 +512,207 @@ async function replaceImages(page, images) {
   }
 }
 
+function armReplacementUploadTrackerScript() {
+  return `(() => {
+    if (typeof window === 'undefined') return { active: false };
+    const isUploadTraffic = (method, url, body) => {
+      const verb = String(method || 'GET').toUpperCase();
+      if (verb !== 'POST' && verb !== 'PUT' && verb !== 'PATCH') return false;
+      const target = String(url || '');
+      if (/apm|buried|beacon|sentry|metric|stat|track|heartbeat|ping|collect/i.test(target)) return false;
+      const binaryBody = (typeof Blob !== 'undefined' && body instanceof Blob)
+        || (typeof File !== 'undefined' && body instanceof File)
+        || (typeof FormData !== 'undefined' && body instanceof FormData)
+        || (typeof ArrayBuffer !== 'undefined' && (body instanceof ArrayBuffer || ArrayBuffer.isView(body)))
+        || (typeof body === 'string' && body.length > 65536);
+      if (binaryBody) return true;
+      return /upload|ros|cos|oss|vod|video|media|file|xhscdn|myqcloud|aliyuncs/i.test(target);
+    };
+
+    if (!window.__stewardReplaceNetInstalled) {
+      window.__stewardReplaceNetInstalled = true;
+      window.__stewardReplaceNet = {
+        epoch: 0,
+        armedAt: 0,
+        started: 0,
+        inFlight: 0,
+        completed: 0,
+        lastActivityAt: 0,
+      };
+      const state = window.__stewardReplaceNet;
+
+      if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+          this.__stewardUploadMeta = { method, url };
+          return origOpen.call(this, method, url, ...rest);
+        };
+        XMLHttpRequest.prototype.send = function(body) {
+          const meta = this.__stewardUploadMeta;
+          if (state.epoch > 0 && meta && isUploadTraffic(meta.method, meta.url, body)) {
+            const trackedEpoch = state.epoch;
+            state.started += 1;
+            state.inFlight += 1;
+            state.lastActivityAt = Date.now();
+            const touch = () => {
+              if (state.epoch === trackedEpoch) state.lastActivityAt = Date.now();
+            };
+            try {
+              if (this.upload && typeof this.upload.addEventListener === 'function') {
+                this.upload.addEventListener('progress', touch);
+              }
+              this.addEventListener('loadend', () => {
+                if (state.epoch === trackedEpoch) {
+                  state.inFlight = Math.max(0, state.inFlight - 1);
+                  state.completed += 1;
+                  state.lastActivityAt = Date.now();
+                }
+              }, { once: true });
+            } catch {
+              state.inFlight = Math.max(0, state.inFlight - 1);
+            }
+          }
+          return origSend.call(this, body);
+        };
+      }
+
+      if (typeof window.fetch === 'function') {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = function(input, init) {
+          const method = init?.method || (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET');
+          const url = typeof input === 'string' ? input : (input?.url || '');
+          const body = init?.body ?? null;
+          if (state.epoch > 0 && isUploadTraffic(method, url, body)) {
+            const trackedEpoch = state.epoch;
+            state.started += 1;
+            state.inFlight += 1;
+            state.lastActivityAt = Date.now();
+            return origFetch(input, init).finally(() => {
+              if (state.epoch === trackedEpoch) {
+                state.inFlight = Math.max(0, state.inFlight - 1);
+                state.completed += 1;
+                state.lastActivityAt = Date.now();
+              }
+            });
+          }
+          return origFetch(input, init);
+        };
+      }
+    }
+
+    const now = Date.now();
+    window.__stewardReplaceNet.epoch += 1;
+    window.__stewardReplaceNet.armedAt = now;
+    window.__stewardReplaceNet.started = 0;
+    window.__stewardReplaceNet.inFlight = 0;
+    window.__stewardReplaceNet.completed = 0;
+    window.__stewardReplaceNet.lastActivityAt = now;
+    return { active: true, epoch: window.__stewardReplaceNet.epoch };
+  })()`;
+}
+
+function replacementUploadStateScript(filename = '') {
+  return `(filename => {
+    const isVis = (el) => {
+      if (!el) return false;
+      if (typeof getComputedStyle === 'function') {
+        const cs = getComputedStyle(el);
+        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+        if (typeof el.getBoundingClientRect === 'function') {
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        }
+        return true;
+      }
+      return el.offsetParent !== null;
+    };
+    const qsa = (sel) => {
+      try {
+        return Array.from(document.querySelectorAll(sel));
+      } catch {
+        return [];
+      }
+    };
+    const bodyText = String(document.body?.innerText || '');
+    const domErrors = qsa('[class*="upload"][class*="error"], [class*="upload"] [class*="error"]')
+      .filter(isVis)
+      .map((el) => String(el.innerText || '').trim())
+      .filter(Boolean);
+    const textErrors = bodyText.match(/(?:视频)?(?:上传|转码|处理)(?:失败|错误)/g) || [];
+    const errors = [...new Set([...domErrors, ...textErrors])];
+
+    const progressEls = qsa('[class*="uploading"], [class*="upload"][class*="progress"], [class*="transcoding"], [class*="progress-bar"], [role="progressbar"]')
+      .filter(isVis)
+      .map((el) => String(el.className || el.getAttribute?.('role') || 'progress').slice(0, 60));
+
+    const progressLabels = qsa('span, div, p, button')
+      .filter((el) => isVis(el) && (el.childElementCount ?? 0) <= 2 && !el.closest?.('.tiptap, .ProseMirror'))
+      .map((el) => String(el.innerText || '').trim())
+      .filter((t) => /^(?:上传中|正在上传|视频上传中|转码中|视频转码中|处理中|视频处理中|解析中|取消上传|暂停上传|\\d{1,3}(?:\\.\\d+)?%)$/.test(t)
+        || /(?:视频上传中|正在上传|视频转码中|视频处理中|取消上传)/.test(t));
+
+    const publishHosts = qsa('xhs-publish-btn').filter(isVis);
+    const publishBusy = publishHosts.some((host) => {
+      const inner = host.shadowRoot?.querySelector?.('button, [role="button"]') || null;
+      const cls = String(host.className || '') + ' ' + String(inner?.className || '');
+      return Boolean(
+        host.disabled ||
+        host.loading ||
+        host.hasAttribute?.('disabled') ||
+        host.getAttribute?.('aria-disabled') === 'true' ||
+        inner?.disabled ||
+        inner?.hasAttribute?.('disabled') ||
+        inner?.getAttribute?.('aria-disabled') === 'true' ||
+        /\\b(?:disabled|is-disabled|loading|is-loading)\\b/i.test(cls)
+      );
+    });
+
+    const net = typeof window !== 'undefined' ? window.__stewardReplaceNet : null;
+    const now = Date.now();
+    const netActive = Boolean(
+      net &&
+      net.epoch > 0 &&
+      now - net.armedAt < 180000 &&
+      (net.inFlight > 0
+        || (net.started > 0 && now - net.lastActivityAt < 1800)
+        || (net.started === 0 && now - net.armedAt < 2500))
+    );
+
+    if (!progressEls.length && !progressLabels.length && typeof HTMLMediaElement !== 'undefined') {
+      const player = qsa('video').find((v) => {
+        const src = String(v.currentSrc || v.src || v.querySelector?.('source')?.src || '');
+        return src.startsWith('blob:') && v.readyState === 0 && !v.error && !v.dataset?.stewardMetadataRequested;
+      });
+      if (player) {
+        try {
+          if (player.dataset) player.dataset.stewardMetadataRequested = '1';
+          player.preload = 'metadata';
+          if (player.networkState <= HTMLMediaElement.NETWORK_IDLE) player.load();
+        } catch {}
+      }
+    }
+
+    const readyAction = Boolean(filename) && qsa('button, span, div').some((el) => {
+      if (!isVis(el) || (el.childElementCount ?? 0) >= 3 || el.closest?.('.tiptap, .ProseMirror')) return false;
+      const t = String(el.innerText || '').trim();
+      return t === '重新上传' || t === '替换视频' || t === '更换视频' || t === '上传成功' || t === filename;
+    });
+
+    return {
+      errors,
+      pending: progressEls.length > 0 || progressLabels.length > 0 || publishBusy || netActive,
+      progressCount: progressEls.length + progressLabels.length,
+      publishBusy,
+      netActive,
+      netStarted: net?.started ?? 0,
+      netInFlight: net?.inFlight ?? 0,
+      netCompleted: net?.completed ?? 0,
+      readyAction,
+    };
+  })(${JSON.stringify(filename)})`;
+}
+
 async function replaceVideo(page, video, timeoutMs = 600000) {
   if (!video) return null;
   const before = await readEditor(page);
@@ -530,6 +731,10 @@ async function replaceVideo(page, video, timeoutMs = 600000) {
   }
   if (typeof page.setFileInput !== 'function') {
     throw new CommandExecutionError('Update OpenCLI Browser Bridge: local video upload is unavailable');
+  }
+  const liveBrowser = typeof page.cdp === 'function';
+  if (liveBrowser) {
+    await page.evaluate(armReplacementUploadTrackerScript()).catch(() => {});
   }
   // Exactly one upload attempt. If the bridge loses the result after the
   // file reaches the platform, the controller retains the task as unknown.
@@ -594,35 +799,67 @@ async function replaceVideo(page, video, timeoutMs = 600000) {
   if (selectedFile?.name !== path.basename(video) || selectedFile?.bytes !== fs.statSync(video).size) {
     throw new CommandExecutionError('The replacement video selection could not be confirmed; inspect the current composer');
   }
+  if (liveBrowser) {
+    await page.wait({ time: 1 });
+  }
+  const filename = path.basename(video);
+  const requiredStreak = liveBrowser ? 2 : 1;
+  let readyStreak = 0;
+  let lastLogged = '';
   await waitFor(
     page,
     async () => {
       const state = await readEditor(page);
-      const text = String(await page.evaluate('document.body.innerText'));
-      return Boolean(
+      const probe = await page.evaluate(replacementUploadStateScript(filename));
+      if (liveBrowser) {
+        const summary = JSON.stringify({
+          videoPresent: Boolean(state?.videoPresent),
+          changed: Boolean(state?.video?.src && state.video.src !== before.video?.src),
+          ...probe,
+        });
+        if (summary !== lastLogged) {
+          lastLogged = summary;
+          console.error('Replacement media:', summary);
+        }
+      }
+      const ready = Boolean(
         state?.videoPresent &&
-        state.video?.src !== before.video?.src &&
-        !/上传失败|上传错误|处理失败|处理错误/.test(text),
+        state.video?.src &&
+        state.video.src !== before.video?.src &&
+        !probe?.errors?.length &&
+        !probe?.pending,
       );
+      readyStreak = ready ? readyStreak + 1 : 0;
+      return readyStreak >= requiredStreak;
     },
     timeoutMs,
     1000,
     'Xiaohongshu video upload and processing',
   );
+  if (liveBrowser) {
+    await page.wait({ time: 1 });
+  }
   const prepared = await readEditor(page);
   return { selectedFile, before: before.video, prepared: prepared.video };
 }
 
 async function submitEdit(page) {
-  const invoked = await page.evaluate(
+  const invokePublish = async () => page.evaluate(
     `(methodNames => {
+      try {
+        if (typeof document !== 'undefined' && typeof document.activeElement?.blur === 'function') {
+          document.activeElement.blur();
+        }
+      } catch {}
       const visible = (el) => {
         if (!el || el.offsetParent === null) return false;
         const rect = el.getBoundingClientRect();
         return rect.width > 0 && rect.height > 0;
       };
       const hosts = Array.from(document.querySelectorAll('xhs-publish-btn')).filter(visible);
-      for (const host of hosts) {
+      const enabledHosts = hosts.filter((host) => !host.disabled && !host.hasAttribute?.('disabled') && host.getAttribute?.('aria-disabled') !== 'true');
+      const ordered = enabledHosts.length ? enabledHosts : hosts;
+      for (const host of ordered) {
         for (const name of methodNames) {
           if (typeof host[name] !== 'function') continue;
           try {
@@ -636,19 +873,24 @@ async function submitEdit(page) {
       return { ok: false, hosts: hosts.length };
     })(${JSON.stringify(PUBLISH_METHOD_NAMES)})`,
   );
+
+  const invoked = await invokePublish();
   if (!invoked?.ok) {
     throw new CommandExecutionError(
       `Could not submit the edit (visible xhs-publish-btn hosts: ${invoked?.hosts ?? 0})`,
     );
   }
 
+  const liveBrowser = typeof page.cdp === 'function';
+  let idleReadyPolls = 0;
+  let idleRetries = 0;
   try {
     await waitFor(
       page,
       async () => {
         const res = await page.evaluate(`(() => {
           const url = String(location.href);
-          if (url.includes(${JSON.stringify(SUCCESS_PATH)})) return { url, quotaToast: '', verifyToast: '' };
+          if (url.includes(${JSON.stringify(SUCCESS_PATH)})) return { url, quotaToast: '', verifyToast: '', onEditPage: false, uploadPending: false, btnIdle: false };
           const isVis = el => {
             if (!el) return false;
             if (typeof getComputedStyle === 'function') {
@@ -662,19 +904,42 @@ async function submitEdit(page) {
             }
             return el.offsetParent !== null;
           };
+          const qsa = sel => {
+            try { return Array.from(document.querySelectorAll(sel)); } catch { return []; }
+          };
           let toasts = [];
           if (typeof getComputedStyle === 'function') {
-            try {
-              toasts = Array.from(document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast'))
-                .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
-            } catch {}
+            toasts = qsa('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast')
+              .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
           }
           const bodyLines = (typeof document !== 'undefined' && document.body?.innerText ? document.body.innerText : '')
             .split(String.fromCharCode(10)).map(s => s.trim()).filter(s => s && s.length < 160);
           const candidates = [...toasts, ...bodyLines];
           const quotaToast = candidates.find(t => /今日发布数达到上限|发布数达到上限|发布次数已达上限|明天再试|-14000/.test(t)) || '';
           const verifyToast = candidates.find(t => /验证码|人机验证|安全验证|滑块验证/.test(t)) || '';
-          return { url, quotaToast, verifyToast };
+          const progressEls = qsa('[class*="uploading"], [class*="upload"][class*="progress"], [class*="transcoding"], [class*="progress-bar"], [role="progressbar"]').filter(isVis);
+          const net = typeof window !== 'undefined' ? window.__stewardReplaceNet : null;
+          const netBusy = Boolean(net && net.epoch > 0 && (net.inFlight > 0 || (net.started > 0 && Date.now() - net.lastActivityAt < 1800)));
+          const hosts = qsa(['xhs', 'publish', 'btn'].join('-')).filter(isVis);
+          const btnIdle = hosts.length > 0 && hosts.every(host => {
+            const inner = host.shadowRoot?.querySelector?.('button, [role="button"]') || null;
+            const cls = String(host.className || '') + ' ' + String(inner?.className || '');
+            const text = String(inner?.innerText || host.innerText || '').trim();
+            return !host.disabled && !host.loading && !host.hasAttribute?.('disabled') &&
+              host.getAttribute?.('aria-disabled') !== 'true' &&
+              !inner?.disabled && inner?.getAttribute?.('aria-disabled') !== 'true' &&
+              !/\\b(?:disabled|is-disabled|loading|is-loading)\\b/i.test(cls) &&
+              !/(?:发布中|保存中|提交中|处理中)/.test(text);
+          });
+          return {
+            url,
+            quotaToast,
+            verifyToast,
+            hasToastError: toasts.some(t => /失败|错误|异常|限制|频繁/.test(t)),
+            onEditPage: url.includes(${JSON.stringify(EDIT_PATH)}),
+            uploadPending: progressEls.length > 0 || netBusy,
+            btnIdle,
+          };
         })()`);
         const url = typeof res === 'string' ? res : String(res?.url || '');
         if (typeof res === 'object' && res?.quotaToast) {
@@ -687,9 +952,21 @@ async function submitEdit(page) {
           err.code = 'verification_required';
           throw err;
         }
-        return url.includes(SUCCESS_PATH);
+        if (url.includes(SUCCESS_PATH)) return true;
+        if (liveBrowser && typeof res === 'object' && res?.onEditPage && !res?.uploadPending && res?.btnIdle && !res?.hasToastError) {
+          idleReadyPolls += 1;
+          if (idleReadyPolls >= 20 && idleRetries < 2) {
+            idleReadyPolls = 0;
+            idleRetries += 1;
+            console.error(`Edit submit remained idle on update page; re-invoking publish control (retry ${idleRetries}/2)`);
+            await invokePublish();
+          }
+        } else {
+          idleReadyPolls = 0;
+        }
+        return false;
       },
-      60000,
+      90000,
       500,
       'Xiaohongshu edit confirmation',
     );

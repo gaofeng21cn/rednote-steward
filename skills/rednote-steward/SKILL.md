@@ -74,13 +74,23 @@ interrupted attempt before uploading again.
 
 When replacing both video and cover, the creator editor uses two saves: video and
 copy first, then the custom cover after reopening the same note. Each stage submits
-once. Read the saved stage evidence before recovery; an already-saved video must
-not be uploaded again to finish its cover. `prepare-only` leaves the cover stage
-pending. Ordinary cover verification uses the recorded selection and a saved resource
-change from before that stage. Historical tasks can use the independent cover-content
-evidence path above. Platform transformation may change its path; resource equality
-and image content comparison are recorded separately.
-If only the cover needs repair, use `cover_repair` / `xhs-ops repair-cover` (or an edit package with `cover` and no `video`).
+once. Wait for real platform upload and transcode completion before submitting Stage 1:
+a local `blob:` preview appears immediately on `<video>` before the multi-megabyte MP4
+finishes uploading to CDN, so `replaceVideo()` enforces an XHR/Fetch upload-quiet window
+(`1.8s` post-chunk silence), zero upload/transcode progress DOM elements, and an enabled
+Shadow-DOM `<xhs-publish-btn>`, paired with an idle-page re-invocation guard in `submitEdit()`.
+For multi-minute HD video batches, set `OPENCLI_BROWSER_COMMAND_TIMEOUT=240` and
+`XHS_OPS_COVER_TIMEOUT=180` (`--cover-timeout 180`). Read the saved stage evidence before
+recovery; an already-saved video must not be uploaded again to finish its cover.
+`prepare-only` leaves the cover stage pending. Ordinary cover verification uses the
+recorded selection and a saved resource change from before that stage. Historical tasks
+can use the independent cover-content evidence path above. Platform transformation may
+change its path; resource equality and image content comparison are recorded separately.
+If only the cover needs repair (including when Stage 1 saved the replacement video and
+only Stage 2 cover confirmation timed out), use `cover_repair` / `xhs-ops repair-cover --from-task TASK_ID`
+(or an edit package with `cover` and no `video`). Do not pass `--allow-retry` to `ingest`
+on packages that include `video` or `images` (`--allow-retry` is accepted strictly for
+cover-only edit tasks).
 It never uploads `--video` or `--images`, reads the existing video note first, and modifies only cover and copy.
 Controlled idempotent retries are supported (`--allow-retry` on `ingest` / `repair-cover` retry mode) so a failed cover repair on the same note does not deadlock on the identical task fingerprint (`--force` can also clear an unresolved cover-only attempt).
 Cover upload switches explicitly to the `上传封面` tab, verifies custom cover readiness before submission (legacy thumbnail or Mojito clear control plus rendered CDN preview comparison), and fails closed with `cover_preview_mismatch` before submit instead of falling back to an automatic first-frame crop.

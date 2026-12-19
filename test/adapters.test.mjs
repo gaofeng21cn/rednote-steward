@@ -386,6 +386,31 @@ test('video replacement does not wait for a transient null browser duration', as
   assert.equal(evidence.prepared.duration, null);
 });
 
+test('video replacement waits for upload progress and disabled publish button to clear after blob preview appears', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-video-gate-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const video = path.join(dir, 'clip.mp4');
+  await fs.writeFile(video, 'synthetic video');
+  const editor = videoEditor();
+  let waits = 0;
+  const progressBar = { offsetParent: {}, className: 'video-uploading-progress' };
+  const publishBtn = {
+    offsetParent: {},
+    disabled: false,
+    shadowRoot: { querySelector: () => ({ disabled: waits < 2, className: waits < 2 ? 'd-button is-disabled' : 'd-button' }) },
+  };
+  const baseQsa = editor.context.document.querySelectorAll.bind(editor.context.document);
+  editor.context.document.querySelectorAll = selector => {
+    if (selector.includes('uploading')) return waits < 1 ? [progressBar] : [];
+    if (selector === 'xhs-publish-btn') return [publishBtn];
+    return baseQsa(selector);
+  };
+  editor.page.wait = async () => { waits += 1; };
+  const evidence = await replaceVideo(editor.page, video);
+  assert.equal(waits, 2);
+  assert.equal(evidence.prepared.src, 'blob:prepared-video');
+});
+
 test('video readback uses the real cover preview instead of a decorative data image', async () => {
   const title = { offsetParent: {}, value: 'Example' };
   const topic = { getAttribute: () => JSON.stringify({ id: 'topic-1', name: '城市漫步' }), textContent: '#城市漫步' };
