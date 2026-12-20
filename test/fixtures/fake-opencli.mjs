@@ -76,6 +76,10 @@ else if (['steward-publish','edit-note'].includes(command)) {
     output({ error: { code: 'deleted_manuscript_requires_republish', message: 'deleted_manuscript_requires_republish: 此笔记原稿不存在，必须重新发布' } });
     process.exit(1);
   }
+  if (process.env.FAKE_MODE === 'deleted-original-content-raw') {
+    output({ error: { code: 'adapter_failed', message: '原内容已删除' } });
+    process.exit(1);
+  }
   if (process.env.XHS_OPS_PROGRESS === '1') process.stderr.write('@@REDNOTE_PROGRESS@@{"phase":"prepared","detail":{"mediaReady":true}}\n');
   if (args.includes('--prepare-only')) {
     output([{ status: 'prepared', submitted: false, snapshot: { title: option('--title') }, recovery: { persistedDraftVerified: false } }]);

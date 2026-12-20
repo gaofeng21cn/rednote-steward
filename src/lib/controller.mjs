@@ -718,7 +718,7 @@ export class Controller {
         lastResponse?.stdout || '',
       ].join('\n');
       const deletedManuscriptRejected = task.kind === 'edit'
-        && /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布/i.test(errSignal)
+        && /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布|原稿已不存在|原稿已删除|原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|笔记不存在(?:或已删除)?|(?:该|此)笔记不存在/i.test(errSignal)
         && !this.show(id).events.some(ev => ev.event === 'phase'
           && ev.payload?.phase === 'platform_accepted'
           && (!ev.payload?.detail?.attemptId || ev.payload.detail.attemptId === task.attempt_id));

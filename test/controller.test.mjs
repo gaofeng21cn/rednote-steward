@@ -878,23 +878,26 @@ test('Regression (SM-013 & SM-025): update CAS guards reject stale attemptId/sta
   assert.equal(supersededShow.events.at(-1).payload.preflightOrphanRecovered, true);
 });
 
-test('deleted_manuscript_requires_republish fails edit fast without locking account queue for fresh republish', async t => {
-  const f = await videoEdit(t, { cover: true });
-  const rejected = await command(['run', f.id], { ...f.env, FAKE_MODE: 'deleted-manuscript' });
-  assert.equal(rejected.code, 1);
-  assert.equal(rejected.json.state, 'failed');
-  assert.equal(rejected.json.errorCode, 'deleted_manuscript_requires_republish');
+test('deleted_manuscript_requires_republish (including raw 原内容已删除) fails edit fast without locking account queue for fresh republish', async t => {
+  for (const mode of ['deleted-manuscript', 'deleted-original-content-raw']) {
+    const f = await videoEdit(t, { cover: true });
+    const rejected = await command(['run', f.id], { ...f.env, FAKE_MODE: mode });
+    assert.equal(rejected.code, 1);
+    assert.equal(rejected.json.state, 'failed');
+    assert.equal(rejected.json.errorCode, 'deleted_manuscript_requires_republish');
 
-  const show = (await command(['show', f.id], f.env)).json;
-  assert.equal(show.task.state, 'failed');
-  assert.equal(show.task.phase, 'deleted_manuscript_requires_republish');
-  assert.equal(show.task.last_error_detail.republishRequired, true);
+    const show = (await command(['show', f.id], f.env)).json;
+    assert.equal(show.task.state, 'failed');
+    assert.equal(show.task.phase, 'deleted_manuscript_requires_republish');
+    assert.equal(show.task.last_error_detail.republishRequired, true);
 
-  // Account write lease is released cleanly, so a fresh replacement publish proceeds immediately without manual reconcile
-  const replacement = await f.queued('Compliant v2', { replacesNoteId: f.noteId });
-  const pubRes = await command(['run', replacement.id], f.env);
-  assert.equal(pubRes.code, 0, pubRes.stderr);
-  assert.equal(pubRes.json.state, 'verified');
+    // Account write lease is released cleanly, so a fresh replacement publish proceeds immediately without manual reconcile
+    const replacement = await f.queued('Compliant v2', { replacesNoteId: f.noteId });
+    const pubRes = await command(['run', replacement.id], f.env);
+    assert.equal(pubRes.code, 0, pubRes.stderr);
+    assert.equal(pubRes.json.state, 'verified');
+  }
 });
+
 
 

@@ -151,27 +151,59 @@ async function waitFor(page, predicate, timeoutMs, intervalMs, label) {
   throw new TimeoutError(label, Math.ceil(timeoutMs / 1000));
 }
 
+const DELETED_NOTE_TOAST_SOURCE =
+  '此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布|原稿已不存在|原稿已删除|' +
+  '原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|' +
+  '笔记不存在(?:或已删除)?|(?:该|此)笔记不存在';
+
 async function waitForEditor(page) {
   await ensureLockFreePage(page);
   try {
     await waitFor(
       page,
-      async () =>
-        Boolean(await page.evaluate(
-          `(titleSelector => {
+      async () => {
+        const probe = await page.evaluate(
+          `((titleSelector, deletedSource) => {
             const title = Array.from(document.querySelectorAll(titleSelector)).find((el) => el.offsetParent !== null);
-            return title ? 'ready' : '';
-          })(${JSON.stringify(TITLE_SELECTOR)})`,
-        )),
+            if (title) return title ? 'ready' : '';
+            const deletedRe = new RegExp(deletedSource);
+            const collectTexts = (root, out) => {
+              if (!root || typeof root.querySelectorAll !== 'function') return;
+              for (const el of Array.from(root.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], [class*="empty"], .d-message, .d-toast'))) {
+                if (el.closest?.('.tiptap, .ProseMirror')) continue;
+                const t = String(el.innerText || el.textContent || '').trim();
+                if (t && t.length < 160) out.push(t);
+              }
+              for (const host of Array.from(root.querySelectorAll('*'))) {
+                if (host.shadowRoot) collectTexts(host.shadowRoot, out);
+              }
+            };
+            const texts = [];
+            if (typeof document !== 'undefined') collectTexts(document, texts);
+            const hit = texts.find((t) => deletedRe.test(t));
+            return hit ? { deletedToast: hit } : '';
+          })(${JSON.stringify(TITLE_SELECTOR)}, ${JSON.stringify(DELETED_NOTE_TOAST_SOURCE)})`,
+        );
+        if (probe && typeof probe === 'object' && probe.deletedToast) {
+          const err = new CommandExecutionError(
+            `deleted_manuscript_requires_republish: ${probe.deletedToast} — Original note or backing manuscript was deleted on Xiaohongshu; publish a fresh replacement note (kind: "publish", replacesNoteId) and run catalog consolidate`,
+          );
+          err.code = 'deleted_manuscript_requires_republish';
+          throw err;
+        }
+        return Boolean(probe);
+      },
       60000,
       500,
       'Xiaohongshu note editor',
     );
   } catch (error) {
-    await captureDomDriftSnapshot(page, {
-      workspaceDir: process.env.REDNOTE_STEWARD_WORKSPACE || null,
-      reason: 'waitForEditor_timeout',
-    });
+    if (error?.code !== 'deleted_manuscript_requires_republish') {
+      await captureDomDriftSnapshot(page, {
+        workspaceDir: process.env.REDNOTE_STEWARD_WORKSPACE || null,
+        reason: 'waitForEditor_timeout',
+      });
+    }
     throw error;
   }
 }
@@ -934,7 +966,149 @@ async function replaceVideo(page, video, timeoutMs = 600000) {
   return { selectedFile, before: before.video, prepared: prepared.video };
 }
 
+function armEditSubmitObserverScript() {
+  return `(() => {
+    if (typeof window === 'undefined') return { armed: false };
+    const pushBounded = (arr, val, cap) => {
+      const text = String(val || '').replace(/\\s+/g, ' ').trim();
+      if (!text || text.length > 240 || arr.includes(text)) return;
+      if (arr.length >= cap) arr.shift();
+      arr.push(text);
+    };
+    const isSubmitApiUrl = (url) => {
+      const target = String(url || '');
+      if (!target || /apm|buried|beacon|sentry|metric|stat|track|heartbeat|ping|collect/i.test(target)) return false;
+      if (/upload|ros|cos|oss|vod|xhscdn|myqcloud|aliyuncs/i.test(target)) return false;
+      return /note|publish|update|edit|galaxy|creator|web_api|edith/i.test(target);
+    };
+    const inspectApiPayload = (state, epoch, rawText) => {
+      if (state.epoch !== epoch || !rawText || rawText.length > 65536 || rawText[0] !== '{') return;
+      try {
+        const data = JSON.parse(rawText);
+        const failed = data?.success === false
+          || (typeof data?.code === 'number' && data.code !== 0)
+          || (typeof data?.result === 'number' && data.result !== 0);
+        if (!failed) return;
+        const msg = data?.msg || data?.message || data?.error_msg || data?.data?.msg || data?.data?.message || '';
+        const code = data?.code ?? data?.result ?? '';
+        if (msg) pushBounded(state.apiErrors, code !== '' ? \`\${msg} (code=\${code})\` : String(msg), 16);
+      } catch {}
+    };
+    const harvestToastNode = (state, node) => {
+      if (!node || node.nodeType !== 1) return;
+      if (node.closest?.('.tiptap, .ProseMirror, [contenteditable="true"]')) return;
+      const checkEl = (el) => {
+        if (!el || el.closest?.('.tiptap, .ProseMirror, [contenteditable="true"]')) return;
+        const cls = String(el.className || '');
+        const role = String(el.getAttribute?.('role') || '');
+        const tag = String(el.tagName || '').toLowerCase();
+        if (
+          role === 'alert'
+          || tag.includes('toast')
+          || tag.includes('message')
+          || /toast|message|notice|error|alert|snack|notification/i.test(cls)
+        ) {
+          const txt = String(el.innerText || el.textContent || '').trim();
+          if (txt && txt.length < 180) pushBounded(state.latchedToasts, txt, 24);
+        }
+        if (el.shadowRoot) {
+          for (const child of Array.from(el.shadowRoot.querySelectorAll('*'))) checkEl(child);
+        }
+      };
+      checkEl(node);
+      if (typeof node.querySelectorAll === 'function') {
+        for (const desc of Array.from(node.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast'))) {
+          checkEl(desc);
+        }
+      }
+    };
+
+    if (!window.__stewardSubmitWatchInstalled) {
+      window.__stewardSubmitWatchInstalled = true;
+      window.__stewardSubmitWatch = {
+        epoch: 0,
+        armedAt: 0,
+        latchedToasts: [],
+        apiErrors: [],
+      };
+      const state = window.__stewardSubmitWatch;
+
+      if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.documentElement) {
+        try {
+          const mo = new MutationObserver((mutations) => {
+            if (state.epoch <= 0) return;
+            for (const m of mutations) {
+              if (m.type === 'childList') {
+                for (const added of Array.from(m.addedNodes || [])) harvestToastNode(state, added);
+              } else if (m.type === 'characterData' && m.target?.parentElement) {
+                harvestToastNode(state, m.target.parentElement);
+              }
+            }
+          });
+          mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+        } catch {}
+      }
+
+      if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+          this.__stewardSubmitMeta = { method: String(method || 'GET').toUpperCase(), url: String(url || '') };
+          return origOpen.call(this, method, url, ...rest);
+        };
+        XMLHttpRequest.prototype.send = function(body) {
+          const meta = this.__stewardSubmitMeta;
+          if (state.epoch > 0 && meta && ['POST', 'PUT', 'PATCH'].includes(meta.method) && isSubmitApiUrl(meta.url)) {
+            const trackedEpoch = state.epoch;
+            try {
+              this.addEventListener('loadend', () => {
+                try {
+                  if (typeof this.responseText === 'string') {
+                    inspectApiPayload(state, trackedEpoch, this.responseText.trim());
+                  }
+                } catch {}
+              }, { once: true });
+            } catch {}
+          }
+          return origSend.call(this, body);
+        };
+      }
+
+      if (typeof window.fetch === 'function') {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = function(input, init) {
+          const method = String(init?.method || (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')).toUpperCase();
+          const url = typeof input === 'string' ? input : (input?.url || '');
+          const trackedEpoch = state.epoch;
+          const shouldInspect = trackedEpoch > 0 && ['POST', 'PUT', 'PATCH'].includes(method) && isSubmitApiUrl(url);
+          const p = origFetch(input, init);
+          if (shouldInspect && p && typeof p.then === 'function') {
+            p.then((resp) => {
+              try {
+                if (resp && typeof resp.clone === 'function') {
+                  resp.clone().text().then((txt) => inspectApiPayload(state, trackedEpoch, String(txt || '').trim())).catch(() => {});
+                }
+              } catch {}
+            }).catch(() => {});
+          }
+          return p;
+        };
+      }
+    }
+
+    window.__stewardSubmitWatch.epoch += 1;
+    window.__stewardSubmitWatch.armedAt = Date.now();
+    window.__stewardSubmitWatch.latchedToasts = [];
+    window.__stewardSubmitWatch.apiErrors = [];
+    return { armed: true, epoch: window.__stewardSubmitWatch.epoch };
+  })()`;
+}
+
 async function submitEdit(page) {
+  const liveBrowser = typeof page.cdp === 'function';
+  if (liveBrowser) {
+    await page.evaluate(armEditSubmitObserverScript()).catch(() => {});
+  }
   const invokePublish = async () => page.evaluate(
     `(methodNames => {
       try {
@@ -972,14 +1146,13 @@ async function submitEdit(page) {
     );
   }
 
-  const liveBrowser = typeof page.cdp === 'function';
   let idleReadyPolls = 0;
   let idleRetries = 0;
   try {
     await waitFor(
       page,
       async () => {
-        const res = await page.evaluate(`(() => {
+        const res = await page.evaluate(`((deletedSource) => {
           const url = String(location.href);
           if (url.includes(${JSON.stringify(SUCCESS_PATH)})) return { url, quotaToast: '', verifyToast: '', missingManuscriptToast: '', onEditPage: false, uploadPending: false, btnIdle: false };
           const isVis = el => {
@@ -995,20 +1168,64 @@ async function submitEdit(page) {
             }
             return el.offsetParent !== null;
           };
-          const qsa = sel => {
-            try { return Array.from(document.querySelectorAll(sel)); } catch { return []; }
+          const qsa = (sel, root = document) => {
+            try { return Array.from(root.querySelectorAll(sel)); } catch { return []; }
           };
-          let toasts = [];
-          if (typeof getComputedStyle === 'function') {
-            toasts = qsa('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast')
-              .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
+          const toastSelector = '[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], [class*="snack"], [class*="notification"], .d-message, .d-toast';
+          const collectVisibleToasts = (root, acc) => {
+            if (!root || typeof root.querySelectorAll !== 'function') return;
+            for (const el of qsa(toastSelector, root)) {
+              if (el.closest?.('.tiptap, .ProseMirror, [contenteditable="true"]')) continue;
+              if (!isVis(el)) continue;
+              const txt = String(el.innerText || el.textContent || '').trim();
+              if (txt && txt.length < 200) acc.push(txt);
+            }
+            for (const host of qsa('*', root)) {
+              if (host.shadowRoot) collectVisibleToasts(host.shadowRoot, acc);
+            }
+          };
+          const toasts = [];
+          if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+            collectVisibleToasts(document, toasts);
           }
-          const bodyLines = (typeof document !== 'undefined' && document.body?.innerText ? document.body.innerText : '')
-            .split(String.fromCharCode(10)).map(s => s.trim()).filter(s => s && s.length < 160);
-          const candidates = [...toasts, ...bodyLines];
+          const watch = typeof window !== 'undefined' ? window.__stewardSubmitWatch : null;
+          const latchedToasts = Array.isArray(watch?.latchedToasts) ? watch.latchedToasts : [];
+          const apiErrors = Array.isArray(watch?.apiErrors) ? watch.apiErrors : [];
+          for (const t of toasts) {
+            if (watch && Array.isArray(watch.latchedToasts) && !watch.latchedToasts.includes(t)) {
+              if (watch.latchedToasts.length >= 24) watch.latchedToasts.shift();
+              watch.latchedToasts.push(t);
+            }
+          }
+          let nonEditorBodyLines = [];
+          if (typeof document !== 'undefined' && document.body) {
+            if (typeof document.body.querySelectorAll === 'function') {
+              const editors = qsa('.tiptap, .ProseMirror, [contenteditable="true"]');
+              if (editors.length > 0) {
+                const editorTexts = new Set(
+                  editors
+                    .flatMap(ed => String(ed.innerText || ed.textContent || '').split(String.fromCharCode(10)))
+                    .map(s => s.trim())
+                    .filter(Boolean)
+                );
+                nonEditorBodyLines = String(document.body.innerText || '')
+                  .split(String.fromCharCode(10))
+                  .map(s => s.trim())
+                  .filter(s => s && s.length < 160 && !editorTexts.has(s));
+              } else {
+                nonEditorBodyLines = String(document.body.innerText || '')
+                  .split(String.fromCharCode(10)).map(s => s.trim()).filter(s => s && s.length < 160);
+              }
+            } else if (document.body.innerText) {
+              nonEditorBodyLines = String(document.body.innerText)
+                .split(String.fromCharCode(10)).map(s => s.trim()).filter(s => s && s.length < 160);
+            }
+          }
+          const candidates = [...toasts, ...latchedToasts, ...apiErrors, ...nonEditorBodyLines];
+          const deletedRe = new RegExp(deletedSource);
           const quotaToast = candidates.find(t => /今日发布数达到上限|发布数达到上限|发布次数已达上限|明天再试|-14000/.test(t)) || '';
           const verifyToast = candidates.find(t => /验证码|人机验证|安全验证|滑块验证/.test(t)) || '';
-          const missingManuscriptToast = candidates.find(t => /此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布|原稿已不存在/.test(t)) || '';
+          const missingManuscriptToast = candidates.find(t => deletedRe.test(t)) || '';
           const progressEls = qsa('[class*="uploading"], [class*="upload"][class*="progress"], [class*="transcoding"], [class*="progress-bar"], [role="progressbar"]').filter(isVis);
           const net = typeof window !== 'undefined' ? window.__stewardReplaceNet : null;
           const netBusy = Boolean(net && net.epoch > 0 && (net.inFlight > 0 || (net.started > 0 && Date.now() - net.lastActivityAt < 1800)));
@@ -1023,17 +1240,18 @@ async function submitEdit(page) {
               !/\\b(?:disabled|is-disabled|loading|is-loading)\\b/i.test(cls) &&
               !/(?:发布中|保存中|提交中|处理中)/.test(text);
           });
+          const errorSignalPool = [...toasts, ...latchedToasts, ...apiErrors];
           return {
             url,
             quotaToast,
             verifyToast,
             missingManuscriptToast,
-            hasToastError: toasts.some(t => /失败|错误|异常|限制|频繁|原稿不存在|必须重新发布|已删除|不可编辑/.test(t)),
+            hasToastError: errorSignalPool.some(t => /失败|错误|异常|限制|频繁|原稿不存在|必须重新发布|已删除|不存在|不可编辑|无法/.test(t)),
             onEditPage: url.includes(${JSON.stringify(EDIT_PATH)}),
             uploadPending: progressEls.length > 0 || netBusy,
             btnIdle,
           };
-        })()`);
+        })(${JSON.stringify(DELETED_NOTE_TOAST_SOURCE)})`);
         const url = typeof res === 'string' ? res : String(res?.url || '');
         if (typeof res === 'object' && res?.quotaToast) {
           const err = new CommandExecutionError(`daily_quota_exceeded (-14000): ${res.quotaToast}`);
@@ -1047,7 +1265,7 @@ async function submitEdit(page) {
         }
         if (typeof res === 'object' && res?.missingManuscriptToast) {
           const err = new CommandExecutionError(
-            `deleted_manuscript_requires_republish: ${res.missingManuscriptToast} — Xiaohongshu purges backing video manuscripts on takedown; publish a fresh replacement note (kind: "publish", replacesNoteId) and run catalog consolidate`,
+            `deleted_manuscript_requires_republish: ${res.missingManuscriptToast} — Original note or backing manuscript was deleted on Xiaohongshu; publish a fresh replacement note (kind: "publish", replacesNoteId) and run catalog consolidate`,
           );
           err.code = 'deleted_manuscript_requires_republish';
           throw err;
@@ -1089,13 +1307,16 @@ async function submitEdit(page) {
           };
           const toasts = Array.from(document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast'))
             .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
+          const watch = typeof window !== 'undefined' ? window.__stewardSubmitWatch : null;
+          const latchedToasts = Array.isArray(watch?.latchedToasts) ? watch.latchedToasts : [];
+          const apiErrors = Array.isArray(watch?.apiErrors) ? watch.apiErrors : [];
           const lines = (document.body?.innerText || '').split(String.fromCharCode(10)).map(s => s.trim())
-            .filter(s => s && s.length < 120 && /失败|限制|审核|频繁|错误|不可|编辑|保存|发布|超过|次数|异常|验证码|原稿|不存在|重新发布|下架|违规/.test(s));
-          const hints = [...new Set([...toasts, ...lines])].slice(0, 20);
+            .filter(s => s && s.length < 120 && /失败|限制|审核|频繁|错误|不可|编辑|保存|发布|超过|次数|异常|验证码|原稿|已删除|不存在|重新发布|下架|违规/.test(s));
+          const hints = [...new Set([...toasts, ...latchedToasts, ...apiErrors, ...lines])].slice(0, 24);
           const btns = Array.from(document.querySelectorAll('xhs-publish-btn, button')).filter(isVis)
             .filter(el => el.tagName === 'XHS-PUBLISH-BTN' || /保存|发布|确认|完成/.test(el.innerText || ''))
             .map(el => ({ tag: el.tagName, text: (el.innerText || '').trim().slice(0, 40), disabled: Boolean(el.disabled || el.getAttribute('disabled')) })).slice(0, 8);
-          return { url: location.href, hints, btns };
+          return { url: location.href, hints, latchedToasts, apiErrors, btns };
         })()`);
         console.error('Edit submit timeout state:', JSON.stringify(state));
       } catch {}

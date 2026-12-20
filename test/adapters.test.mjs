@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import vm from 'node:vm';
 import { validatePublishInput, attachFiles, submitOnce, selectPublishSurface, uploadStateScript, publishNote } from '../adapters/opencli/xiaohongshu/steward-publish.js';
 import { creatorIdentityScript, readCreatorIdentity } from '../adapters/opencli/xiaohongshu/steward-account.js';
-import { sameTopics, replaceImages, replaceVideo, readEditor, openEditor, submitEdit, replaceTopics, parseImagePaths } from '../adapters/opencli/xiaohongshu/editor-helpers.mjs';
+import { sameTopics, replaceImages, replaceVideo, readEditor, openEditor, submitEdit, replaceTopics, parseImagePaths, editUrl } from '../adapters/opencli/xiaohongshu/editor-helpers.mjs';
 import { videoSourceChanged } from '../src/lib/media.mjs';
 import { PROGRESS_PREFIX } from '../src/lib/progress.mjs';
 import { assertCreatorLocation } from '../adapters/opencli/xiaohongshu/page-check.mjs';
@@ -981,11 +981,13 @@ test('publishNote aborts before submit when custom cover reverts after settle', 
   assert.equal(driftFixture.events.includes('submit'), false);
 });
 
-test('submitEdit immediately classifies -14000 quota, verification, and deleted-manuscript toasts', async () => {
+test('submitEdit immediately classifies -14000 quota, verification, and deleted-manuscript / 原内容已删除 toasts', async () => {
   for (const [toastText, expectedCode] of [
     ['今日发布数达到上限 (-14000)', 'daily_quota_exceeded'],
     ['请先完成安全验证', 'verification_required'],
     ['此笔记原稿不存在，必须重新发布', 'deleted_manuscript_requires_republish'],
+    ['原内容已删除', 'deleted_manuscript_requires_republish'],
+    ['该笔记已删除', 'deleted_manuscript_requires_republish'],
   ]) {
     let call = 0;
     const host = { offsetParent: {}, getBoundingClientRect: () => ({ width: 100, height: 30 }), _onPublish() {} };
@@ -1133,4 +1135,79 @@ test('replaceImages pre-trims excess originals so 13..18-image carousels never e
   assert.ok(r18.maxObserved <= 18);
   assert.equal(r18.items.length, 18);
   assert.ok(r18.items.every(x => x.startsWith('new-')));
+});
+
+test('submitEdit catches transient API/Shadow-DOM 原内容已删除 errors without retries and ignores editor body prose', async () => {
+  let publishes = 0;
+  const win = {};
+  const host = {
+    offsetParent: {},
+    disabled: false,
+    className: '',
+    hasAttribute: () => false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 100, height: 30 }),
+    _onPublish() {
+      publishes += 1;
+      win.__stewardSubmitWatch?.apiErrors.push('原内容已删除 (code=-1)');
+    },
+  };
+  const editorNode = {
+    innerText: '历史文献考据：某中世纪手抄本原内容已删除。',
+    textContent: '历史文献考据：某中世纪手抄本原内容已删除。',
+  };
+  const targetEditHref = editUrl('000000000000000000000001', 'video');
+  const successHref = targetEditHref.replace('/publish/update', '/publish/editSuccess').split('?')[0];
+  const livePage = {
+    cdp: async () => ({}),
+    wait: async () => {},
+    evaluate: async source => evaluate(source, {
+      window: win,
+      location: { href: targetEditHref },
+      document: {
+        documentElement: null,
+        body: {
+          innerText: '发布笔记\n历史文献考据：某中世纪手抄本原内容已删除。',
+          querySelectorAll: (sel) => sel.includes('tiptap') ? [editorNode] : [],
+        },
+        querySelectorAll: (sel) => {
+          if (sel === 'xhs-publish-btn') return [host];
+          if (sel.includes('tiptap')) return [editorNode];
+          return [];
+        },
+      },
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    }),
+  };
+  await assert.rejects(submitEdit(livePage), error => error.code === 'deleted_manuscript_requires_republish');
+  assert.equal(publishes, 1);
+
+  let pollCount = 0;
+  const okHost = { ...host, _onPublish() {} };
+  const proseSafePage = {
+    cdp: async () => ({}),
+    wait: async () => {},
+    evaluate: async source => {
+      const href = pollCount >= 1 ? successHref : targetEditHref;
+      if (String(source).includes('deletedSource')) pollCount += 1;
+      return evaluate(source, {
+        window: {},
+        location: { href },
+        document: {
+          documentElement: null,
+          body: {
+            innerText: '发布笔记\n历史文献考据：某中世纪手抄本原内容已删除。',
+            querySelectorAll: (sel) => sel.includes('tiptap') ? [editorNode] : [],
+          },
+          querySelectorAll: (sel) => {
+            if (sel === 'xhs-publish-btn') return [okHost];
+            if (sel.includes('tiptap')) return [editorNode];
+            return [];
+          },
+        },
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      });
+    },
+  };
+  assert.equal(await submitEdit(proseSafePage), '_onPublish');
 });
