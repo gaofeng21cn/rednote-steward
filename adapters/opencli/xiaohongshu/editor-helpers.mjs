@@ -370,11 +370,13 @@ async function discardTopicQuery(page, paragraphCount, topic) {
   else if (selected !== 'empty') throw new CommandExecutionError('Could not isolate the temporary topic query');
 }
 
-async function addTopic(page, topic) {
+async function addTopic(page, topic, { allowFallback = false, selectedNames = null } = {}) {
   if (typeof page.insertText !== 'function') {
     throw new CommandExecutionError('Native text insertion is unavailable in this Browser Bridge version');
   }
-  const maxAttempts = 3;
+  const taken = selectedNames instanceof Set ? selectedNames : new Set();
+  const maxAttempts = allowFallback ? 1 : 3;
+  const pollTimeoutMs = allowFallback ? 5000 : 15000;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const paragraphCount = await focusBodyEnd(page);
     await page.pressKey('Enter');
@@ -401,10 +403,12 @@ async function addTopic(page, topic) {
 
       await page.insertText(topic);
       await page.wait({ time: 0.8 });
-      const deadline = Date.now() + 15000;
+      const startedAt = Date.now();
+      const deadline = startedAt + pollTimeoutMs;
       while (Date.now() < deadline) {
+        const allowFuzzyNow = allowFallback && (Date.now() - startedAt >= 1600);
         choice = await page.evaluate(
-          `(wanted => {
+          `((wanted, allowFuzzy, alreadyTaken) => {
             const norm = (value) => String(value || '').replace(/^#/, '').replace(/\\s+/g, '').trim();
             const container = document.querySelector('#creator-editor-topic-container');
             if (!container) return { ok: false, items: [] };
@@ -413,14 +417,46 @@ async function addTopic(page, topic) {
               const name = item.querySelector('.name');
               return (name?.textContent || item.textContent || '').trim();
             });
-            const index = labels.findIndex((label) => norm(label) === norm(wanted));
+            const takenSet = new Set(Array.isArray(alreadyTaken) ? alreadyTaken.map(norm) : []);
+            const wantedNorm = norm(wanted);
+            let index = labels.findIndex((label) => norm(label) === wantedNorm);
+            let fallbackUsed = false;
+            if (index < 0 && allowFuzzy && labels.length > 0) {
+              const promoRe = /^(?:AI|howto)|(?:流量|涨粉|打卡|活动|挑战|抽奖|官方|创作|薯条|助手|激励)/i;
+              const wantedCjk = new Set((wantedNorm.match(/[\\u4e00-\\u9fff]/g) || []));
+              const wantedLower = wantedNorm.toLowerCase();
+              let bestIdx = -1;
+              let bestScore = 0;
+              labels.forEach((rawLabel, idx) => {
+                const cand = norm(rawLabel);
+                if (!cand || takenSet.has(cand) || [...cand].length > 16 || promoRe.test(cand)) return;
+                const candCjk = [...new Set(cand.match(/[\\u4e00-\\u9fff]/g) || [])];
+                let overlap = candCjk.filter((ch) => wantedCjk.has(ch)).length;
+                const candLower = cand.toLowerCase();
+                if (wantedLower.length >= 3 && (candLower.includes(wantedLower) || wantedLower.includes(candLower))) {
+                  overlap = Math.max(overlap, 3);
+                }
+                if (overlap >= 2 && overlap > bestScore) {
+                  bestScore = overlap;
+                  bestIdx = idx;
+                }
+              });
+              if (bestIdx >= 0) {
+                index = bestIdx;
+                fallbackUsed = true;
+              }
+            }
+            const chosenName = index >= 0 ? norm(labels[index]) : '';
             if (index >= 0) items[index].click();
-            return { ok: index >= 0, index, selected: index >= 0, items: labels.slice(0, 12) };
-          })(${JSON.stringify(topic)})`,
+            return { ok: index >= 0, index, selected: index >= 0, chosenName, fallbackUsed, items: labels.slice(0, 12) };
+          })(${JSON.stringify(topic)}, ${JSON.stringify(allowFuzzyNow)}, ${JSON.stringify([...taken])})`,
         );
         if (choice?.ok) break;
-        if (choice?.items?.length) suggestions = choice.items;
-        await page.wait({ time: 0.5 });
+        if (choice?.items?.length) {
+          suggestions = choice.items;
+          if (allowFuzzyNow) break;
+        }
+        await page.wait({ time: 0.45 });
       }
     } catch (error) {
       await discardTopicQuery(page, paragraphCount, topic);
@@ -428,9 +464,17 @@ async function addTopic(page, topic) {
     }
     if (choice?.ok) {
       await page.wait({ time: 0.6 });
-      return;
+      const resolved = String(choice.chosenName || topic).replace(/^#/, '').trim();
+      if (choice.fallbackUsed) {
+        emitProgress('selected', { kind: 'topic_secondary_fallback', requested: topic, selected: resolved });
+      }
+      return resolved;
     }
     await discardTopicQuery(page, paragraphCount, topic);
+    if (allowFallback) {
+      emitProgress('selected', { kind: 'topic_secondary_skipped', requested: topic, suggestions: suggestions.slice(0, 6) });
+      return null;
+    }
     if (suggestions.length || attempt === maxAttempts) {
       throw new CommandExecutionError(
         `Topic "${topic}" was not found exactly. Visible suggestions: ${suggestions.join(' | ') || 'none'}`,
@@ -438,10 +482,26 @@ async function addTopic(page, topic) {
     }
     emitProgress('selected', { kind: 'topic_candidate_empty_retry', topic, attempt, maxAttempts });
   }
+  return null;
 }
 
 async function replaceTopics(page, topics) {
-  for (const topic of topics) await addTopic(page, topic);
+  const resolved = [];
+  const selectedNames = new Set();
+  for (const [idx, topic] of topics.entries()) {
+    const normWanted = String(topic || '').replace(/^#/, '').replace(/\s+/g, '').trim();
+    if (!normWanted || selectedNames.has(normWanted)) continue;
+    const isPrimaryBrand = idx === 0 || /^(?:Dr咩|旅行中的人类学家)$/i.test(normWanted);
+    const chosen = await addTopic(page, topic, {
+      allowFallback: !isPrimaryBrand,
+      selectedNames,
+    });
+    if (chosen && !selectedNames.has(chosen)) {
+      selectedNames.add(chosen);
+      resolved.push(chosen);
+    }
+  }
+  return resolved;
 }
 
 const MAX_CAROUSEL_IMAGES = 18;

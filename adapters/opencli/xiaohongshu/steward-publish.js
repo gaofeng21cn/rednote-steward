@@ -250,14 +250,15 @@ export async function publishNote(page, kwargs) {
   await fillTitle(page, input.title);
   await fillBody(page, input.body);
   await page.wait({ time: 0.4 });
+  let activeTopics = input.topics;
   try {
-    await replaceTopics(page, input.topics);
+    activeTopics = await replaceTopics(page, input.topics);
   } catch (error) {
     await fillBody(page, input.body);
     if (!String(error.message).includes('Visible suggestions: none')) throw error;
     await page.wait({ time: 0.5 });
     try {
-      await replaceTopics(page, input.topics);
+      activeTopics = await replaceTopics(page, input.topics);
     } catch (retryError) {
       await fillBody(page, input.body);
       throw retryError;
@@ -267,7 +268,7 @@ export async function publishNote(page, kwargs) {
   let cover = input.cover ? await applyCustomCoverWithRetry(page, input.cover, input.coverTimeoutMs) : null;
 
   let prepared = await readEditor(page);
-  if (!prepared || prepared.title !== input.title || normalizeForComparison(prepared.body) !== normalizeForComparison(input.body) || !sameTopics(prepared.topics, input.topics) || prepared.topics.some(topic => !topic.id)) {
+  if (!prepared || prepared.title !== input.title || normalizeForComparison(prepared.body) !== normalizeForComparison(input.body) || !sameTopics(prepared.topics, activeTopics) || prepared.topics.some(topic => !topic.id)) {
     throw new CommandExecutionError('Composer title, body or native topic nodes do not match the requested package');
   }
   if (input.video && !prepared.videoPresent) {
@@ -275,13 +276,13 @@ export async function publishNote(page, kwargs) {
   }
 
   emitProgress('prepared', { mediaType: input.video ? 'video' : 'image', imageCount: input.images.length,
-    nativeTopicCount: prepared.topics.length, declarations: declarations.observed,
+    nativeTopicCount: prepared.topics.length, resolvedTopics: activeTopics, declarations: declarations.observed,
     ...(cover ? { coverPreviewSource: prepared.cover?.url || cover.source || null } : {}),
     composer: { url: prepared.url, observedAt: new Date().toISOString(), persistence: 'not-confirmed' } });
 
   if (input.prepareOnly) return [{ status: 'prepared', submitted: false, title: input.title,
     mediaType: input.video ? 'video' : 'image', imageCount: input.images.length,
-    topics: prepared.topics, media, cover, declarations, snapshot: prepared,
+    topics: prepared.topics, resolvedTopics: activeTopics, media, cover, declarations, snapshot: prepared,
     recovery: { composerObserved: true, persistedDraftVerified: false,
       instruction: 'Inspect this same composer and account before continuing; no submission was invoked.' } }];
 
@@ -377,7 +378,7 @@ export async function publishNote(page, kwargs) {
   }
   emitProgress('platform_accepted', { confirmation: 'creator-success-page-or-message' });
   return [{ status: 'submitted', title: input.title, mediaType: input.video ? 'video' : 'image',
-    imageCount: input.images.length, topics: prepared.topics, media, cover, declarations, invocation,
+    imageCount: input.images.length, topics: prepared.topics, resolvedTopics: activeTopics, media, cover, declarations, invocation,
     verification: 'submission-confirmed; saved fields require same-note readback' }];
 }
 
@@ -399,6 +400,6 @@ cli({
     { name: 'upload-timeout', type: 'int', default: 600, help: 'Upload/processing timeout in seconds' },
     { name: 'cover-timeout', type: 'int', default: 120, help: 'Custom cover preview timeout in seconds' },
   ],
-  columns: ['status', 'title', 'mediaType', 'imageCount', 'topics', 'media', 'cover', 'declarations', 'invocation', 'verification', 'submitted', 'snapshot', 'recovery'],
+  columns: ['status', 'title', 'mediaType', 'imageCount', 'topics', 'resolvedTopics', 'media', 'cover', 'declarations', 'invocation', 'verification', 'submitted', 'snapshot', 'recovery'],
   func: withOwnedTabCleanup(publishNote),
 });

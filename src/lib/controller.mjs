@@ -110,7 +110,12 @@ function stagedPublication(task, events, publication) {
 export function compareReadback(task, row, publication = null, coverContentEvidence = null) {
   const expectedId = task.platform_note_id || task.source_note_id;
   const topics = Array.isArray(row?.topics) ? row.topics : [];
-  const expectedTopics = [...task.topics].sort();
+  const adapterResolved = Array.isArray(publication?.resolvedTopics)
+    && publication.resolvedTopics.length > 0
+    && (!task.topics.length || publication.resolvedTopics[0] === task.topics[0])
+    ? publication.resolvedTopics
+    : task.topics;
+  const expectedTopics = [...adapterResolved].sort();
   const actualTopics = topics.map(topic => typeof topic === 'object' ? topic.name : topic).sort();
   const nativeTopics = topics.every(topic => typeof topic === 'object' && String(topic.id ?? '').length > 0);
   const checks = {
@@ -852,7 +857,10 @@ export class Controller {
         }
         let resolvedTitle = title ?? sourceTask?.title ?? null;
         let resolvedBody = body ?? sourceTask?.body ?? null;
-        let resolvedTopics = topics != null ? topics : (sourceTask?.topics ?? null);
+        const savedReadbackTopics = Array.isArray(sourceTask?.readback?.topics) && sourceTask.readback.topics.length
+          ? sourceTask.readback.topics.map(t => typeof t === 'string' ? t : t?.name).filter(Boolean)
+          : null;
+        let resolvedTopics = topics != null ? topics : (savedReadbackTopics ?? sourceTask?.topics ?? null);
         const resolvedDeclarations = declarations != null
           ? declarations
           : (sourceTask?.declarations && Object.keys(sourceTask.declarations).length ? sourceTask.declarations : null);

@@ -10,12 +10,12 @@ import { withOwnedTabCleanup } from './owned-tab.mjs';
 
 async function updateBodyAndTopics(page, current, content, topics) {
   if (normalizeForComparison(current.body) === normalizeForComparison(content)
-    && sameTopics(current.topics, topics)) return;
+    && sameTopics(current.topics, topics)) return topics;
 
   // Replacing the rich-text body clears its embedded topic nodes, so rebuild
   // the body and add the full requested set together.
   await fillBody(page, content);
-  await replaceTopics(page, topics);
+  return await replaceTopics(page, topics);
 }
 
 cli({
@@ -44,7 +44,7 @@ cli({
     { name: 'cover-timeout', type: 'int', default: 120, help: 'Custom cover preview timeout in seconds' },
     { name: 'dry-run', type: 'bool', default: false, help: 'Open and read the note without changing or submitting it' },
   ],
-  columns: ['status', 'noteId', 'title', 'body', 'topicNodes', 'topics', 'images', 'mediaType', 'videoPresent', 'video', 'cover', 'replacement', 'declarations', 'readback', 'submitted', 'snapshot', 'recovery'],
+  columns: ['status', 'noteId', 'title', 'body', 'topicNodes', 'topics', 'resolvedTopics', 'images', 'mediaType', 'videoPresent', 'video', 'cover', 'replacement', 'declarations', 'readback', 'submitted', 'snapshot', 'recovery'],
   func: withOwnedTabCleanup(async (page, kwargs) => {
     const noteId = validateNoteId(kwargs['note-id']);
     const title = kwargs['dry-run'] ? String(kwargs.title ?? '').trim() : validateTitle(kwargs.title);
@@ -118,15 +118,15 @@ cli({
       };
     }
     if (before.title !== title) await fillTitle(page, title);
-    await updateBodyAndTopics(page, before, content, topics);
+    let activeTopics = await updateBodyAndTopics(page, before, content, topics);
     await replaceImages(page, images);
     const declarations = await applyDeclarations(page, desiredDeclarations);
 
     let prepared = await readEditor(page);
     if (video && prepared && (normalizeForComparison(prepared.body) !== normalizeForComparison(content)
-      || !sameTopics(prepared.topics, topics))) {
+      || !sameTopics(prepared.topics, activeTopics))) {
       await fillBody(page, content);
-      await replaceTopics(page, topics);
+      activeTopics = await replaceTopics(page, topics);
       await page.wait({ time: 0.4 });
       prepared = await readEditor(page);
     }
@@ -141,9 +141,9 @@ cli({
         `Pre-submit body mismatch (expected ${expNorm.length} chars, got ${actNorm.length}; tail expected=${JSON.stringify(expNorm.slice(-40))}, actual=${JSON.stringify(actNorm.slice(-40))})`,
       );
     }
-    if (!sameTopics(prepared.topics, topics)) {
+    if (!sameTopics(prepared.topics, activeTopics)) {
       throw new CommandExecutionError(
-        `Pre-submit topic mismatch: expected ${topics.join(', ')}, got ${prepared.topics.map((topic) => topic.name).join(', ')}`,
+        `Pre-submit topic mismatch: expected ${activeTopics.join(', ')}, got ${prepared.topics.map((topic) => topic.name).join(', ')}`,
       );
     }
     if (images.length && prepared.imageCount !== images.length) {
@@ -161,10 +161,10 @@ cli({
       ...(coverSelection ? { cover: coverSelection, preCoverSource: coverSelection.preCoverSource } : {}),
       ...(video && cover.length ? { pendingStages: ['cover-and-copy'] } : {}),
       ...(coverSelection ? { cover: coverSelection } : {}),
-      nativeTopicCount: prepared.topics.length, declarations: declarations.observed,
+      nativeTopicCount: prepared.topics.length, resolvedTopics: activeTopics, declarations: declarations.observed,
       composer: { url: prepared.url, observedAt: new Date().toISOString(), persistence: 'not-confirmed' } });
     if (prepareOnly) return [{ status: 'prepared', submitted: false, noteId, title: prepared.title,
-      body: prepared.body, topics: prepared.topics, mediaType: prepared.mediaType,
+      body: prepared.body, topics: prepared.topics, resolvedTopics: activeTopics, mediaType: prepared.mediaType,
       replacement, cover: coverSelection, declarations, snapshot: prepared,
       recovery: { composerObserved: true, persistedDraftVerified: false,
         ...(video && cover.length ? { coverStage: 'pending-after-video-save', pendingStages: ['cover-and-copy'] } : {}),
@@ -203,12 +203,12 @@ cli({
         preCoverSource,
       };
       if (videoSaved.title !== title) await fillTitle(page, title);
-      await updateBodyAndTopics(page, videoSaved, content, topics);
+      activeTopics = await updateBodyAndTopics(page, videoSaved, content, activeTopics);
       await applyDeclarations(page, desiredDeclarations);
       const coverPrepared = await readEditor(page);
       if (!coverPrepared || coverPrepared.title !== title
         || normalizeForComparison(coverPrepared.body) !== normalizeForComparison(content)
-        || !sameTopics(coverPrepared.topics, topics)) {
+        || !sameTopics(coverPrepared.topics, activeTopics)) {
         throw new CommandExecutionError(
           `The video stage was saved for note ${noteId}, but the cover-stage fields did not match`,
           `Inspect ${editUrl(noteId)} and reconcile this same note before another submission.`,
@@ -238,7 +238,7 @@ cli({
     const verified =
       after.title === title &&
       normalizeForComparison(after.body) === normalizeForComparison(content) &&
-      sameTopics(after.topics, topics) &&
+      sameTopics(after.topics, activeTopics) &&
       (!images.length || after.imageCount === images.length) &&
       (!video || (after.videoPresent && Boolean(after.video?.src))) &&
       (!cover.length || video || (savedVideoSource && savedVideoSource === videoSourceIdentity(after.video?.src))) &&
@@ -257,6 +257,7 @@ cli({
       body: after.body,
       topicNodes: after.topics,
       topics: after.topics.map((topic) => topic.name).join(', '),
+      resolvedTopics: activeTopics,
       images: String(after.imageCount),
       mediaType: after.mediaType, videoPresent: after.videoPresent, video: after.video,
       cover: coverSelection ? { ...coverSelection, preCoverSource, savedSource: savedCoverSource,
