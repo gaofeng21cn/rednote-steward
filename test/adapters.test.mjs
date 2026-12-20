@@ -1043,11 +1043,15 @@ test('replaceImages pre-trims excess originals so 13..18-image carousels never e
     newFiles.push(fp);
   }
 
-  const runScenario = async (initialCount, replacementFiles) => {
+  const runScenario = async (initialCount, replacementFiles, { inputInitiallyMounted = true } = {}) => {
     const items = Array.from({ length: initialCount }, (_, i) => `old-${i + 1}`);
     let maxObserved = items.length;
     let minBeforeFirstNew = items.length;
     let uploadedAny = false;
+    let inputMounted = inputInitiallyMounted;
+    let entryClicks = 0;
+    let fileDialogSuppressedDuringEntryClick = false;
+    let dialogGuardActive = false;
     const win = {};
     const page = {
       wait: async () => {},
@@ -1056,10 +1060,23 @@ test('replaceImages pre-trims excess originals so 13..18-image carousels never e
         if (selector === '.img-container .close-btn') {
           items.shift();
           if (!uploadedAny) minBeforeFirstNew = Math.min(minBeforeFirstNew, items.length);
+        } else if (selector === '.img-upload-area .entry') {
+          entryClicks += 1;
+          fileDialogSuppressedDuringEntryClick = dialogGuardActive;
+          inputMounted = true;
         }
       },
       evaluate: async (source) => {
         if (source === "document.querySelectorAll('.img-container').length") return items.length;
+        if (source.startsWith('(sel => Boolean(document.querySelector(sel)))(')) return inputMounted;
+        if (source.includes('__stewardOrigInputClick = HTMLInputElement.prototype.click')) {
+          dialogGuardActive = true;
+          return true;
+        }
+        if (source.includes('delete window.__stewardOrigInputClick')) {
+          dialogGuardActive = false;
+          return true;
+        }
         if (source === 'window.__opencliXhsUploadParts = []; true') {
           win.parts = [];
           return true;
@@ -1085,15 +1102,23 @@ test('replaceImages pre-trims excess originals so 13..18-image carousels never e
       },
     };
     await replaceImages(page, replacementFiles);
-    return { items, maxObserved, minBeforeFirstNew };
+    return { items, maxObserved, minBeforeFirstNew, entryClicks, fileDialogSuppressedDuringEntryClick, dialogGuardActive };
   };
 
-  // 17 originals + 6 replacements: pre-trims 5 originals down to 12, peaks at 18, ends with 6 new
-  const r17 = await runScenario(17, newFiles);
+  // 17 originals + 6 replacements (input already in DOM): zero `.entry` clicks -> zero OS file dialogs!
+  const r17 = await runScenario(17, newFiles, { inputInitiallyMounted: true });
+  assert.equal(r17.entryClicks, 0);
   assert.equal(r17.minBeforeFirstNew, 12);
   assert.equal(r17.maxObserved, 18);
   assert.equal(r17.items.length, 6);
   assert.ok(r17.items.every(x => x.startsWith('new-')));
+
+  // Lazy-mounted input fallback: clicks `.entry` once with native file-chooser suppressed and cleans up guard
+  const rLazy = await runScenario(3, newFiles, { inputInitiallyMounted: false });
+  assert.equal(rLazy.entryClicks, 1);
+  assert.equal(rLazy.fileDialogSuppressedDuringEntryClick, true);
+  assert.equal(rLazy.dialogGuardActive, false);
+  assert.equal(rLazy.items.length, 6);
 
   // 18 originals + 18 replacements: retains 1 anchor before first upload, peaks <= 18, ends with 18 new
   const eighteenFiles = [];
@@ -1103,6 +1128,7 @@ test('replaceImages pre-trims excess originals so 13..18-image carousels never e
     eighteenFiles.push(fp);
   }
   const r18 = await runScenario(18, eighteenFiles);
+  assert.equal(r18.entryClicks, 0);
   assert.equal(r18.minBeforeFirstNew, 1);
   assert.ok(r18.maxObserved <= 18);
   assert.equal(r18.items.length, 18);

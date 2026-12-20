@@ -446,9 +446,56 @@ async function replaceImages(page, images) {
   // "Not allowed", although the same files upload correctly through a native
   // FileList change event. Upload one file per event so large multi-image
   // payloads cannot reset the Browser Bridge connection.
-  await page.hover('.img-container', { nth: 0, firstOnMulti: true });
-  await page.click('.img-upload-area .entry', { nth: 0, firstOnMulti: true });
-  await page.wait({ time: 0.5 });
+  //
+  // IMPORTANT: Never trigger an unguarded native click on `.img-upload-area .entry`,
+  // because clicking `.entry` invokes `input[type="file"].click()` and pops open
+  // macOS Chrome's native Finder file-chooser modal sheet on every note! Only
+  // activate `.entry` when the file `<input>` is not yet mounted in the DOM, and
+  // suppress `input[type="file"].click()` during activation so zero OS file dialogs open.
+  const hasImageInput = Boolean(
+    await page.evaluate(
+      `(sel => Boolean(document.querySelector(sel)))(${JSON.stringify(IMAGE_INPUT_SELECTOR)})`,
+    ),
+  );
+  if (!hasImageInput) {
+    await page.hover('.img-container', { nth: 0, firstOnMulti: true });
+    await page.evaluate(`(() => {
+      if (typeof HTMLInputElement !== 'undefined' && !window.__stewardOrigInputClick) {
+        window.__stewardOrigInputClick = HTMLInputElement.prototype.click;
+        HTMLInputElement.prototype.click = function(...args) {
+          if (this && this.type === 'file') return undefined;
+          return window.__stewardOrigInputClick.apply(this, args);
+        };
+      }
+      if (typeof window !== 'undefined' && !window.__stewardBlockFileDialog) {
+        window.__stewardBlockFileDialog = (event) => {
+          const target = event?.target;
+          if (target && target.tagName === 'INPUT' && target.type === 'file') {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        };
+        window.addEventListener('click', window.__stewardBlockFileDialog, true);
+      }
+      return true;
+    })()`);
+    try {
+      await page.click('.img-upload-area .entry', { nth: 0, firstOnMulti: true });
+      await page.wait({ time: 0.3 });
+    } finally {
+      await page.evaluate(`(() => {
+        if (window.__stewardOrigInputClick) {
+          HTMLInputElement.prototype.click = window.__stewardOrigInputClick;
+          delete window.__stewardOrigInputClick;
+        }
+        if (window.__stewardBlockFileDialog) {
+          window.removeEventListener('click', window.__stewardBlockFileDialog, true);
+          delete window.__stewardBlockFileDialog;
+        }
+        return true;
+      })()`).catch(() => {});
+    }
+  }
 
   for (const [index, filePath] of images.entries()) {
     emitProgress('uploading', { mediaType: 'image', index: index + 1, total: images.length });
