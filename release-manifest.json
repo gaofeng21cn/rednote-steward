@@ -3,9 +3,9 @@
   "packageFormat": "opl.package.v2",
   "product": "rednote-steward",
   "version": "0.4.0",
-  "sourceRevision": "5ce4ed24ac85a9ca349ed9b976c83656b276b5da",
-  "sourceDirty": true,
-  "generatedAt": "2026-12-20T11:15:21.154Z",
+  "sourceRevision": "6a3caddbc24b44fef0996529638b15776aecc724",
+  "sourceDirty": false,
+  "generatedAt": "2026-12-20T11:20:41.344Z",
   "content": {
     "algorithm": "sha256",
     "canonicalization": "ordered_path_length_file_length_bytes",
