@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import vm from 'node:vm';
 import { validatePublishInput, attachFiles, submitOnce, selectPublishSurface, uploadStateScript, publishNote } from '../adapters/opencli/xiaohongshu/steward-publish.js';
 import { creatorIdentityScript, readCreatorIdentity } from '../adapters/opencli/xiaohongshu/steward-account.js';
-import { sameTopics, replaceVideo, readEditor, openEditor, submitEdit, replaceTopics, parseImagePaths } from '../adapters/opencli/xiaohongshu/editor-helpers.mjs';
+import { sameTopics, replaceImages, replaceVideo, readEditor, openEditor, submitEdit, replaceTopics, parseImagePaths } from '../adapters/opencli/xiaohongshu/editor-helpers.mjs';
 import { videoSourceChanged } from '../src/lib/media.mjs';
 import { PROGRESS_PREFIX } from '../src/lib/progress.mjs';
 import { assertCreatorLocation } from '../adapters/opencli/xiaohongshu/page-check.mjs';
@@ -1031,4 +1031,80 @@ test('inventory waits through delayed shell render before returning loaded notes
   assert.deepEqual(waitTimes, [2, 0.5]);
   assert.equal(result.length, 1);
   assert.equal(result[0].id, delayedNote.id);
+});
+
+test('replaceImages pre-trims excess originals so 13..18-image carousels never exceed the 18-image ceiling', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-replace-imgs-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const newFiles = [];
+  for (let i = 1; i <= 6; i += 1) {
+    const fp = path.join(dir, `0${i}.png`);
+    await fs.writeFile(fp, `slide-${i}`);
+    newFiles.push(fp);
+  }
+
+  const runScenario = async (initialCount, replacementFiles) => {
+    const items = Array.from({ length: initialCount }, (_, i) => `old-${i + 1}`);
+    let maxObserved = items.length;
+    let minBeforeFirstNew = items.length;
+    let uploadedAny = false;
+    const win = {};
+    const page = {
+      wait: async () => {},
+      hover: async () => {},
+      click: async (selector) => {
+        if (selector === '.img-container .close-btn') {
+          items.shift();
+          if (!uploadedAny) minBeforeFirstNew = Math.min(minBeforeFirstNew, items.length);
+        }
+      },
+      evaluate: async (source) => {
+        if (source === "document.querySelectorAll('.img-container').length") return items.length;
+        if (source === 'window.__opencliXhsUploadParts = []; true') {
+          win.parts = [];
+          return true;
+        }
+        if (source.includes('window.__opencliXhsUploadParts.push')) {
+          const m = source.match(/\("([^"]+)"\)$/);
+          const buf = Buffer.from(m[1], 'base64');
+          win.parts.push(buf);
+          return buf.length;
+        }
+        if (source.includes('new DataTransfer()')) {
+          const totalBytes = win.parts.reduce((acc, b) => acc + b.length, 0);
+          delete win.parts;
+          if (items.length >= 18) {
+            return { ok: false, error: 'Xiaohongshu 18-image ceiling exceeded' };
+          }
+          uploadedAny = true;
+          items.push(`new-${items.length + 1}`);
+          maxObserved = Math.max(maxObserved, items.length);
+          return { ok: true, count: 1, bytes: totalBytes };
+        }
+        throw new Error(`Unexpected evaluate: ${source}`);
+      },
+    };
+    await replaceImages(page, replacementFiles);
+    return { items, maxObserved, minBeforeFirstNew };
+  };
+
+  // 17 originals + 6 replacements: pre-trims 5 originals down to 12, peaks at 18, ends with 6 new
+  const r17 = await runScenario(17, newFiles);
+  assert.equal(r17.minBeforeFirstNew, 12);
+  assert.equal(r17.maxObserved, 18);
+  assert.equal(r17.items.length, 6);
+  assert.ok(r17.items.every(x => x.startsWith('new-')));
+
+  // 18 originals + 18 replacements: retains 1 anchor before first upload, peaks <= 18, ends with 18 new
+  const eighteenFiles = [];
+  for (let i = 1; i <= 18; i += 1) {
+    const fp = path.join(dir, `full-${i}.png`);
+    await fs.writeFile(fp, `full-${i}`);
+    eighteenFiles.push(fp);
+  }
+  const r18 = await runScenario(18, eighteenFiles);
+  assert.equal(r18.minBeforeFirstNew, 1);
+  assert.ok(r18.maxObserved <= 18);
+  assert.equal(r18.items.length, 18);
+  assert.ok(r18.items.every(x => x.startsWith('new-')));
 });

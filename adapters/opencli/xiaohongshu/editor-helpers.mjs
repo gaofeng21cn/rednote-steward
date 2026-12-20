@@ -411,10 +411,37 @@ async function replaceTopics(page, topics) {
   for (const topic of topics) await addTopic(page, topic);
 }
 
+const MAX_CAROUSEL_IMAGES = 18;
+
 async function replaceImages(page, images) {
   if (!images.length) return;
 
   const originalCount = Number(await page.evaluate(`document.querySelectorAll('.img-container').length`));
+  let remainingOriginals = originalCount;
+
+  // Xiaohongshu's note editor enforces an 18-image hard ceiling. Retain at
+  // least 1 original image before starting replacement uploads so the editor
+  // never leaves image-carousel mode, while pre-trimming excess originals
+  // whenever originalCount + images.length > 18.
+  if (originalCount > 1 && originalCount + images.length > MAX_CAROUSEL_IMAGES) {
+    const preTrim = Math.min(originalCount - 1, (originalCount + images.length) - MAX_CAROUSEL_IMAGES);
+    for (let guard = 0; guard < preTrim; guard += 1) {
+      await page.hover('.img-container', { nth: 0, firstOnMulti: true });
+      await page.click('.img-container .close-btn', { nth: 0, firstOnMulti: true });
+      await page.wait({ time: 0.5 });
+    }
+    remainingOriginals = originalCount - preTrim;
+    await waitFor(
+      page,
+      async () =>
+        Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) ===
+        remainingOriginals,
+      15000,
+      500,
+      `Xiaohongshu pre-upload image trim (${remainingOriginals} remaining)`,
+    );
+  }
+
   // The edit page's upload input rejects CDP DOM.setFileInputFiles with
   // "Not allowed", although the same files upload correctly through a native
   // FileList change event. Upload one file per event so large multi-image
@@ -450,7 +477,7 @@ async function replaceImages(page, images) {
         throw new CommandExecutionError(`Incomplete image transfer: ${encoded.name}`);
       }
     }
-    const expectedCount = originalCount + index + 1;
+    const expectedCount = remainingOriginals + index + 1;
     const upload = await page.evaluate(
       `((image, inputSelector) => {
         const input = Array.from(document.querySelectorAll(inputSelector))
@@ -487,18 +514,35 @@ async function replaceImages(page, images) {
       1000,
       `Xiaohongshu image upload ${index + 1}/${images.length}`,
     );
+
+    if (index === 0 && remainingOriginals > 0 && remainingOriginals + images.length > MAX_CAROUSEL_IMAGES) {
+      for (let guard = 0; guard < remainingOriginals; guard += 1) {
+        await page.hover('.img-container', { nth: 0, firstOnMulti: true });
+        await page.click('.img-container .close-btn', { nth: 0, firstOnMulti: true });
+        await page.wait({ time: 0.5 });
+      }
+      remainingOriginals = 0;
+      await waitFor(
+        page,
+        async () =>
+          Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) === 1,
+        15000,
+        500,
+        'Xiaohongshu post-first-upload anchor trim',
+      );
+    }
   }
   await waitFor(
     page,
     async () =>
       Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) ===
-      originalCount + images.length,
+      remainingOriginals + images.length,
     45000,
     1000,
     'Xiaohongshu image upload',
   );
 
-  for (let guard = 0; guard < originalCount; guard += 1) {
+  for (let guard = 0; guard < remainingOriginals; guard += 1) {
     await page.hover('.img-container', { nth: 0, firstOnMulti: true });
     await page.click('.img-container .close-btn', { nth: 0, firstOnMulti: true });
     await page.wait({ time: 0.6 });
