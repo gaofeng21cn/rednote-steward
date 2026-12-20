@@ -878,8 +878,8 @@ test('Regression (SM-013 & SM-025): update CAS guards reject stale attemptId/sta
   assert.equal(supersededShow.events.at(-1).payload.preflightOrphanRecovered, true);
 });
 
-test('deleted_manuscript_requires_republish (including raw 原内容已删除) fails edit fast without locking account queue for fresh republish', async t => {
-  for (const mode of ['deleted-manuscript', 'deleted-original-content-raw']) {
+test('deleted_manuscript_requires_republish (including raw 原内容已删除 & code=-9129 此草稿原笔记不可用) fails edit fast without locking account queue for fresh republish', async t => {
+  for (const mode of ['deleted-manuscript', 'deleted-original-content-raw', 'deleted-draft-note-unavailable-9129']) {
     const f = await videoEdit(t, { cover: true });
     const rejected = await command(['run', f.id], { ...f.env, FAKE_MODE: mode });
     assert.equal(rejected.code, 1);

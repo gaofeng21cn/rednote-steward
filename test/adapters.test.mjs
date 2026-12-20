@@ -1149,7 +1149,7 @@ test('submitEdit catches transient API/Shadow-DOM 原内容已删除 errors with
     getBoundingClientRect: () => ({ width: 100, height: 30 }),
     _onPublish() {
       publishes += 1;
-      win.__stewardSubmitWatch?.apiErrors.push('原内容已删除 (code=-1)');
+      win.__stewardSubmitWatch?.apiErrors.push('发布失败，此草稿原笔记不可用，请重新创建 (code=-9129)');
     },
   };
   const editorNode = {

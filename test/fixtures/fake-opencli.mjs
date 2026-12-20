@@ -80,6 +80,10 @@ else if (['steward-publish','edit-note'].includes(command)) {
     output({ error: { code: 'adapter_failed', message: '原内容已删除' } });
     process.exit(1);
   }
+  if (process.env.FAKE_MODE === 'deleted-draft-note-unavailable-9129') {
+    output({ error: { code: 'adapter_failed', message: '发布失败，此草稿原笔记不可用，请重新创建 (code=-9129)' } });
+    process.exit(1);
+  }
   if (process.env.XHS_OPS_PROGRESS === '1') process.stderr.write('@@REDNOTE_PROGRESS@@{"phase":"prepared","detail":{"mediaReady":true}}\n');
   if (args.includes('--prepare-only')) {
     output([{ status: 'prepared', submitted: false, snapshot: { title: option('--title') }, recovery: { persistedDraftVerified: false } }]);
