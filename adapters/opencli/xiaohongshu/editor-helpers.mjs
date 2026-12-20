@@ -446,6 +446,32 @@ async function replaceTopics(page, topics) {
 
 const MAX_CAROUSEL_IMAGES = 18;
 
+async function removeLeadingImageTiles(page, removeCount, startCount) {
+  let expected = startCount;
+  for (let guard = 0; guard < removeCount; guard += 1) {
+    expected -= 1;
+    await page.hover('.img-container', { nth: 0, firstOnMulti: true });
+    await page.click('.img-container .close-btn', { nth: 0, firstOnMulti: true });
+    await page.wait({ time: 0.4 });
+    let observed = Number(await page.evaluate(`document.querySelectorAll('.img-container').length`));
+    if (observed > expected) {
+      // Multi-row (10..18-image) carousels can scroll `.img-container[0]` under
+      // Xiaohongshu's fixed header or lose CSS `:hover` on `.close-btn.hoverShow`
+      // during CDP scrollIntoViewIfNeeded. Invoke Vue's `.close-btn.click()` directly.
+      for (let attempt = 0; attempt < 3 && observed > expected; attempt += 1) {
+        await page.evaluate(`(() => {
+          const btn = document.querySelector('.img-container .close-btn');
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()`);
+        await page.wait({ time: 0.35 });
+        observed = Number(await page.evaluate(`document.querySelectorAll('.img-container').length`));
+      }
+    }
+  }
+}
+
 async function replaceImages(page, images) {
   if (!images.length) return;
 
@@ -458,18 +484,14 @@ async function replaceImages(page, images) {
   // whenever originalCount + images.length > 18.
   if (originalCount > 1 && originalCount + images.length > MAX_CAROUSEL_IMAGES) {
     const preTrim = Math.min(originalCount - 1, (originalCount + images.length) - MAX_CAROUSEL_IMAGES);
-    for (let guard = 0; guard < preTrim; guard += 1) {
-      await page.hover('.img-container', { nth: 0, firstOnMulti: true });
-      await page.click('.img-container .close-btn', { nth: 0, firstOnMulti: true });
-      await page.wait({ time: 0.5 });
-    }
+    await removeLeadingImageTiles(page, preTrim, originalCount);
     remainingOriginals = originalCount - preTrim;
     await waitFor(
       page,
       async () =>
         Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) ===
         remainingOriginals,
-      15000,
+      45000,
       500,
       `Xiaohongshu pre-upload image trim (${remainingOriginals} remaining)`,
     );
@@ -596,17 +618,13 @@ async function replaceImages(page, images) {
     );
 
     if (index === 0 && remainingOriginals > 0 && remainingOriginals + images.length > MAX_CAROUSEL_IMAGES) {
-      for (let guard = 0; guard < remainingOriginals; guard += 1) {
-        await page.hover('.img-container', { nth: 0, firstOnMulti: true });
-        await page.click('.img-container .close-btn', { nth: 0, firstOnMulti: true });
-        await page.wait({ time: 0.5 });
-      }
+      await removeLeadingImageTiles(page, remainingOriginals, remainingOriginals + 1);
       remainingOriginals = 0;
       await waitFor(
         page,
         async () =>
           Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) === 1,
-        15000,
+        45000,
         500,
         'Xiaohongshu post-first-upload anchor trim',
       );
@@ -622,10 +640,8 @@ async function replaceImages(page, images) {
     'Xiaohongshu image upload',
   );
 
-  for (let guard = 0; guard < remainingOriginals; guard += 1) {
-    await page.hover('.img-container', { nth: 0, firstOnMulti: true });
-    await page.click('.img-container .close-btn', { nth: 0, firstOnMulti: true });
-    await page.wait({ time: 0.6 });
+  if (remainingOriginals > 0) {
+    await removeLeadingImageTiles(page, remainingOriginals, remainingOriginals + images.length);
   }
 
   const remaining = Number(await page.evaluate(`document.querySelectorAll('.img-container').length`));

@@ -1137,6 +1137,60 @@ test('replaceImages pre-trims excess originals so 13..18-image carousels never e
   assert.ok(r18.items.every(x => x.startsWith('new-')));
 });
 
+test('replaceImages falls back to direct Vue DOM .close-btn.click() when native coordinate click misses multi-row hoverShow tiles', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-dom-close-fallback-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const newFiles = [];
+  for (let i = 1; i <= 6; i += 1) {
+    const fp = path.join(dir, `0${i}.png`);
+    await fs.writeFile(fp, `slide-${i}`);
+    newFiles.push(fp);
+  }
+
+  const items = Array.from({ length: 14 }, (_, i) => `old-${i + 1}`);
+  let domFallbackClicks = 0;
+  const win = {};
+  const page = {
+    wait: async () => {},
+    hover: async () => {},
+    click: async () => {
+      // Simulate multi-row sticky header / lost :hover where native coordinate click hits header and leaves items untouched
+    },
+    evaluate: async (source) => {
+      if (source === "document.querySelectorAll('.img-container').length") return items.length;
+      if (source.startsWith('(sel => Boolean(document.querySelector(sel)))(')) return true;
+      if (source.includes("document.querySelector('.img-container .close-btn')")) {
+        domFallbackClicks += 1;
+        items.shift();
+        return true;
+      }
+      if (source === 'window.__opencliXhsUploadParts = []; true') {
+        win.parts = [];
+        return true;
+      }
+      if (source.includes('window.__opencliXhsUploadParts.push')) {
+        const m = source.match(/\("([^"]+)"\)$/);
+        const buf = Buffer.from(m[1], 'base64');
+        win.parts.push(buf);
+        return buf.length;
+      }
+      if (source.includes('new DataTransfer()')) {
+        const totalBytes = win.parts.reduce((acc, b) => acc + b.length, 0);
+        delete win.parts;
+        if (items.length >= 18) return { ok: false, error: '18-image ceiling exceeded' };
+        items.push(`new-${items.length + 1}`);
+        return { ok: true, count: 1, bytes: totalBytes };
+      }
+      throw new Error(`Unexpected evaluate: ${source}`);
+    },
+  };
+
+  await replaceImages(page, newFiles);
+  assert.equal(domFallbackClicks, 14);
+  assert.equal(items.length, 6);
+  assert.ok(items.every(x => x.startsWith('new-')));
+});
+
 test('submitEdit catches transient API/Shadow-DOM 原内容已删除 errors without retries and ignores editor body prose', async () => {
   let publishes = 0;
   const win = {};
