@@ -341,6 +341,57 @@ export class Controller {
               ...(assignmentSkipped ? { assignmentSkipped: true, existingBatch } : {}) } : {}) };
         }
       }
+      if (content.kind === 'publish' && content.replacesNoteId) {
+        const existingReplacement = db.prepare(`SELECT id, state, platform_note_id, title FROM tasks
+          WHERE account_user_id = ? AND kind = 'publish' AND replaces_note_id = ?
+          AND state NOT IN ('cancelled', 'superseded', 'failed')
+          ORDER BY created_at DESC LIMIT 1`).get(account.userId, content.replacesNoteId);
+        if (existingReplacement) {
+          const err = new Error(
+            `Duplicate republish blocked: note ${content.replacesNoteId} already has active or verified replacement task ${existingReplacement.id} (${existingReplacement.state}${existingReplacement.platform_note_id ? `, noteId=${existingReplacement.platform_note_id}` : ''})`,
+          );
+          err.code = 'duplicate_republish_blocked';
+          err.detail = {
+            replacesNoteId: content.replacesNoteId,
+            existingTaskId: existingReplacement.id,
+            existingState: existingReplacement.state,
+            existingNoteId: existingReplacement.platform_note_id ?? null,
+          };
+          throw err;
+        }
+        if (content.seriesId && content.episode != null) {
+          const hasCatalog = Boolean(
+            db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_notes'").get(),
+          );
+          if (hasCatalog) {
+            const activeEpNote = db.prepare(`SELECT note_id, title, maintenance_status FROM catalog_notes
+              WHERE account_user_id = ? AND series_id = ? AND episode = ?
+              AND (? IS NULL OR content_type IS NULL OR content_type = ?)
+              AND note_id <> ? AND COALESCE(maintenance_status, '') <> 'superseded'
+              ORDER BY COALESCE(published_at, last_seen_at) DESC, note_id LIMIT 1`).get(
+              account.userId,
+              content.seriesId,
+              String(content.episode),
+              content.contentType ?? null,
+              content.contentType ?? null,
+              content.replacesNoteId,
+            );
+            if (activeEpNote) {
+              const err = new Error(
+                `Duplicate republish blocked: series ${content.seriesId} episode ${content.episode} already has active catalog note ${activeEpNote.note_id} (replacing ${content.replacesNoteId})`,
+              );
+              err.code = 'duplicate_republish_blocked';
+              err.detail = {
+                replacesNoteId: content.replacesNoteId,
+                seriesId: content.seriesId,
+                episode: String(content.episode),
+                existingNoteId: activeEpNote.note_id,
+              };
+              throw err;
+            }
+          }
+        }
+      }
       const id = `xhs_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
       const timestamp = now();
       db.prepare(`INSERT INTO tasks (

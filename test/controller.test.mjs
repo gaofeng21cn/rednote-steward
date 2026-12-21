@@ -924,3 +924,87 @@ test('single-session inline edit baseline + observedNote readback and identity T
   assert.equal(idCacheSt.mode & 0o777, 0o600);
 });
 
+test('ingest blocks duplicate republish for the same replacesNoteId or active catalog episode until superseded/cancelled', async t => {
+  const f = await fixture(t);
+  const originNoteId = '6b26b6ec000000000b006806';
+  const midNoteId = '6b284d1500000000280121f8';
+
+  // 1) First republish package for originNoteId succeeds; exact-fingerprint re-ingest remains idempotent
+  const dirV1 = await f.content('Republish Ep04 v1', {
+    replacesNoteId: originNoteId,
+    seriesId: 'vertigo_en_s01',
+    episode: '04',
+    contentType: 'video',
+  });
+  const ing1 = await command(['ingest', dirV1], f.env);
+  assert.equal(ing1.code, 0, ing1.stderr);
+  const ing1Dup = await command(['ingest', dirV1], f.env);
+  assert.equal(ing1Dup.code, 0, ing1Dup.stderr);
+  assert.equal(ing1Dup.json.duplicate, true);
+  assert.equal(ing1Dup.json.taskId, ing1.json.taskId);
+
+  // 2) Different package/slug trying to replace the same originNoteId is blocked while v1 is active
+  const dirV2 = await f.content('Republish Ep04 v2', {
+    body: 'Updated compliant bilingual copy without persona prefix.',
+    replacesNoteId: originNoteId,
+    seriesId: 'vertigo_en_s01',
+    episode: '04',
+    contentType: 'video',
+  });
+  const blockedByTask = await command(['ingest', dirV2], f.env);
+  assert.notEqual(blockedByTask.code, 0);
+  assert.match(blockedByTask.stderr, /Duplicate republish blocked/);
+
+  // Cancelling v1 unblocks v2 unless catalog_notes already records another active note for (seriesId, episode)
+  const cancelRes = await command(['cancel', ing1.json.taskId, '--reason', 'Superseded before publish'], f.env);
+  assert.equal(cancelRes.code, 0, cancelRes.stderr);
+
+  // 3) Simulate an ad-hoc live replacement note already imported in catalog_notes for (vertigo_en_s01, 04)
+  const { importInventory } = await import('../src/lib/catalog.mjs');
+  const dbCat = openDatabase(path.join(f.env.XHS_OPS_HOME, 'xhs-ops.sqlite'));
+  importInventory(dbCat, {
+    account: 'demo',
+    accountUserId: 'demo-user-001',
+    notes: [
+      { id: originNoteId, title: 'Old takedown Ep04', published_at: '2026-12-20T00:55:00+08:00' },
+      { id: midNoteId, title: 'Ad-hoc republish Ep04', published_at: '2026-12-21T05:48:00+08:00' },
+    ],
+  });
+  dbCat.close();
+  assert.equal(
+    (
+      await command(
+        ['catalog', 'set', midNoteId, '--account', 'demo', '--series', 'vertigo_en_s01', '--episode', '04', '--content-type', 'video'],
+        f.env,
+      )
+    ).code,
+    0,
+  );
+
+  const blockedByCatalog = await command(['ingest', dirV2], f.env);
+  assert.notEqual(blockedByCatalog.code, 0);
+  assert.match(blockedByCatalog.stderr, /active catalog note 6b284d1500000000280121f8/);
+
+  // Once midNoteId is consolidated as superseded, republish v2 is permitted
+  const consRes = await command(
+    [
+      'catalog',
+      'consolidate',
+      originNoteId,
+      '--account',
+      'demo',
+      '--superseded-note-id',
+      midNoteId,
+      '--reason',
+      'Deleted transitional duplicate before canonical republish',
+    ],
+    f.env,
+  );
+  assert.equal(consRes.code, 0, consRes.stderr);
+
+  const unblocked = await command(['ingest', dirV2], f.env);
+  assert.equal(unblocked.code, 0, unblocked.stderr);
+  assert.ok(unblocked.json.taskId);
+});
+
+
