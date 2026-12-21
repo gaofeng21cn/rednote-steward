@@ -210,8 +210,8 @@ export function publishArgs(task, { prepareOnly = false, keepTab = false, window
   else args.push('--images', imagePathsArg(task.images));
   if (task.cover) args.push('--cover', task.cover.path);
   args.push('--topics', task.topics.join(','));
-  if (Array.isArray(task.required_topics) && task.required_topics.length) {
-    args.push('--required-topics', task.required_topics.join(','));
+  if (Array.isArray(task.required_topics)) {
+    args.push('--required-topics', task.required_topics.length ? task.required_topics.join(',') : '__none__');
   }
   const uploadSeconds = resolveUploadTimeout(uploadTimeout);
   if (task.video && uploadSeconds != null) args.push('--upload-timeout', String(uploadSeconds));
@@ -228,8 +228,8 @@ export function publishArgs(task, { prepareOnly = false, keepTab = false, window
 export function editArgs(task, { prepareOnly = false, keepTab = false, window, uploadTimeout, coverTimeout, trace } = {}) {
   const args = ['xiaohongshu', 'edit-note', task.source_note_id, '--title', task.title,
     '--content', task.body, '--topics', task.topics.join(',')];
-  if (Array.isArray(task.required_topics) && task.required_topics.length) {
-    args.push('--required-topics', task.required_topics.join(','));
+  if (Array.isArray(task.required_topics)) {
+    args.push('--required-topics', task.required_topics.length ? task.required_topics.join(',') : '__none__');
   }
   if (task.images.length) args.push('--images', imagePathsArg(task.images));
   if (task.video) args.push('--video', task.video.path);

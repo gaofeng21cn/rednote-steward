@@ -75,7 +75,9 @@ cli({
     const title = kwargs['dry-run'] ? String(kwargs.title ?? '').trim() : validateTitle(kwargs.title);
     const content = kwargs['dry-run'] ? String(kwargs.content ?? '').trim() : validateBody(kwargs.content);
     const topics = validateTopics(kwargs.topics);
-    const requiredTopics = kwargs['required-topics'] ? validateTopics(kwargs['required-topics']) : null;
+    const requiredTopics = kwargs['required-topics'] === '__none__'
+      ? []
+      : (kwargs['required-topics'] ? validateTopics(kwargs['required-topics']) : null);
     const images = validateImages(kwargs.images);
     const video = validateVideo(kwargs.video);
     const cover = kwargs.cover ? validateImages(kwargs.cover) : [];

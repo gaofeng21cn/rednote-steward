@@ -114,19 +114,24 @@ function stagedPublication(task, events, publication) {
 export function compareReadback(task, row, publication = null, coverContentEvidence = null) {
   const expectedId = task.platform_note_id || task.source_note_id;
   const topics = Array.isArray(row?.topics) ? row.topics : [];
-  const adapterResolved = Array.isArray(publication?.resolvedTopics)
-    && publication.resolvedTopics.length > 0
-    && (!task.topics.length || publication.resolvedTopics[0] === task.topics[0])
-    ? publication.resolvedTopics
-    : task.topics;
+  const hasTieredRequired = Array.isArray(task.required_topics);
+  const hasAdapterResolved = Array.isArray(publication?.resolvedTopics) && (
+    hasTieredRequired
+      ? task.required_topics.every(req => publication.resolvedTopics.includes(req))
+      : (publication.resolvedTopics.length > 0 && (!task.topics.length || publication.resolvedTopics[0] === task.topics[0]))
+  );
+  const adapterResolved = hasAdapterResolved ? publication.resolvedTopics : task.topics;
   const expectedTopics = [...adapterResolved].sort();
   const actualTopics = topics.map(topic => typeof topic === 'object' ? topic.name : topic).sort();
   const nativeTopics = topics.every(topic => typeof topic === 'object' && String(topic.id ?? '').length > 0);
+  const topicsMatched = hasAdapterResolved || !hasTieredRequired
+    ? JSON.stringify(actualTopics) === JSON.stringify(expectedTopics)
+    : (task.required_topics.every(req => actualTopics.includes(req)) && actualTopics.every(act => task.topics.includes(act)));
   const checks = {
     noteId: Boolean(row?.noteId && (!expectedId || row.noteId === expectedId)),
     title: row?.verification?.title === true && row.title === task.title,
     body: row?.verification?.body === true && normalizeText(row.body) === normalizeText(task.body),
-    topics: row?.verification?.nativeTopics === true && nativeTopics && JSON.stringify(actualTopics) === JSON.stringify(expectedTopics),
+    topics: row?.verification?.nativeTopics === true && nativeTopics && topicsMatched,
   };
   const expectedDeclarations = task.declarations && Object.keys(task.declarations).length ? task.declarations : null;
   if (expectedDeclarations) checks.declarations = row?.declarations?.verification === 'saved-composer-controls'
@@ -728,7 +733,7 @@ export class Controller {
             message: deferredTasks.length ? 'No further executable task; some due tasks are deferred by another state owner' : 'No executable due queued task' };
           id = task.id;
           const selected = task;
-          const result = await this.execute(id, { account, batchId, prepareOnly, preclaimedTask: selected, window, coverTimeout, pauseOnBreakpoint });
+          const result = await this.execute(id, { account, batchId, prepareOnly, preclaimedTask: selected, window, coverTimeout, pauseOnBreakpoint, autoRepairCover });
           if (result.deferred) {
             deferredTasks.push({ taskId: result.taskId, errorCode: result.errorCode, error: result.error });
             skipped.add(result.taskId);

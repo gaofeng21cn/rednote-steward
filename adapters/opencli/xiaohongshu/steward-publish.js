@@ -28,7 +28,9 @@ export function validatePublishInput(kwargs) {
   const title = validateTitle(kwargs.title);
   const body = validateBody(kwargs.content);
   const topics = validateTopics(kwargs.topics);
-  const requiredTopics = kwargs['required-topics'] ? validateTopics(kwargs['required-topics']) : null;
+  const requiredTopics = kwargs['required-topics'] === '__none__'
+    ? []
+    : (kwargs['required-topics'] ? validateTopics(kwargs['required-topics']) : null);
   const images = validateImages(kwargs.images);
   const video = kwargs.video ? path.resolve(String(kwargs.video)) : null;
   const cover = kwargs.cover ? path.resolve(String(kwargs.cover)) : null;

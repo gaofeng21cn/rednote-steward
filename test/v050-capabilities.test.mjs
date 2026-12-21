@@ -6,6 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { auditTextCompliance, preflightPackageCompliance } from '../src/lib/compliance.mjs';
 import { ensureBrowserProfiles, inspectProfileExtensionState } from '../src/lib/browser-profiles.mjs';
+import { compareReadback } from '../src/lib/controller.mjs';
 import { openDatabase } from '../src/lib/db.mjs';
 import { editArgs, publishArgs } from '../src/lib/opencli.mjs';
 import { inspectPackage } from '../src/lib/package.mjs';
@@ -79,6 +80,51 @@ test('Pillar 1 & 2: tiered required/optional topics, board metadata, and dual-su
     images: [],
   });
   assert.equal(eArgs[eArgs.indexOf('--required-topics') + 1], '科普专栏');
+
+  // Optional-only package (0 required topics) preserves empty requiredTopics across CLI kwargs & readback
+  const optOnlyDir = path.join(root, 'pkg-opt-only');
+  await fs.mkdir(optOnlyDir);
+  await fs.writeFile(path.join(optOnlyDir, 'slide.png'), png);
+  await fs.writeFile(path.join(optOnlyDir, 'post.json'), JSON.stringify({
+    account: 'alpha',
+    kind: 'publish',
+    title: '纯可选话题笔记',
+    body: '无强制下拉话题，仅附带自定义专栏标签。',
+    optionalTopics: ['自定义专栏标签'],
+    images: ['slide.png'],
+  }));
+  const optInspected = await inspectPackage(optOnlyDir);
+  assert.deepEqual(optInspected.requiredTopics, []);
+  assert.deepEqual(optInspected.optionalTopics, ['自定义专栏标签']);
+  const optArgs = publishArgs({
+    body: optInspected.body,
+    title: optInspected.title,
+    topics: optInspected.topics,
+    required_topics: optInspected.requiredTopics,
+    images: optInspected.images,
+  });
+  assert.equal(optArgs[optArgs.indexOf('--required-topics') + 1], '__none__');
+  const rbCheck = compareReadback(
+    {
+      platform_note_id: '000000000000000000000099',
+      title: optInspected.title,
+      body: optInspected.body,
+      topics: optInspected.topics,
+      required_topics: optInspected.requiredTopics,
+      images: optInspected.images,
+    },
+    {
+      noteId: '000000000000000000000099',
+      title: optInspected.title,
+      body: optInspected.body,
+      topics: [],
+      mediaType: 'image',
+      imageCount: 1,
+      verification: { title: true, body: true, nativeTopics: true, imageCount: true },
+    },
+    null,
+  );
+  assert.equal(rbCheck.matched, true);
 
   // 2) Compliance preflight: catches Markdown leaks & medical-science dual-surface violations, permits negated debunking
   const mdHits = auditTextCompliance('包含 **未脱敏加粗** 与 `代码块` 以及 #测试[话题]#', { profile: 'general', surface: 'post.body' });

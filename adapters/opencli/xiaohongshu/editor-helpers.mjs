@@ -488,13 +488,13 @@ async function addTopic(page, topic, { allowFallback = false, selectedNames = nu
 async function replaceTopics(page, topics, { requiredTopics = null } = {}) {
   const resolved = [];
   const selectedNames = new Set();
-  const explicitRequired = Array.isArray(requiredTopics) && requiredTopics.length > 0
+  const explicitRequired = Array.isArray(requiredTopics)
     ? new Set(requiredTopics.map(t => String(t || '').replace(/^#/, '').replace(/\s+/g, '').trim()).filter(Boolean))
     : null;
   for (const [idx, topic] of topics.entries()) {
     const normWanted = String(topic || '').replace(/^#/, '').replace(/\s+/g, '').trim();
     if (!normWanted || selectedNames.has(normWanted)) continue;
-    const isRequired = explicitRequired ? explicitRequired.has(normWanted) : idx === 0;
+    const isRequired = explicitRequired !== null ? explicitRequired.has(normWanted) : idx === 0;
     const chosen = await addTopic(page, topic, {
       allowFallback: !isRequired,
       selectedNames,

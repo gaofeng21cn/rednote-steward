@@ -90,15 +90,19 @@ export async function inspectPackage(input) {
   const hasTieredTopics = Array.isArray(raw.requiredTopics) || Array.isArray(raw.optionalTopics);
   if (raw.topics == null && !hasTieredTopics) throw new Error('topics must be an array of platform topic names');
   if (raw.topics != null && !Array.isArray(raw.topics)) throw new Error('topics must be an array of platform topic names');
-  const requiredTopics = Array.isArray(raw.requiredTopics)
-    ? [...new Set(raw.requiredTopics.map(value => text(value, 'requiredTopic').replace(/^#/, '')))]
-    : null;
   const optionalTopics = Array.isArray(raw.optionalTopics)
     ? [...new Set(raw.optionalTopics.map(value => text(value, 'optionalTopic').replace(/^#/, '')))]
     : [];
   const baseTopics = Array.isArray(raw.topics)
     ? raw.topics.map(value => text(value, 'topic').replace(/^#/, ''))
     : [];
+  const explicitReq = Array.isArray(raw.requiredTopics)
+    ? raw.requiredTopics.map(value => text(value, 'requiredTopic').replace(/^#/, ''))
+    : [];
+  const optionalSet = new Set(optionalTopics);
+  const requiredTopics = hasTieredTopics
+    ? [...new Set([...explicitReq, ...baseTopics.filter(t => !optionalSet.has(t))])]
+    : null;
   const topics = [...new Set([...(requiredTopics || []), ...baseTopics, ...optionalTopics])];
   if (topics.length > 10 || topics.some(topic => !topic || topic.includes(','))) throw new Error('topics supports at most 10 names without commas');
   if (requiredTopics && requiredTopics.some(topic => !topic || topic.includes(','))) throw new Error('requiredTopics supports names without commas');
