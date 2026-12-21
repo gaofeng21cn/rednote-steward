@@ -103,6 +103,7 @@ Usage:
   xhs-ops run-batch BATCH_ID [--account ALIAS] [--limit N] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
   xhs-ops boards list|notes|ensure|assign|reorder --account ALIAS [--board ID_OR_TITLE] [--title TEXT] [--specs JSON] [--notes ID,...] [--order ID,...]
   xhs-ops collections list|notes|ensure|assign|remove|delete|sort --account ALIAS [--collection ID_OR_TITLE] [--title TEXT] [--desc TEXT] [--specs JSON] [--plan JSON] [--notes ID,...] [--with-notes] [--delete-empty-unlisted]
+  xhs-ops original audit|declare --account ALIAS [--days 180|--all] [--notes ID[:video|normal],...] [--plan FILE] [--limit 20] [--delay-ms 2200] [--dry-run] [--out FILE]
   xhs-ops profile show|update --account ALIAS [--nickname TEXT] [--desc TEXT] [--red-id ID] [--gender 1|2] [--avatar FILE]
   xhs-ops comments mentions|verify|reply --account ALIAS [--pages 5] [--targets JSON_OR_FILE] [--plan JSON_OR_FILE] [--out FILE]
   xhs-ops cancel TASK_ID [--reason TEXT]
@@ -529,6 +530,33 @@ export async function main(argv = process.argv.slice(2)) {
       window: options.window || 'foreground',
     });
     else throw new Error(`Unknown comments command: ${subcommand}`);
+  }
+  else if (command === 'original') {
+    const [subcommand = 'audit'] = positionals;
+    const alias = requireValue(options.account, `original ${subcommand} --account ALIAS`);
+    if (subcommand === 'audit') {
+      result = await controller.originalAudit(alias, {
+        days: options.days != null ? Number(options.days) : 180,
+        all: Boolean(options.all),
+        notes: options.notes ? listIds(options.notes) : [],
+        outFile: options.out || options['out-file'] || '',
+        window: options.window || 'background',
+      });
+    } else if (subcommand === 'declare' || subcommand === 'backfill') {
+      result = await controller.originalDeclare(alias, {
+        notes: options.notes ? listIds(options.notes) : [],
+        plan: options.plan ? await jsonOption(options.plan, '--plan') : null,
+        days: options.days != null ? Number(options.days) : 180,
+        all: Boolean(options.all),
+        limit: integer(options.limit, 20, 200),
+        delayMs: options['delay-ms'] != null ? Number(options['delay-ms']) : 2200,
+        dryRun: Boolean(options['dry-run']),
+        outFile: options.out || options['out-file'] || '',
+        window: options.window || 'foreground',
+      });
+    } else {
+      throw new Error(`Unknown original command: ${subcommand}`);
+    }
   }
   else if (command === 'profile') {
     const [subcommand = 'show'] = positionals;

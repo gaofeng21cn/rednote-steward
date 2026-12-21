@@ -36,11 +36,14 @@ export async function readNote(page, noteId, noteType = 'normal', { coverHash = 
   await openEditor(page, validateNoteId(noteId), noteType);
   let row = await readEditor(page);
   if (!row) throw new CommandExecutionError('The editor fields could not be read');
+  const liveBrowser = typeof page.cdp === 'function';
   if (noteType === 'video' || row.videoPresent) {
     await waitFor(page, async () => {
       row = await readEditor(page);
       return row?.videoPresent && Boolean(row.video?.src);
     }, 15_000, 500, 'saved video source');
+  } else if (liveBrowser && typeof page.wait === 'function') {
+    await page.wait({ time: 0.45 });
   }
   const evidence = coverHash && row.cover?.url ? await readCoverHash(page, row.cover.url) : null;
   if (evidence) {
@@ -51,7 +54,7 @@ export async function readNote(page, noteId, noteType = 'normal', { coverHash = 
   return {
     noteId,
     ...row,
-    declarations: await readDeclarations(page),
+    declarations: await readDeclarations(page, { settleMs: liveBrowser ? 1600 : 0 }),
     mediaType: row.mediaType,
     verification: {
       title: true, body: true, nativeTopics: true, imageCount: true,

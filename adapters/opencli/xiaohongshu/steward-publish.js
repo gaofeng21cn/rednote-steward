@@ -266,7 +266,6 @@ export async function publishNote(page, kwargs) {
         throw retryError;
       }
     }
-    declarations = await applyDeclarations(page, input.declarations);
   };
 
   let media;
@@ -296,6 +295,9 @@ export async function publishNote(page, kwargs) {
     await fillPublishCopyFields();
   }
   let cover = input.cover ? await applyCustomCoverWithRetry(page, input.cover, input.coverTimeoutMs) : null;
+  // Apply declarations AFTER media upload/processing and cover application complete,
+  // because Creator Center's presetVideo handler resets `original` to false on video finish.
+  declarations = await applyDeclarations(page, input.declarations);
 
   let prepared = await readEditor(page);
   if (!prepared || prepared.title !== input.title || normalizeForComparison(prepared.body) !== normalizeForComparison(input.body) || !sameTopics(prepared.topics, activeTopics) || prepared.topics.some(topic => !topic.id)) {
@@ -346,6 +348,9 @@ export async function publishNote(page, kwargs) {
         throw new CommandExecutionError('Custom cover reverted before publish submission; aborting to avoid video first-frame fallback');
       }
     }
+  }
+  if (Object.keys(input.declarations).length > 0) {
+    declarations = await applyDeclarations(page, input.declarations);
   }
 
   emitProgress('submit_attempted', { kind: 'publish', ...(cover ? { cover } : {}) });

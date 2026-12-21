@@ -8,12 +8,12 @@ import { videoSourceChanged, videoSourceIdentity } from '../../../src/lib/media.
 import { validateNoteId, validateTitle, validateBody, validateTopics, validateImages, validateVideo, openEditor, readEditor, fillTitle, fillBody, replaceTopics, replaceImages, replaceVideo, normalizeForComparison, sameTopics, submitEdit, editUrl, waitFor } from './editor-helpers.mjs';
 import { withOwnedTabCleanup } from './owned-tab.mjs';
 
-async function safeReadDeclarations(page, hasRequestedDeclarations) {
+async function safeReadDeclarations(page, hasRequestedDeclarations, options = {}) {
   if (!hasRequestedDeclarations && typeof page.cdp !== 'function') {
     return { values: {}, capabilities: {}, verification: 'saved-composer-controls' };
   }
   try {
-    return await readDeclarations(page);
+    return await readDeclarations(page, options);
   } catch {
     return { values: {}, capabilities: {}, verification: 'saved-composer-controls' };
   }
@@ -122,7 +122,18 @@ cli({
     if (cover.length && !video && !savedVideoSource) {
       throw new CommandExecutionError('The saved video source must be readable before changing its cover');
     }
-    const beforeDeclarations = await safeReadDeclarations(page, hasRequestedDeclarations);
+    const liveBrowser = typeof page.cdp === 'function';
+    if (liveBrowser && !editsVideo && typeof page.wait === 'function') {
+      await page.wait({ time: 0.35 });
+    }
+    const beforeDeclarations = await safeReadDeclarations(page, hasRequestedDeclarations, {
+      settleMs: liveBrowser ? 1200 : 0,
+    });
+    const effectiveDeclarations = { ...desiredDeclarations };
+    if (effectiveDeclarations.original === undefined && beforeDeclarations?.values?.original === true) {
+      effectiveDeclarations.original = true;
+    }
+    const hasEffectiveDeclarations = Object.keys(effectiveDeclarations).length > 0;
     const baselineNote = toReadbackNoteSnapshot(noteId, before, beforeDeclarations);
     emitProgress('selected', { kind: 'edit', noteId, baselineNote });
 
@@ -148,14 +159,13 @@ cli({
     const fillCopyFieldsOnce = async () => {
       if (before.title !== title) await fillTitle(page, title);
       activeTopics = await updateBodyAndTopics(page, before, content, topics, requiredTopics);
-      declarations = await applyDeclarations(page, desiredDeclarations);
       copyFilledDuringVideoUpload = true;
     };
 
     const replacement = video
       ? await replaceVideo(page, video, timeoutSeconds * 1000, {
           beforeSnapshot: before,
-          onUploadStarted: typeof page.cdp === 'function' ? fillCopyFieldsOnce : null,
+          onUploadStarted: liveBrowser ? fillCopyFieldsOnce : null,
         })
       : null;
     let coverSelection = null;
@@ -185,7 +195,6 @@ cli({
       if (before.title !== title) await fillTitle(page, title);
       activeTopics = await updateBodyAndTopics(page, before, content, topics, requiredTopics);
       await replaceImages(page, images);
-      declarations = await applyDeclarations(page, desiredDeclarations);
     } else {
       await replaceImages(page, images);
     }
@@ -197,9 +206,10 @@ cli({
       if (prepared.title !== title) await fillTitle(page, title);
       await fillBody(page, content);
       activeTopics = await replaceTopics(page, topics, { requiredTopics });
-      await page.wait({ time: typeof page.cdp === 'function' ? 0.25 : 0.4 });
+      await page.wait({ time: liveBrowser ? 0.25 : 0.4 });
       prepared = await readEditor(page);
     }
+    declarations = await applyDeclarations(page, effectiveDeclarations);
     if (!prepared) throw new CommandExecutionError('Could not verify the edited fields before submission');
     if (prepared.title !== title) {
       throw new CommandExecutionError(`Pre-submit title mismatch: ${JSON.stringify(prepared.title)}`);
@@ -274,7 +284,7 @@ cli({
       };
       if (videoSaved.title !== title) await fillTitle(page, title);
       activeTopics = await updateBodyAndTopics(page, videoSaved, content, activeTopics, requiredTopics);
-      await applyDeclarations(page, desiredDeclarations);
+      declarations = await applyDeclarations(page, effectiveDeclarations);
       const coverPrepared = await readEditor(page);
       if (!coverPrepared || coverPrepared.title !== title
         || normalizeForComparison(coverPrepared.body) !== normalizeForComparison(content)
@@ -296,10 +306,14 @@ cli({
     await openEditor(page, noteId, editsVideo ? 'video' : 'normal');
     let after = await readEditor(page);
     if (!after) throw new CommandExecutionError('The note editor could not be reopened for readback');
-    if (editsVideo) await waitFor(page, async () => {
-      after = await readEditor(page);
-      return after?.videoPresent && Boolean(after.video?.src);
-    }, 15_000, 500, 'saved video metadata');
+    if (editsVideo) {
+      await waitFor(page, async () => {
+        after = await readEditor(page);
+        return after?.videoPresent && Boolean(after.video?.src);
+      }, 15_000, 500, 'saved video metadata');
+    } else if (liveBrowser && typeof page.wait === 'function') {
+      await page.wait({ time: 0.45 });
+    }
 
     const preCoverSource = coverSelection?.preCoverSource ?? coverSelection?.previousSource ?? null;
     const savedCoverSource = videoSourceIdentity(after.cover?.url);
@@ -320,7 +334,10 @@ cli({
       );
     }
 
-    const afterDeclarations = await safeReadDeclarations(page, hasRequestedDeclarations);
+    const afterDeclarations = await safeReadDeclarations(page, hasEffectiveDeclarations, {
+      settleMs: liveBrowser ? 2400 : 0,
+      expected: hasEffectiveDeclarations ? effectiveDeclarations : null,
+    });
     const observedNote = toReadbackNoteSnapshot(noteId, after, afterDeclarations);
 
     return [{

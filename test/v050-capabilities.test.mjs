@@ -565,3 +565,48 @@ test('Pillar 7: creator note collections in-place legacy upgrade, plan migration
   assert.equal(pub.json.collectionAssignment.collectionId, legacyWinnerId);
 });
 
+test('Pillar 8: humanities-editorial Rule #116 slide_texts guard & medical-science uncertified-doctor / wrong-guideline guard', async t => {
+  const { root } = await createFixture(t);
+
+  // 1) humanities-editorial catches Rule #116 platform promo inside bundle.json slide_texts
+  const humDir = path.join(root, 'pkg-hum-slide');
+  await fs.mkdir(humDir);
+  await fs.writeFile(path.join(humDir, 'slide.png'), png);
+  await fs.writeFile(path.join(humDir, 'post.json'), JSON.stringify({
+    account: 'alpha',
+    kind: 'edit',
+    sourceNoteId: '68542ecd000000001c032755',
+    title: '温泉旅馆预订机制考据',
+    body: '从制度人类学看日本传统汤宿配额体系。',
+    topics: ['历史人类学'],
+    images: ['slide.png'],
+  }));
+  await fs.writeFile(path.join(humDir, 'bundle.json'), JSON.stringify({
+    slide_texts: ['第一页干净封面', '第六页：打开一休平台勾选积分当场立减'],
+  }));
+  const humRep = await preflightPackageCompliance(humDir, { profile: 'humanities-editorial' });
+  assert.equal(humRep.ok, false);
+  const humCodes = new Set(humRep.violations.map(v => `${v.surface}:${v.code}`));
+  assert.ok(humCodes.has('slide/02:rule116_third_party_platform_promo'));
+  assert.ok(humCodes.has('slide/02:rule116_commercial_promo_hook'));
+
+  // 2) medical-science blocks Dr.咩 / 咩医生 / 医生级, 立竿见影 / 神药 / 偏方, and mismatched dry-eye consensus on BPPV note
+  const medBad = await preflightPackageCompliance({
+    title: '白癜风千万别涂偏方！医生级指南',
+    body: '耳石症复位往往立竿见影，咩医生劝别买神药。参考：中国干眼临床诊疗专家共识（2024年）。',
+    topics: ['医学科普', 'Dr咩'],
+  }, { profile: 'medical-science' });
+  assert.equal(medBad.ok, false);
+  const medCodes = new Set(medBad.violations.map(v => v.code));
+  assert.ok(medCodes.has('uncertified_doctor_persona_claim'));
+  assert.ok(medCodes.has('medical_efficacy_or_drug_absolute'));
+  assert.ok(medCodes.has('mismatched_clinical_guideline_citation'));
+
+  // 3) Actual dry-eye note citing dry-eye consensus passes cleanly
+  const eyeOk = await preflightPackageCompliance({
+    title: '干眼症人工泪液怎么选',
+    body: '睑板腺功能障碍需配合热敷与无防腐剂人工泪液。参考：中国干眼临床诊疗专家共识（2024年）。',
+    topics: ['医学科普', '眼科健康'],
+  }, { profile: 'medical-science' });
+  assert.equal(eyeOk.ok, true, JSON.stringify(eyeOk.violations));
+});

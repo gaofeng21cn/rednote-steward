@@ -24,6 +24,122 @@ function fixture(specs = [], { confirmationDialog = false } = {}) {
   return { page, labels, clicks: () => clicks, evaluations: () => evaluations };
 }
 
+function creatorSwitchFixture({ checked = false, disabled = false, disabledReason = '', withAgreementModal = true } = {}) {
+  let switchClicks = 0, agreementClicks = 0, confirmClicks = 0;
+  let isChecked = checked;
+  let modalOpen = false;
+  let agreementChecked = false;
+
+  const inputEl = {
+    offsetParent: null, // native checkbox inside .d-switch-simulator is often CSS-hidden
+    get checked() { return isChecked; },
+    disabled,
+    matches: (sel) => sel.includes('input[type="checkbox"]'),
+    getAttribute: () => null,
+  };
+  const simEl = {
+    offsetParent: {},
+    get className() { return `d-switch-simulator ${isChecked ? 'checked' : 'unchecked'}${disabled ? ' disabled' : ''}`; },
+    getAttribute: () => null,
+  };
+  const switchEl = {
+    offsetParent: {},
+    get className() { return `d-switch${disabled ? ' disabled' : ''}`; },
+    getAttribute: () => null,
+    click() {
+      switchClicks += 1;
+      if (!isChecked && withAgreementModal) {
+        modalOpen = true;
+        agreementChecked = false;
+      } else {
+        isChecked = !isChecked;
+      }
+    },
+  };
+  const titleNode = { innerText: '原创声明' };
+  const wrapper = {
+    offsetParent: {},
+    className: 'original-wrapper',
+    innerText: disabledReason ? `原创声明 ${disabledReason}` : '原创声明',
+    matches: (sel) => sel.includes('.original-wrapper'),
+    querySelector(sel) {
+      if (sel.includes('.switch-name')) return titleNode;
+      if (sel.includes('.d-switch,')) return switchEl;
+      if (sel === '.d-switch-simulator') return simEl;
+      if (sel.includes('input[type="checkbox"]')) return inputEl;
+      return null;
+    },
+  };
+
+  const modalCbInput = {
+    offsetParent: {},
+    get checked() { return agreementChecked; },
+    matches: (sel) => sel.includes('input[type="checkbox"]'),
+    click() {
+      agreementClicks += 1;
+      agreementChecked = !agreementChecked;
+    },
+  };
+  const modalCbHost = {
+    id: 'originalCheckBox',
+    offsetParent: {},
+    get className() { return `d-checkbox ${agreementChecked ? 'checked' : ''}`; },
+    matches: () => false,
+    querySelector: (sel) => sel.includes('input[type="checkbox"]') ? modalCbInput : null,
+  };
+  const confirmBtn = {
+    offsetParent: {},
+    innerText: '声明原创',
+    get disabled() { return !agreementChecked; },
+    get className() { return `d-button ${agreementChecked ? '' : 'disabled'}`; },
+    getAttribute: () => null,
+    click() {
+      confirmClicks += 1;
+      if (agreementChecked) {
+        isChecked = true;
+        modalOpen = false;
+      }
+    },
+  };
+  const modalEl = {
+    offsetParent: {},
+    className: 'd-modal creator-modal-style',
+    innerText: '笔记完成原创声明后，将获得以下权益\n我已阅读并同意 《原创声明须知》\n取消 声明原创',
+    querySelector(sel) {
+      if (sel === '#originalCheckBox') return modalCbHost;
+      if (sel.includes('input[type="checkbox"]')) return modalCbInput;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('button')) return [confirmBtn];
+      return [];
+    },
+  };
+
+  const document = {
+    querySelectorAll(selector) {
+      if (selector.startsWith('label')) return [];
+      if (selector.includes('.original-wrapper')) return [wrapper];
+      if (selector.includes('.creator-modal-style') || selector.startsWith('[role="dialog"]')) {
+        return modalOpen ? [modalEl] : [];
+      }
+      return [];
+    },
+    getElementById: () => null,
+  };
+
+  const page = {
+    wait: async () => {},
+    evaluate(source) { return vm.runInNewContext(source, { document }); },
+  };
+  return {
+    page,
+    isChecked: () => isChecked,
+    modalOpen: () => modalOpen,
+    counts: () => ({ switchClicks, agreementClicks, confirmClicks }),
+  };
+}
+
 test('declarations are opt-in and require explicit boolean values', async () => {
   assert.deepEqual(validateDeclarations({}), {});
   assert.deepEqual(validateDeclarations({ original: 'true', 'ai-declaration': false }), { original: true, aiGenerated: false });
@@ -43,6 +159,30 @@ test('an exact original declaration checkbox is clicked once and reread', async 
   assert.match(actual.verification, /composer-controls-only/);
   await applyDeclarations(f.page, { original: true });
   assert.equal(f.clicks(), 1);
+});
+
+test('Creator Center .original-wrapper d-switch and 原创声明须知 agreement modal are confirmed end-to-end', async () => {
+  const f = creatorSwitchFixture({ checked: false, withAgreementModal: true });
+  const before = await readDeclarations(f.page);
+  assert.equal(before.values.original, false);
+
+  const applied = await applyDeclarations(f.page, { original: true });
+  assert.equal(applied.confirmed, true);
+  assert.equal(applied.observed.original, true);
+  assert.equal(f.isChecked(), true);
+  assert.equal(f.modalOpen(), false);
+  assert.deepEqual(f.counts(), { switchClicks: 1, agreementClicks: 1, confirmClicks: 1 });
+
+  // Re-applying when already checked is an idempotent no-op
+  const reapplied = await applyDeclarations(f.page, { original: true });
+  assert.equal(reapplied.observed.original, true);
+  assert.deepEqual(f.counts(), { switchClicks: 1, agreementClicks: 1, confirmClicks: 1 });
+});
+
+test('Creator Center disabled .original-wrapper (e.g. <10s video) fails closed with disabled reason', async () => {
+  const f = creatorSwitchFixture({ checked: false, disabled: true, disabledReason: '视频时长小于10s，暂不支持原创声明' });
+  await assert.rejects(applyDeclarations(f.page, { original: true }), /disabled.*视频时长小于10s/);
+  assert.deepEqual(f.counts(), { switchClicks: 0, agreementClicks: 0, confirmClicks: 0 });
 });
 
 test('repost language and ambiguous original controls never become original claims', async () => {
