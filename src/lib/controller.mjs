@@ -16,6 +16,7 @@ import { classifyExecutionBreakpoint } from './breakpoint.mjs';
 import { auditDrafts, pruneDrafts } from './drafts.mjs';
 import { assertPackageCompliance, normalizeComplianceProfile, preflightPackageCompliance } from './compliance.mjs';
 import { assignBoardNotes, ensureBoards, listBoardNotes, listBoards, reorderBoards } from './boards.mjs';
+import { assignCollectionNotes, deleteCollections, ensureCollections, listCollectionNotes, listCollections, removeCollectionNotes, sortCollectionNotes } from './collections.mjs';
 import { auditCommentMentions, replyComments, verifyCommentThreads } from './comments.mjs';
 import { autoBindAccounts, ensureBrowserProfiles } from './browser-profiles.mjs';
 import { importInventory, catalogNotes, updateCatalogNote, consolidateCatalogNotes, catalogReceipts, upsertSeries, seriesOverview,
@@ -344,8 +345,8 @@ export class Controller {
         id,fingerprint,kind,account,account_user_id,browser_profile,source_note_id,replaces_note_id,
         title,body,topics_json,required_topics_json,images_json,video_json,cover_json,subtitle_json,manifest_path,package_dir,
         state,scheduled_at,created_at,updated_at,batch_id,media_lineage_json,declarations_json,series_id,episode,content_type,
-        board_target,compliance_profile
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?,?,?,?,?,?,?,?,?,?,?)`).run(
+        board_target,collection_target,compliance_profile
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         id, content.fingerprint, content.kind, content.account, account.userId, account.profile,
         content.sourceNoteId, content.replacesNoteId, content.title, content.body,
         serialize(content.topics), serialize(content.requiredTopics ?? null),
@@ -353,7 +354,7 @@ export class Controller {
         content.manifestPath, content.packageDir, content.publishAt, timestamp, timestamp, batchId,
         serialize(content.mediaLineage), serialize(content.declarations), content.seriesId ?? null,
         content.episode == null ? null : String(content.episode), content.contentType ?? null,
-        content.board ?? null, activeCompliance !== 'off' ? activeCompliance : null,
+        content.board ?? null, content.collection ?? null, activeCompliance !== 'off' ? activeCompliance : null,
       );
       addEvent(db, id, 'ingested', {
         fingerprint: content.fingerprint,
@@ -883,7 +884,27 @@ export class Controller {
           this.withDatabase(db => addEvent(db, id, 'board_assign_failed', { board: task.board_target, noteId, error: boardError.message, publicationUnaffected: true }));
         }
       }
-      return { ...readbackOutcome, receipt, ...(boardAssignment ? { boardAssignment } : {}) };
+      let collectionAssignment = null;
+      if (readbackOutcome.ok && readbackOutcome.state === 'verified' && task.collection_target) {
+        try {
+          collectionAssignment = await assignCollectionNotes(task.account, {
+            collection: task.collection_target,
+            notes: [noteId],
+            window: 'background',
+            home: this.root,
+          });
+          this.withDatabase(db => addEvent(db, id, 'collection_assigned', { collection: task.collection_target, noteId, result: collectionAssignment }));
+        } catch (collectionError) {
+          collectionAssignment = { ok: false, collection: task.collection_target, error: collectionError.message };
+          this.withDatabase(db => addEvent(db, id, 'collection_assign_failed', { collection: task.collection_target, noteId, error: collectionError.message, publicationUnaffected: true }));
+        }
+      }
+      return {
+        ...readbackOutcome,
+        receipt,
+        ...(boardAssignment ? { boardAssignment } : {}),
+        ...(collectionAssignment ? { collectionAssignment } : {}),
+      };
     } catch (error) {
       if (!writeStarted && ['state_owner_conflict','account_write_unresolved'].includes(error.code)) {
         this.withDatabase(db => transaction(db, () => {
@@ -1256,6 +1277,13 @@ export class Controller {
   boardsEnsure(alias, options = {}) { return ensureBoards(alias, { ...options, home: this.root }); }
   boardsAssign(alias, options = {}) { return assignBoardNotes(alias, { ...options, home: this.root }); }
   boardsReorder(alias, options = {}) { return reorderBoards(alias, { ...options, home: this.root }); }
+  collectionsList(alias, options = {}) { return listCollections(alias, { ...options, home: this.root }); }
+  collectionsNotes(alias, options = {}) { return listCollectionNotes(alias, { ...options, home: this.root }); }
+  collectionsEnsure(alias, options = {}) { return ensureCollections(alias, { ...options, home: this.root }); }
+  collectionsAssign(alias, options = {}) { return assignCollectionNotes(alias, { ...options, home: this.root }); }
+  collectionsRemove(alias, options = {}) { return removeCollectionNotes(alias, { ...options, home: this.root }); }
+  collectionsDelete(alias, options = {}) { return deleteCollections(alias, { ...options, home: this.root }); }
+  collectionsSort(alias, options = {}) { return sortCollectionNotes(alias, { ...options, home: this.root }); }
   commentsMentions(alias, options = {}) { return auditCommentMentions(alias, { ...options, home: this.root }); }
   commentsVerify(alias, options = {}) { return verifyCommentThreads(alias, { ...options, home: this.root }); }
   commentsReply(alias, options = {}) { return replyComments(alias, { ...options, home: this.root }); }

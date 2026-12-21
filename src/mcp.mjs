@@ -438,6 +438,98 @@ tool('boards_reorder', 'Reorder profile boards top-to-bottom on the creator prof
 }, ({ account, order, window }) => callCli([
   'boards', 'reorder', '--account', account, '--order', order.join(','), '--window', window,
 ]), { readOnly: false, browser: true });
+tool('collections_list', 'List creator note collections shown on the profile homepage for a bound account.', {
+  account,
+  withNotes: z.boolean().default(false),
+  window: windowMode.default('background'),
+}, ({ account, withNotes, window }) => callCli([
+  'collections', 'list', '--account', account, '--window', window,
+  ...(withNotes ? ['--with-notes'] : []),
+]), { browser: true });
+tool('collections_notes', 'Read member notes inside a creator note collection.', {
+  account,
+  collection: z.string().min(1),
+  window: windowMode.default('background'),
+}, ({ account, collection, window }) => callCli([
+  'collections', 'notes', '--account', account, '--collection', collection, '--window', window,
+]), { browser: true });
+tool('collections_ensure', 'Idempotently create or rename creator note collections (title <= 20 chars, desc <= 50 chars), supporting 1:1 legacy collection ID upgrades.', {
+  account,
+  title: z.string().max(20).optional(),
+  desc: z.string().max(50).optional(),
+  collectionId: z.string().optional(),
+  legacyCollectionId: z.string().optional(),
+  specs: z.array(z.object({
+    key: z.string().optional(),
+    domainId: z.string().optional(),
+    collectionId: z.string().optional(),
+    legacyCollectionId: z.string().optional(),
+    title: z.string().min(1).max(20),
+    desc: z.string().max(50).optional(),
+    order: z.number().optional(),
+  })).optional(),
+  deleteEmptyUnlisted: z.boolean().default(false),
+  window: windowMode.default('background'),
+}, ({ account, title, desc, collectionId, legacyCollectionId, specs, deleteEmptyUnlisted, window }) => callCli([
+  'collections', 'ensure', '--account', account, '--window', window,
+  ...(title ? ['--title', title] : []),
+  ...(desc ? ['--desc', desc] : []),
+  ...(collectionId ? ['--collection-id', collectionId] : []),
+  ...(legacyCollectionId ? ['--legacy-collection-id', legacyCollectionId] : []),
+  ...(specs ? ['--specs', JSON.stringify(specs)] : []),
+  ...(deleteEmptyUnlisted ? ['--delete-empty-unlisted'] : []),
+], { timeout: 300_000 }), { readOnly: false, browser: true });
+tool('collections_assign', 'Batch-assign published notes into creator note collections with per-note fallback and anti-spam pacing.', {
+  account,
+  collection: z.string().optional(),
+  notes: z.array(noteId).max(1000).optional(),
+  plan: z.array(z.object({ collection: z.string().min(1), notes: z.array(noteId).min(1) })).optional(),
+  batchSize: z.number().int().min(1).max(50).default(20),
+  delayMs: z.number().int().min(200).max(10000).default(600),
+  window: windowMode.default('background'),
+}, ({ account, collection, notes, plan, batchSize, delayMs, window }) => callCli([
+  'collections', 'assign', '--account', account,
+  ...(collection ? ['--collection', collection] : []),
+  ...(notes?.length ? ['--notes', notes.join(',')] : []),
+  ...(plan?.length ? ['--plan', JSON.stringify(plan)] : []),
+  '--batch-size', String(batchSize),
+  '--delay-ms', String(delayMs),
+  '--window', window,
+], { timeout: 600_000 }), { readOnly: false, browser: true });
+tool('collections_remove', 'Batch-remove notes from creator note collections without deleting the underlying notes.', {
+  account,
+  collection: z.string().optional(),
+  notes: z.array(noteId).max(1000).optional(),
+  plan: z.array(z.object({ collection: z.string().min(1), notes: z.array(noteId).min(1) })).optional(),
+  batchSize: z.number().int().min(1).max(50).default(20),
+  delayMs: z.number().int().min(200).max(10000).default(600),
+  window: windowMode.default('background'),
+}, ({ account, collection, notes, plan, batchSize, delayMs, window }) => callCli([
+  'collections', 'remove', '--account', account,
+  ...(collection ? ['--collection', collection] : []),
+  ...(notes?.length ? ['--notes', notes.join(',')] : []),
+  ...(plan?.length ? ['--plan', JSON.stringify(plan)] : []),
+  '--batch-size', String(batchSize),
+  '--delay-ms', String(delayMs),
+  '--window', window,
+], { timeout: 600_000 }), { readOnly: false, browser: true });
+tool('collections_delete', 'Delete empty redundant creator note collections (refuses paid or non-empty collections unless force=true).', {
+  account,
+  collections: z.array(z.string().min(1)).min(1),
+  force: z.boolean().default(false),
+  window: windowMode.default('background'),
+}, ({ account, collections, force, window }) => callCli([
+  'collections', 'delete', '--account', account, '--collection', collections.join(','),
+  ...(force ? ['--force'] : []), '--window', window,
+]), { readOnly: false, browser: true });
+tool('collections_sort', 'Reorder member notes inside a creator note collection.', {
+  account,
+  collection: z.string().min(1),
+  notes: z.array(noteId).min(1),
+  window: windowMode.default('background'),
+}, ({ account, collection, notes, window }) => callCli([
+  'collections', 'sort', '--account', account, '--collection', collection, '--notes', notes.join(','), '--window', window,
+]), { readOnly: false, browser: true });
 tool('comments_mentions', 'Read incoming comment notifications on owned notes without mutating state.', {
   account, pages: z.number().int().min(1).max(15).default(5), window: windowMode.default('background'),
 }, ({ account, pages, window }) => callCli(['comments', 'mentions', '--account', account, '--pages', String(pages), '--window', window]), { browser: true });

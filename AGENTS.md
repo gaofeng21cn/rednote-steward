@@ -12,7 +12,7 @@
   - **多账号隔离浏览器并行**：不同账号通过独立 Chrome `--user-data-dir` 实例（左右并排不最小化）与按账号独立写租约（`acquireAccountWrite`）实现跨账号并行发布与换源；单账号连续写提交建议保持 `45–55 秒/篇` 的平台风控安全甜点。
 - **验证入口**：修改后依次运行 `npm run manifest`、`npm test`、`npm run check:manifest` 与 `npm run check:package`。
 - **v0.5.0 全栈自治编排、双表层合规与专辑评论原生闭环**：
-  - **发布前静态合规门禁**：`xhs-ops preflight` 与 `ingest --compliance general|medical-science` 在零浏览器开销下拦截裸露 Markdown 语法残留、字段越界及正文/字幕双表层高危词（支持临床否定辟谣白名单）；`post.json` 原生支持 `requiredTopics`/`optionalTopics` 主副话题分级与 `"board"` 发布后自动归入专辑。
+  - **发布前静态合规门禁**：`xhs-ops preflight` 与 `ingest --compliance general|medical-science` 在零浏览器开销下拦截裸露 Markdown 语法残留、字段越界及正文/字幕双表层高危词（支持临床否定辟谣白名单）；`post.json` 原生支持 `requiredTopics`/`optionalTopics` 主副话题分级与 `"board"` / `"collection"` 发布后自动归入专辑及主页合集。
   - **多号并排整备、并发调度与队列自愈**：`browser-profiles ensure` 整备左右无重叠独立 Chrome 实例并检测扩展 `8192` 待开启开关；`account auto-bind` 按平台稳定 UID 自动配对 Profile；`run-parallel` 支持跨账号真正并发、单号 `45–55s` 节拍保护、两阶段封面自动续修、`media_kind_mismatch` 形态错配快败解锁及单帖连续失败熔断隔离；`heal [--reconcile-quota]` 自动回收崩溃进程遗留的写前僵尸锁与经核验未成帖的 `-14000` 配额阻塞。
-  - **专辑（`boards`）与防串楼评论（`comments`）**：内置 `steward-boards`（列表、幂等建表/私密化、抗风控节流归档、置顶重排）与 `steward-comments`（通知拉取、现场线程展开核验、回复框引用摘要双因子防串楼核对 + 发送后 DOM 实测回读）。
+  - **主页创作者合集（`collections`）、收藏专辑（`boards`）与防串楼评论（`comments`）**：内置 `steward-collections`（个人主页顶部创作者合集列表、旧合集 1:1 原地改名升级、新建合集、批量移出/归集、排序及零笔记空旧合集安全清理，严格校验标题 `<= 20` 字与简介 `<= 50` 字）、`steward-boards`（`收藏 -> 专辑` 列表、幂等建表/私密化、抗风控节流归档、置顶重排）与 `steward-comments`（通知拉取、现场线程展开核验、回复框引用摘要双因子防串楼核对 + 发送后 DOM 实测回读）。
 

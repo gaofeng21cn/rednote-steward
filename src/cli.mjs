@@ -23,7 +23,7 @@ function parseArgs(argv, command) {
     'force','allow-retry','allow-cover-retry','retry','no-retry','no-run',
     'keep-untitled','no-keep-active-tasks','pause-on-breakpoint','no-pause-on-breakpoint',
     'parallel','open','no-creator-tabs','no-auto-heal','auto-repair-cover','no-auto-repair-cover',
-    'reconcile-quota','privatize-unlisted','delete-empty-unlisted',
+    'reconcile-quota','privatize-unlisted','delete-empty-unlisted','with-notes',
   ]);
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index];
@@ -102,6 +102,7 @@ Usage:
   xhs-ops prepare TASK_ID [--window background|foreground] [--cover-timeout SECONDS]
   xhs-ops run-batch BATCH_ID [--account ALIAS] [--limit N] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
   xhs-ops boards list|notes|ensure|assign|reorder --account ALIAS [--board ID_OR_TITLE] [--title TEXT] [--specs JSON] [--notes ID,...] [--order ID,...]
+  xhs-ops collections list|notes|ensure|assign|remove|delete|sort --account ALIAS [--collection ID_OR_TITLE] [--title TEXT] [--desc TEXT] [--specs JSON] [--plan JSON] [--notes ID,...] [--with-notes] [--delete-empty-unlisted]
   xhs-ops comments mentions|verify|reply --account ALIAS [--pages 5] [--targets JSON_OR_FILE] [--plan JSON_OR_FILE] [--out FILE]
   xhs-ops cancel TASK_ID [--reason TEXT]
   xhs-ops supersede TASK_ID --replacement-task TASK_ID --reason TEXT
@@ -461,6 +462,54 @@ export async function main(argv = process.argv.slice(2)) {
       window: options.window || 'background',
     });
     else throw new Error(`Unknown boards command: ${subcommand}`);
+  }
+  else if (command === 'collections') {
+    const [subcommand = 'list'] = positionals;
+    const alias = requireValue(options.account, `collections ${subcommand} --account ALIAS`);
+    if (subcommand === 'list') result = await controller.collectionsList(alias, {
+      withNotes: Boolean(options['with-notes']),
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'notes') result = await controller.collectionsNotes(alias, {
+      collection: requireValue(options.collection, 'collections notes --account ALIAS --collection ID_OR_TITLE'),
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'ensure') result = await controller.collectionsEnsure(alias, {
+      title: options.title || '',
+      desc: options.desc || '',
+      collectionId: options['collection-id'] || '',
+      legacyCollectionId: options['legacy-collection-id'] || '',
+      specs: options.specs ? await jsonOption(options.specs, '--specs') : null,
+      deleteEmptyUnlisted: Boolean(options['delete-empty-unlisted']),
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'assign') result = await controller.collectionsAssign(alias, {
+      collection: options.collection || '',
+      notes: options.notes ? listIds(options.notes) : [],
+      plan: options.plan ? await jsonOption(options.plan, '--plan') : null,
+      batchSize: options['batch-size'] != null ? Number(options['batch-size']) : 20,
+      delayMs: options['delay-ms'] != null ? Number(options['delay-ms']) : 600,
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'remove') result = await controller.collectionsRemove(alias, {
+      collection: options.collection || '',
+      notes: options.notes ? listIds(options.notes) : [],
+      plan: options.plan ? await jsonOption(options.plan, '--plan') : null,
+      batchSize: options['batch-size'] != null ? Number(options['batch-size']) : 20,
+      delayMs: options['delay-ms'] != null ? Number(options['delay-ms']) : 600,
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'delete') result = await controller.collectionsDelete(alias, {
+      collections: listIds(requireValue(options.collection, 'collections delete --account ALIAS --collection ID_OR_TITLE[,...]')),
+      force: Boolean(options.force),
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'sort') result = await controller.collectionsSort(alias, {
+      collection: requireValue(options.collection, 'collections sort --account ALIAS --collection ID_OR_TITLE --notes ID,...'),
+      notes: listIds(requireValue(options.notes, 'collections sort --account ALIAS --collection ID_OR_TITLE --notes ID,...')),
+      window: options.window || 'background',
+    });
+    else throw new Error(`Unknown collections command: ${subcommand}`);
   }
   else if (command === 'comments') {
     const [subcommand = 'mentions'] = positionals;

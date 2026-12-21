@@ -107,6 +107,7 @@ export async function inspectPackage(input) {
   if (topics.length > 10 || topics.some(topic => !topic || topic.includes(','))) throw new Error('topics supports at most 10 names without commas');
   if (requiredTopics && requiredTopics.some(topic => !topic || topic.includes(','))) throw new Error('requiredTopics supports names without commas');
   const board = raw.board == null ? null : text(raw.board, 'board', { required: false, max: 80 }) || null;
+  const collection = raw.collection == null ? null : text(raw.collection, 'collection', { required: false, max: 80 }) || null;
   const complianceProfile = raw.complianceProfile == null ? null : text(raw.complianceProfile, 'complianceProfile', { required: false, max: 40 }) || null;
   const sourceNoteId = kind === 'edit' ? noteId(raw.sourceNoteId ?? raw.id, 'sourceNoteId') : null;
   const replacesNoteId = raw.replacesNoteId ? noteId(raw.replacesNoteId, 'replacesNoteId') : null;
@@ -151,6 +152,7 @@ export async function inspectPackage(input) {
     ...(requiredTopics ? { requiredTopics } : {}),
     ...(optionalTopics.length ? { optionalTopics } : {}),
     ...(board ? { board } : {}),
+    ...(collection ? { collection } : {}),
     ...(complianceProfile ? { complianceProfile } : {}),
     images, imageCount: images.length,
     video, cover, subtitle, mediaType: video || cover ? 'video' : 'image',

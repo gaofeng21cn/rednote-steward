@@ -301,5 +301,171 @@ else if (['steward-publish','edit-note'].includes(command)) {
       receipts,
     }]);
   }
+} else if (command === 'steward-collections') {
+  const action = args[2] || 'list';
+  const uid = option('--user-id');
+  state.collections = state.collections || [];
+  const withNotes = args.includes('--with-notes') && option('--with-notes') === 'true';
+  const serializeCol = c => ({
+    id: c.id,
+    name: c.name,
+    desc: c.desc || '',
+    noteNum: (c.notes || []).length,
+    viewNum: c.viewNum || 0,
+    type: c.type || 0,
+    paid: c.paid || 0,
+    shareLink: '',
+    ...(withNotes ? { noteIds: [...(c.notes || [])], items: (c.notes || []).map(nid => ({ id: nid, title: '', type: 'normal', time: 0 })) } : {}),
+  });
+  if (action === 'list') {
+    output([{
+      action: 'list',
+      ok: true,
+      userId: uid,
+      totalCollections: state.collections.length,
+      collections: state.collections.map(serializeCol),
+    }]);
+  } else if (action === 'notes') {
+    const target = option('--collection');
+    const hit = state.collections.find(c => c.id === target || c.name === target);
+    if (!hit) { process.stderr.write(`Collection not found: ${target}\n`); process.exit(1); }
+    const noteIds = [...(hit.notes || [])];
+    output([{
+      action: 'notes',
+      ok: true,
+      userId: uid,
+      collection: serializeCol(hit),
+      items: noteIds.map(nid => ({ id: nid, title: '', type: 'normal', time: 0 })),
+      noteIds,
+      count: noteIds.length,
+    }]);
+  } else if (action === 'ensure') {
+    const specsRaw = args.includes('--specs') ? JSON.parse(option('--specs')) : [{
+      collectionId: args.includes('--collection-id') ? option('--collection-id') : '',
+      legacyCollectionId: args.includes('--legacy-collection-id') ? option('--legacy-collection-id') : '',
+      title: option('--title'),
+      desc: args.includes('--desc') ? option('--desc') : '',
+      order: 1,
+    }];
+    const matchedIds = new Set();
+    const ensured = [];
+    const sortedRev = specsRaw.map((sp, idx) => ({
+      ...sp,
+      key: sp.key || sp.id || sp.domainId || sp.title || `collection_${idx + 1}`,
+      order: sp.order ?? idx + 1,
+    })).sort((a, b) => b.order - a.order);
+    for (const sp of sortedRev) {
+      let hit = sp.collectionId ? state.collections.find(c => c.id === sp.collectionId && !matchedIds.has(c.id)) : null;
+      if (!hit) hit = state.collections.find(c => c.name === sp.title && !matchedIds.has(c.id));
+      if (!hit && sp.legacyCollectionId) hit = state.collections.find(c => c.id === sp.legacyCollectionId && !matchedIds.has(c.id));
+      if (hit) {
+        matchedIds.add(hit.id);
+        const prevTitle = hit.name;
+        const upgradedFromLegacy = Boolean(sp.legacyCollectionId && hit.id === sp.legacyCollectionId && prevTitle !== sp.title);
+        const updated = hit.name !== sp.title || (hit.desc || '') !== (sp.desc || '');
+        hit.name = sp.title;
+        hit.desc = sp.desc || '';
+        ensured.push({ ...sp, collectionId: hit.id, created: false, updated, upgradedFromLegacy, previousTitle: prevTitle });
+      } else {
+        const created = {
+          id: `col_${(state.collections.length + 1).toString(16).padStart(20, '0')}`,
+          name: sp.title,
+          desc: sp.desc || '',
+          type: 0,
+          paid: 0,
+          viewNum: 0,
+          notes: [],
+        };
+        state.collections.unshift(created);
+        matchedIds.add(created.id);
+        ensured.push({ ...sp, collectionId: created.id, created: true, updated: false, upgradedFromLegacy: false, previousTitle: '' });
+      }
+    }
+    const unlistedActions = [];
+    if (args.includes('--delete-empty-unlisted') && option('--delete-empty-unlisted') === 'true') {
+      const wantedTitles = new Set(specsRaw.map(s => s.title));
+      const kept = [];
+      for (const c of state.collections) {
+        if (matchedIds.has(c.id) || wantedTitles.has(c.name) || c.paid === 1 || (c.notes || []).length > 0) {
+          kept.push(c);
+        } else {
+          unlistedActions.push({ id: c.id, name: c.name, action: 'deleted_empty' });
+        }
+      }
+      state.collections = kept;
+    }
+    ensured.sort((a, b) => a.order - b.order);
+    save();
+    output([{ action: 'ensure', ok: true, userId: uid, ensured, unlistedActions, collections: state.collections.map(serializeCol) }]);
+  } else if (action === 'assign' || action === 'remove') {
+    const applyOne = (token, noteIds) => {
+      const hit = state.collections.find(c => c.id === token || c.name === token);
+      if (!hit) { process.stderr.write(`Collection not found: ${token}\n`); process.exit(1); }
+      hit.notes = hit.notes || [];
+      if (action === 'assign') {
+        for (const nid of noteIds) if (!hit.notes.includes(nid)) hit.notes.push(nid);
+      } else {
+        hit.notes = hit.notes.filter(nid => !noteIds.includes(nid));
+      }
+      return hit;
+    };
+    if (args.includes('--plan')) {
+      const plan = JSON.parse(option('--plan'));
+      const results = plan.map(step => {
+        const hit = applyOne(step.collection, step.notes);
+        return {
+          collectionId: hit.id,
+          collectionTitle: hit.name,
+          ...(action === 'assign' ? { assigned: step.notes } : { removed: step.notes }),
+          skipped: [],
+          rateLimited: null,
+        };
+      });
+      save();
+      output([{ action, ok: true, userId: uid, results, rateLimited: null }]);
+    } else {
+      const target = option('--collection');
+      const noteIds = option('--notes').split(',').filter(Boolean);
+      const hit = applyOne(target, noteIds);
+      save();
+      output([{
+        action,
+        ok: true,
+        userId: uid,
+        collectionId: hit.id,
+        collectionTitle: hit.name,
+        ...(action === 'assign' ? { assigned: noteIds } : { removed: noteIds }),
+        skipped: [],
+        rateLimited: null,
+      }]);
+    }
+  } else if (action === 'delete') {
+    const tokens = option('--collection').split(',').filter(Boolean);
+    const force = args.includes('--force') && option('--force') === 'true';
+    const deleted = [];
+    const refusedNonEmpty = [];
+    const notFound = [];
+    for (const tok of tokens) {
+      const hit = state.collections.find(c => c.id === tok || c.name === tok);
+      if (!hit) { notFound.push(tok); continue; }
+      if (hit.paid === 1) { refusedNonEmpty.push({ id: hit.id, name: hit.name, reason: 'paid_collection_protected' }); continue; }
+      if ((hit.notes || []).length > 0 && !force) {
+        refusedNonEmpty.push({ id: hit.id, name: hit.name, noteCount: hit.notes.length, reason: 'collection_not_empty' });
+        continue;
+      }
+      deleted.push({ id: hit.id, name: hit.name, previousNoteCount: (hit.notes || []).length });
+      state.collections = state.collections.filter(c => c.id !== hit.id);
+    }
+    save();
+    output([{ action: 'delete', ok: refusedNonEmpty.length === 0, userId: uid, deleted, refusedNonEmpty, notFound, collections: state.collections.map(serializeCol) }]);
+  } else if (action === 'sort') {
+    const target = option('--collection');
+    const hit = state.collections.find(c => c.id === target || c.name === target);
+    if (!hit) { process.stderr.write(`Collection not found: ${target}\n`); process.exit(1); }
+    const noteIds = option('--notes').split(',').filter(Boolean);
+    hit.notes = [...noteIds, ...(hit.notes || []).filter(nid => !noteIds.includes(nid))];
+    save();
+    output([{ action: 'sort', ok: true, userId: uid, collectionId: hit.id, collectionTitle: hit.name, noteIds, count: noteIds.length }]);
+  }
 } else if (args[0] === 'doctor') output({ ok: true });
 else { process.stderr.write(`Unexpected fixture command: ${command}\n`); process.exitCode = 1; }

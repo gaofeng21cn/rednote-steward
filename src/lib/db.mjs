@@ -75,7 +75,7 @@ export function openDatabase(dbPath) {
     last_error_code: 'TEXT', last_error_detail_json: 'TEXT', worker_launch_json: 'TEXT',
     worker_launched_at: 'TEXT', paused_at: 'TEXT', pause_reason: 'TEXT',
     media_lineage_json: 'TEXT', declarations_json: 'TEXT', series_id: 'TEXT', episode: 'TEXT', content_type: 'TEXT',
-    required_topics_json: 'TEXT', board_target: 'TEXT', compliance_profile: 'TEXT',
+    required_topics_json: 'TEXT', board_target: 'TEXT', collection_target: 'TEXT', compliance_profile: 'TEXT',
   });
   ensureColumns(db, 'metrics', {
     account: 'TEXT', account_user_id: 'TEXT', shares: 'INTEGER', avg_view_time: 'TEXT', rise_fans: 'TEXT',

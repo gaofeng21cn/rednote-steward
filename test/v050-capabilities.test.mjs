@@ -453,3 +453,115 @@ test('Pillar 5 & 6: native profile boards CRUD/reorder and guarded 2-factor comm
   ], env);
   assert.equal(rerunReply.json.alreadyReplied, 1);
 });
+
+test('Pillar 7: creator note collections in-place legacy upgrade, plan migration, safe empty prune, and post.json auto-assign', async t => {
+  const { root, env } = await createFixture(t);
+  const n1 = '000000000000000000000201';
+  const n2 = '000000000000000000000202';
+  const n3 = '000000000000000000000203';
+  const legacyWinnerId = '6856d56c01a9000000000001';
+  const legacyRedundantId = '6853c9c201ad000000000001';
+  const legacyEmptyId = '686b257901b5000000000001';
+
+  await fs.writeFile(env.FAKE_OPENCLI_STATE, JSON.stringify({
+    writes: 0,
+    notes: [],
+    boards: [],
+    collections: [
+      { id: legacyWinnerId, name: '旧航空专栏', desc: '旧简介', type: 0, paid: 0, notes: [n1, n2] },
+      { id: legacyRedundantId, name: '旧铁路专栏', desc: '', type: 0, paid: 0, notes: [n3] },
+      { id: legacyEmptyId, name: '测试空合集', desc: '', type: 0, paid: 0, notes: [] },
+    ],
+  }));
+
+  // 1) Batch ensure upgrades legacyWinnerId in place, creates a new taxonomy collection, and deletes only the empty unlisted collection
+  const ensured = await command([
+    'collections', 'ensure', '--account', 'alpha', '--delete-empty-unlisted',
+    '--specs', JSON.stringify([
+      {
+        domainId: 'mobility_aviation_systems',
+        legacyCollectionId: legacyWinnerId,
+        title: '民航商业与机场交通',
+        desc: '民航工程、航权常旅客与全球交通网络专栏。',
+        order: 1,
+      },
+      {
+        domainId: 'urban_history_fieldwork',
+        title: '城市历史与旅行现场',
+        desc: '城市演化史、人文地理肌理与第一手旅行现场。',
+        order: 2,
+      },
+    ]),
+  ], env);
+  assert.equal(ensured.code, 0, ensured.stderr);
+  const upgraded = ensured.json.ensured.find(e => e.key === 'mobility_aviation_systems');
+  assert.equal(upgraded.collectionId, legacyWinnerId);
+  assert.equal(upgraded.upgradedFromLegacy, true);
+  assert.equal(upgraded.previousTitle, '旧航空专栏');
+  const createdUrban = ensured.json.ensured.find(e => e.key === 'urban_history_fieldwork');
+  assert.equal(createdUrban.created, true);
+  assert.deepEqual(ensured.json.unlistedActions.map(a => a.id), [legacyEmptyId]);
+
+  // 2) Safe delete refuses non-empty legacyRedundantId before migration
+  const refusedDel = await command(['collections', 'delete', '--account', 'alpha', '--collection', legacyRedundantId], env);
+  assert.equal(refusedDel.code, 1);
+  assert.equal(refusedDel.json.refusedNonEmpty.length, 1);
+
+  // 3) Plan-based remove + assign migrates misplaced n2 to urban_history_fieldwork and n3 from legacyRedundantId into mobility_aviation_systems
+  const rem = await command([
+    'collections', 'remove', '--account', 'alpha',
+    '--plan', JSON.stringify([
+      { collection: legacyWinnerId, notes: [n2] },
+      { collection: legacyRedundantId, notes: [n3] },
+    ]),
+  ], env);
+  assert.equal(rem.code, 0, rem.stderr);
+
+  const asg = await command([
+    'collections', 'assign', '--account', 'alpha',
+    '--plan', JSON.stringify([
+      { collection: createdUrban.collectionId, notes: [n2] },
+      { collection: legacyWinnerId, notes: [n3] },
+    ]),
+  ], env);
+  assert.equal(asg.code, 0, asg.stderr);
+
+  // 4) Sort notes inside upgraded collection & safely delete emptied legacyRedundantId
+  const sorted = await command([
+    'collections', 'sort', '--account', 'alpha', '--collection', legacyWinnerId, '--notes', `${n3},${n1}`,
+  ], env);
+  assert.equal(sorted.code, 0, sorted.stderr);
+
+  const cleanDel = await command(['collections', 'delete', '--account', 'alpha', '--collection', legacyRedundantId], env);
+  assert.equal(cleanDel.code, 0, cleanDel.stderr);
+  assert.equal(cleanDel.json.deleted.length, 1);
+
+  const listed = await command(['collections', 'list', '--account', 'alpha', '--with-notes'], env);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.equal(listed.json.totalCollections, 2);
+  const liveAviation = listed.json.collections.find(c => c.id === legacyWinnerId);
+  assert.deepEqual(liveAviation.noteIds, [n3, n1]);
+
+  // 5) Publishing a package with post.json `collection` auto-assigns the newly published note post-verification
+  const pkgDir = path.join(root, 'pkg-with-collection');
+  await fs.mkdir(pkgDir);
+  await fs.writeFile(path.join(pkgDir, 'slide.png'), png);
+  await fs.writeFile(path.join(pkgDir, 'post.json'), JSON.stringify({
+    account: 'alpha',
+    kind: 'publish',
+    title: '樟宜机场转机空间观察',
+    body: '从交通动线看国际航空枢纽设计。',
+    topics: ['民航科普'],
+    collection: '民航商业与机场交通',
+    images: ['slide.png'],
+  }));
+  const ing = await command(['ingest', pkgDir], env);
+  assert.equal(ing.code, 0, ing.stderr);
+  await command(['approve', ing.json.taskId, '--authorization', 'Publish and auto-assign collection'], env);
+  const pub = await command(['run', ing.json.taskId], env);
+  assert.equal(pub.code, 0, pub.stderr);
+  assert.equal(pub.json.state, 'verified');
+  assert.equal(pub.json.collectionAssignment.ok, true);
+  assert.equal(pub.json.collectionAssignment.collectionId, legacyWinnerId);
+});
+
