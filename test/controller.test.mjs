@@ -899,5 +899,28 @@ test('deleted_manuscript_requires_republish (including raw 原内容已删除 & 
   }
 });
 
-
+test('single-session inline edit baseline + observedNote readback and identity TTL cache eliminate redundant readNote/account spawns', async t => {
+  const f = await videoEdit(t, { cover: true });
+  const readLog = path.join(f.root, 'inline-reads.log');
+  const env = {
+    ...f.env,
+    FAKE_READ_LOG: readLog,
+    FAKE_INLINE_SESSION: '1',
+    XHS_OPS_INLINE_EDIT_BASELINE: '1',
+    XHS_OPS_IDENTITY_TTL_SEC: '900',
+  };
+  const res = await command(['run', f.id], env);
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.json.state, 'verified');
+  assert.equal(res.json.verification.checks.videoReplacement, true);
+  assert.equal(res.json.verification.checks.customCover, true);
+  // Zero separate steward-read-note subprocess spawns occurred!
+  await assert.rejects(() => fs.stat(readLog));
+  // Baseline note was durably captured from selected progress event
+  const shown = (await command(['show', f.id], env)).json;
+  assert.equal(shown.task.baseline_note.noteId, f.noteId);
+  // Identity cache file exists with 0o600 permissions
+  const idCacheSt = await fs.stat(path.join(env.XHS_OPS_HOME, 'identity-cache.json'));
+  assert.equal(idCacheSt.mode & 0o777, 0o600);
+});
 

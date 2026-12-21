@@ -1265,3 +1265,91 @@ test('submitEdit catches transient API/Shadow-DOM 原内容已删除 errors with
   };
   assert.equal(await submitEdit(proseSafePage), '_onPublish');
 });
+
+test('live-CDP replaceImages uploads 6 slides in a single multi-file DataTransfer batch and fast-trims originals via direct DOM .close-btn.click()', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-batch-cdp-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const newFiles = [];
+  for (let i = 1; i <= 6; i += 1) {
+    const fp = path.join(dir, `0${i}.png`);
+    await fs.writeFile(fp, `slide-payload-${i}`);
+    newFiles.push(fp);
+  }
+  const items = Array.from({ length: 10 }, (_, i) => `old-${i + 1}`);
+  let dataTransferEvents = 0;
+  let hoverCalls = 0;
+  let batchFilesPushed = [];
+  let parts = [];
+  const livePage = {
+    cdp: async () => ({}),
+    wait: async () => {},
+    hover: async () => { hoverCalls += 1; },
+    click: async () => {},
+    evaluate: async (source) => {
+      if (source === "document.querySelectorAll('.img-container').length") return items.length;
+      if (source.startsWith('(sel => Boolean(document.querySelector(sel)))(')) return true;
+      if (source.includes("const btn = document.querySelector('.img-container .close-btn')")) {
+        items.shift();
+        return items.length;
+      }
+      if (source.includes('window.__opencliXhsBatchFiles = []')) {
+        batchFilesPushed = [];
+        parts = [];
+        return true;
+      }
+      if (source === 'window.__opencliXhsUploadParts = []; true') {
+        parts = [];
+        return true;
+      }
+      if (source.includes('window.__opencliXhsUploadParts.push')) {
+        const m = source.match(/\("([^"]+)"\)$/);
+        const buf = Buffer.from(m[1], 'base64');
+        parts.push(buf);
+        return buf.length;
+      }
+      if (source.includes('window.__opencliXhsBatchFiles.push')) {
+        const size = parts.reduce((a, b) => a + b.length, 0);
+        batchFilesPushed.push(size);
+        parts = [];
+        return { ok: true, bytes: size };
+      }
+      if (source.includes('const files = window.__opencliXhsBatchFiles')) {
+        dataTransferEvents += 1;
+        const sumBytes = batchFilesPushed.reduce((a, b) => a + b, 0);
+        for (let k = 0; k < batchFilesPushed.length; k += 1) {
+          items.push(`new-${k + 1}`);
+        }
+        const count = batchFilesPushed.length;
+        batchFilesPushed = [];
+        return { ok: true, count, bytes: sumBytes };
+      }
+      if (source.includes('delete window.__opencliXhsBatchFiles')) return true;
+      throw new Error(`Unexpected evaluate in live-CDP batch test: ${source}`);
+    },
+  };
+  await replaceImages(livePage, newFiles);
+  assert.equal(dataTransferEvents, 1, 'Expected all 6 slides to attach in a single DataTransfer event');
+  assert.equal(hoverCalls, 0, 'Expected direct Vue DOM .close-btn.click() fast path with zero slow CDP hovers');
+  assert.equal(items.length, 6);
+  assert.ok(items.every(x => x.startsWith('new-')));
+});
+
+test('replaceVideo invokes onUploadStarted immediately after attachment so copy/topics fill while MP4 uploads', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-video-overlap-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const video = path.join(dir, 'clip.mp4');
+  await fs.writeFile(video, 'synthetic video');
+  const editor = videoEditor();
+  const order = [];
+  const origSetFile = editor.page.setFileInput.bind(editor.page);
+  editor.page.setFileInput = async (...args) => {
+    order.push('video_attached');
+    return origSetFile(...args);
+  };
+  const evidence = await replaceVideo(editor.page, video, 60_000, {
+    onUploadStarted: async () => { order.push('copy_filled_during_upload'); },
+  });
+  assert.deepEqual(order, ['video_attached', 'copy_filled_during_upload']);
+  assert.equal(evidence.prepared.src, 'blob:prepared-video');
+});
+

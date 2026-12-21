@@ -240,14 +240,88 @@ export function editArgs(task, { prepareOnly = false, keepTab = false, window, u
 
 export function rowOf(value) { return Array.isArray(value) ? value[0] : value; }
 
-export async function verifiedIdentity(account, { window } = {}) {
+const IDENTITY_MEM_CACHE = new Map();
+
+function identityCachePath() {
+  const root = process.env.XHS_OPS_HOME;
+  return root ? `${root}/identity-cache.json` : null;
+}
+
+function identityTtlMs() {
+  const raw = process.env.XHS_OPS_IDENTITY_TTL_SEC;
+  if (raw != null && String(raw).trim() !== '') {
+    const sec = Number(raw);
+    return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
+  }
+  if (process.env.XHS_OPS_OPENCLI_BIN) return 0;
+  return 15 * 60 * 1000;
+}
+
+export async function invalidateVerifiedIdentity(profile) {
+  if (!profile) IDENTITY_MEM_CACHE.clear();
+  else {
+    for (const key of [...IDENTITY_MEM_CACHE.keys()]) {
+      if (key.startsWith(`${profile}:`)) IDENTITY_MEM_CACHE.delete(key);
+    }
+  }
+  const cacheFile = identityCachePath();
+  if (!cacheFile) return;
+  try {
+    const fsMod = await import('node:fs/promises');
+    const raw = JSON.parse(await fsMod.readFile(cacheFile, 'utf8'));
+    if (!profile) await fsMod.unlink(cacheFile).catch(() => {});
+    else if (raw && typeof raw === 'object') {
+      for (const key of Object.keys(raw)) {
+        if (key.startsWith(`${profile}:`)) delete raw[key];
+      }
+      await fsMod.writeFile(cacheFile, `${JSON.stringify(raw)}\n`, { mode: 0o600 });
+    }
+  } catch {}
+}
+
+export async function verifiedIdentity(account, { window, forceRefresh = false } = {}) {
+  const ttlMs = forceRefresh ? 0 : identityTtlMs();
+  const cacheKey = `${account.profile}:${account.userId}`;
+  const nowMs = Date.now();
+  if (ttlMs > 0) {
+    const memHit = IDENTITY_MEM_CACHE.get(cacheKey);
+    if (memHit && (nowMs - memHit.verifiedAtMs) < ttlMs) return memHit.identity;
+    const cacheFile = identityCachePath();
+    if (cacheFile) {
+      try {
+        const fsMod = await import('node:fs/promises');
+        const disk = JSON.parse(await fsMod.readFile(cacheFile, 'utf8'));
+        const rec = disk?.[cacheKey];
+        if (rec?.identity?.userId === account.userId && (nowMs - Number(rec.verifiedAtMs || 0)) < ttlMs) {
+          IDENTITY_MEM_CACHE.set(cacheKey, rec);
+          return rec.identity;
+        }
+      } catch {}
+    }
+  }
   const response = await readAccount(account.profile, { window });
   const identity = rowOf(response.json);
   if (response.exitCode !== 0 || identity?.logged_in !== true) {
+    await invalidateVerifiedIdentity(account.profile);
     throw new Error(response.stderr.trim() || 'Xiaohongshu login required');
   }
   if (!identity.userId || String(identity.userId) !== account.userId) {
+    await invalidateVerifiedIdentity(account.profile);
     throw new Error(`Account identity mismatch: expected ${account.userId}, observed ${identity?.userId ?? 'unavailable'}`);
+  }
+  if (ttlMs > 0) {
+    const entry = { identity, verifiedAtMs: nowMs };
+    IDENTITY_MEM_CACHE.set(cacheKey, entry);
+    const cacheFile = identityCachePath();
+    if (cacheFile) {
+      try {
+        const fsMod = await import('node:fs/promises');
+        let disk = {};
+        try { disk = JSON.parse(await fsMod.readFile(cacheFile, 'utf8')) || {}; } catch {}
+        disk[cacheKey] = entry;
+        await fsMod.writeFile(cacheFile, `${JSON.stringify(disk)}\n`, { mode: 0o600 });
+      } catch {}
+    }
   }
   return identity;
 }

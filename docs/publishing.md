@@ -244,3 +244,13 @@ On macOS, `loginwindow` screen lock (`CGSSessionScreenIsLocked`) or window occlu
 
 Starting in `0.2.18`, the packaged Xiaohongshu adapter (`lockfree.mjs`) automatically normalizes occluded visibility state, installs a 24 ms self-healing `requestAnimationFrame` watchdog, zeroes modal transition durations while natively occluded, and pumps real compositor `BeginMainFrame` cycles through a minimal `32x32` `Page.captureScreenshot` CDP clip. Keep the host awake with `caffeinate -dimsu`, run write and readback commands with `XHS_OPS_WINDOW=foreground`, and do not restart Chrome while the macOS Keychain is locked.
 
+## High-throughput single-session editing and multi-account pipelining
+
+Starting in `0.4.0`, Steward eliminates redundant subprocess spawns and page reloads during live operations while preserving full readback verification:
+
+- **Single-session edit baseline and readback**: Live `edit-note` runs validate media compatibility on first editor load, stream `baselineNote` over progress before mutating any field, and pass the final in-tab `observedNote` directly into `completeReadback`, avoiding separate pre-edit and post-edit `steward-read-note` page loads. Verified account identity is cached in `identity-cache.json` (`0o600`, default TTL `900` seconds via `XHS_OPS_IDENTITY_TTL_SEC`) and cleared automatically on login expiry.
+- **Overlapped video upload and copy preparation**: On live CDP sessions, `steward-publish` and `edit-note` fill title, body, native topics, and declarations concurrently while replacement or premiere MP4 files upload and transcode in the background.
+- **Multi-file batch carousel replacement**: Image-carousel edits transfer files in `512 KiB` chunks and attach replacement slides in a single multi-file `DataTransfer` batch (splitting into an anchor upload plus batch upload only when `existing + replacement > 18`), removing leading old tiles directly through Vue `.close-btn.click()` micro-steps.
+- **Per-account isolated browser parallelism**: Multiple accounts bound to separate Chrome `--user-data-dir` profiles and OpenCLI Bridge contexts can execute uploads, transcoding, and edits concurrently under per-account write leases while maintaining a safe `45–55 s` per-account submission cadence.
+
+

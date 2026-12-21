@@ -154,13 +154,18 @@ else if (['steward-publish','edit-note'].includes(command)) {
     if (process.env.FAKE_MODE !== 'keep-cover') row.cover = { url: selected };
     save();
   }
+  if (process.env.FAKE_INLINE_SESSION === '1' && command === 'edit-note') {
+    progress('selected', { kind: 'edit', noteId: id, baselineNote: previous });
+  }
   if (['unknown','unknown-cover','keep-cover'].includes(process.env.FAKE_MODE)) { process.stderr.write('Connection lost after submission\n'); process.exitCode = 1; }
-  else output([{ status: 'submitted', noteId: id, cover: args.includes('--cover') ? {
-    confirmationClicked: true,
-    identityVerifiedAfterSave: true,
-    previousSource: previous?.cover?.url,
-    preCoverSource,
-    source: row.cover?.url,
-  } : null }]);
+  else output([{ status: 'submitted', noteId: id,
+    ...(process.env.FAKE_INLINE_SESSION === '1' && command === 'edit-note' ? { observedNote: row } : {}),
+    cover: args.includes('--cover') ? {
+      confirmationClicked: true,
+      identityVerifiedAfterSave: true,
+      previousSource: previous?.cover?.url,
+      preCoverSource,
+      source: row.cover?.url,
+    } : null }]);
 } else if (args[0] === 'doctor') output({ ok: true });
 else { process.stderr.write(`Unexpected fixture command: ${command}\n`); process.exitCode = 1; }

@@ -2,11 +2,35 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { applyCover } from './cover-editor.mjs';
-import { applyDeclarations, validateDeclarations } from './declarations.mjs';
+import { applyDeclarations, readDeclarations, validateDeclarations } from './declarations.mjs';
 import { emitProgress } from '../../../src/lib/progress.mjs';
 import { videoSourceChanged, videoSourceIdentity } from '../../../src/lib/media.mjs';
 import { validateNoteId, validateTitle, validateBody, validateTopics, validateImages, validateVideo, openEditor, readEditor, fillTitle, fillBody, replaceTopics, replaceImages, replaceVideo, normalizeForComparison, sameTopics, submitEdit, editUrl, waitFor } from './editor-helpers.mjs';
 import { withOwnedTabCleanup } from './owned-tab.mjs';
+
+async function safeReadDeclarations(page, hasRequestedDeclarations) {
+  if (!hasRequestedDeclarations && typeof page.cdp !== 'function') {
+    return { values: {}, capabilities: {}, verification: 'saved-composer-controls' };
+  }
+  try {
+    return await readDeclarations(page);
+  } catch {
+    return { values: {}, capabilities: {}, verification: 'saved-composer-controls' };
+  }
+}
+
+function toReadbackNoteSnapshot(noteId, row, declarations) {
+  return {
+    noteId,
+    ...row,
+    declarations,
+    mediaType: row.mediaType,
+    verification: {
+      title: true, body: true, nativeTopics: true, imageCount: true,
+      imageOrder: 'urls-only', videoBytes: false, coverIdentity: false,
+    },
+  };
+}
 
 async function updateBodyAndTopics(page, current, content, topics) {
   if (normalizeForComparison(current.body) === normalizeForComparison(content)
@@ -44,7 +68,7 @@ cli({
     { name: 'cover-timeout', type: 'int', default: 120, help: 'Custom cover preview timeout in seconds' },
     { name: 'dry-run', type: 'bool', default: false, help: 'Open and read the note without changing or submitting it' },
   ],
-  columns: ['status', 'noteId', 'title', 'body', 'topicNodes', 'topics', 'resolvedTopics', 'images', 'mediaType', 'videoPresent', 'video', 'cover', 'replacement', 'declarations', 'readback', 'submitted', 'snapshot', 'recovery'],
+  columns: ['status', 'noteId', 'title', 'body', 'topicNodes', 'topics', 'resolvedTopics', 'images', 'mediaType', 'videoPresent', 'video', 'cover', 'replacement', 'declarations', 'observedNote', 'readback', 'submitted', 'snapshot', 'recovery'],
   func: withOwnedTabCleanup(async (page, kwargs) => {
     const noteId = validateNoteId(kwargs['note-id']);
     const title = kwargs['dry-run'] ? String(kwargs.title ?? '').trim() : validateTitle(kwargs.title);
@@ -54,6 +78,7 @@ cli({
     const video = validateVideo(kwargs.video);
     const cover = kwargs.cover ? validateImages(kwargs.cover) : [];
     const desiredDeclarations = validateDeclarations(kwargs);
+    const hasRequestedDeclarations = Object.keys(desiredDeclarations).length > 0;
     const prepareOnly = kwargs['prepare-only'] === true || kwargs['prepare-only'] === 'true';
     if (cover.length > 1) throw new CommandExecutionError('Choose at most one custom cover');
     if (video && images.length) throw new CommandExecutionError('Choose replacement video or images, not both');
@@ -69,12 +94,27 @@ cli({
 
     const editsVideo = Boolean(video) || cover.length > 0;
     await openEditor(page, noteId, editsVideo ? 'video' : 'normal');
-    emitProgress('selected', { kind: 'edit', noteId });
-    const before = await readEditor(page);
+    let before = await readEditor(page);
     if (!before) throw new CommandExecutionError('The note editor loaded but its fields could not be read');
+    if ((editsVideo || before.videoPresent) && before.mediaType === 'video' && !before.video?.src) {
+      await waitFor(page, async () => {
+        before = await readEditor(page);
+        return before?.videoPresent && Boolean(before.video?.src);
+      }, 15_000, 350, 'initial saved video source');
+    }
+    if (images.length && before.mediaType === 'video') {
+      throw new CommandExecutionError('Video notes cannot replace media with images');
+    }
     if (editsVideo && before.mediaType !== 'video') {
       throw new CommandExecutionError('Video replacement and custom covers require an existing video note');
     }
+    const savedVideoSource = videoSourceIdentity(before.video?.src);
+    if (cover.length && !video && !savedVideoSource) {
+      throw new CommandExecutionError('The saved video source must be readable before changing its cover');
+    }
+    const beforeDeclarations = await safeReadDeclarations(page, hasRequestedDeclarations);
+    const baselineNote = toReadbackNoteSnapshot(noteId, before, beforeDeclarations);
+    emitProgress('selected', { kind: 'edit', noteId, baselineNote });
 
     if (kwargs['dry-run']) {
       return [{
@@ -87,13 +127,28 @@ cli({
         images: String(before.imageCount),
         mediaType: before.mediaType, videoPresent: before.videoPresent,
         video: before.video, cover: before.cover,
+        observedNote: baselineNote,
         readback: 'unchanged',
       }];
     }
 
-    const replacement = video ? await replaceVideo(page, video, timeoutSeconds * 1000) : null;
+    let copyFilledDuringVideoUpload = false;
+    let activeTopics = topics;
+    let declarations = null;
+    const fillCopyFieldsOnce = async () => {
+      if (before.title !== title) await fillTitle(page, title);
+      activeTopics = await updateBodyAndTopics(page, before, content, topics);
+      declarations = await applyDeclarations(page, desiredDeclarations);
+      copyFilledDuringVideoUpload = true;
+    };
+
+    const replacement = video
+      ? await replaceVideo(page, video, timeoutSeconds * 1000, {
+          beforeSnapshot: before,
+          onUploadStarted: typeof page.cdp === 'function' ? fillCopyFieldsOnce : null,
+        })
+      : null;
     let coverSelection = null;
-    const savedVideoSource = videoSourceIdentity(before.video?.src);
     const applyCoverForEdit = async () => {
       try {
         return await applyCover(page, cover[0], { previewTimeoutMs: coverTimeoutSeconds * 1000, verifyPreview: true });
@@ -104,7 +159,6 @@ cli({
       }
     };
     if (cover.length && !video) {
-      if (!savedVideoSource) throw new CommandExecutionError('The saved video source must be readable before changing its cover');
       const preCoverSource = videoSourceIdentity(before.cover?.url) ? before.cover.url : null;
       if (!preCoverSource) {
         throw new CommandExecutionError(
@@ -117,17 +171,23 @@ cli({
         preCoverSource,
       };
     }
-    if (before.title !== title) await fillTitle(page, title);
-    let activeTopics = await updateBodyAndTopics(page, before, content, topics);
-    await replaceImages(page, images);
-    const declarations = await applyDeclarations(page, desiredDeclarations);
+    if (!copyFilledDuringVideoUpload) {
+      if (before.title !== title) await fillTitle(page, title);
+      activeTopics = await updateBodyAndTopics(page, before, content, topics);
+      await replaceImages(page, images);
+      declarations = await applyDeclarations(page, desiredDeclarations);
+    } else {
+      await replaceImages(page, images);
+    }
 
     let prepared = await readEditor(page);
-    if (video && prepared && (normalizeForComparison(prepared.body) !== normalizeForComparison(content)
+    if (video && prepared && (prepared.title !== title
+      || normalizeForComparison(prepared.body) !== normalizeForComparison(content)
       || !sameTopics(prepared.topics, activeTopics))) {
+      if (prepared.title !== title) await fillTitle(page, title);
       await fillBody(page, content);
       activeTopics = await replaceTopics(page, topics);
-      await page.wait({ time: 0.4 });
+      await page.wait({ time: typeof page.cdp === 'function' ? 0.25 : 0.4 });
       prepared = await readEditor(page);
     }
     if (!prepared) throw new CommandExecutionError('Could not verify the edited fields before submission');
@@ -250,6 +310,9 @@ cli({
       );
     }
 
+    const afterDeclarations = await safeReadDeclarations(page, hasRequestedDeclarations);
+    const observedNote = toReadbackNoteSnapshot(noteId, after, afterDeclarations);
+
     return [{
       status: 'updated',
       noteId,
@@ -265,6 +328,7 @@ cli({
         identityVerifiedAfterSave: Boolean(savedCoverSource && savedCoverSource === videoSourceIdentity(coverSelection.source)),
         bytesCompared: false } : null,
       declarations,
+      observedNote,
       replacement: replacement ? { ...replacement, after: after.video,
         savedSourceChanged: videoSourceChanged(before.video?.src, after.video?.src), bytesCompared: false } : null,
       stages,

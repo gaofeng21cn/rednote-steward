@@ -507,7 +507,30 @@ async function replaceTopics(page, topics) {
 const MAX_CAROUSEL_IMAGES = 18;
 
 async function removeLeadingImageTiles(page, removeCount, startCount) {
+  const liveBrowser = typeof page.cdp === 'function';
   let expected = startCount;
+  if (liveBrowser && removeCount > 0) {
+    // Fast path on live Chrome: invoke Vue's `.close-btn.click()` directly in tight micro-steps
+    // to bypass slow CDP coordinate scroll/hover misses across multi-row carousels.
+    for (let guard = 0; guard < removeCount; guard += 1) {
+      expected -= 1;
+      let observed = Number(await page.evaluate(`(() => {
+        const btn = document.querySelector('.img-container .close-btn');
+        if (btn) btn.click();
+        return document.querySelectorAll('.img-container').length;
+      })()`));
+      if (observed > expected) {
+        await page.wait({ time: 0.12 });
+        observed = Number(await page.evaluate(`document.querySelectorAll('.img-container').length`));
+      }
+      if (observed > expected) {
+        await page.hover('.img-container', { nth: 0, firstOnMulti: true });
+        await page.click('.img-container .close-btn', { nth: 0, firstOnMulti: true });
+        await page.wait({ time: 0.2 });
+      }
+    }
+    return;
+  }
   for (let guard = 0; guard < removeCount; guard += 1) {
     expected -= 1;
     await page.hover('.img-container', { nth: 0, firstOnMulti: true });
@@ -515,9 +538,6 @@ async function removeLeadingImageTiles(page, removeCount, startCount) {
     await page.wait({ time: 0.4 });
     let observed = Number(await page.evaluate(`document.querySelectorAll('.img-container').length`));
     if (observed > expected) {
-      // Multi-row (10..18-image) carousels can scroll `.img-container[0]` under
-      // Xiaohongshu's fixed header or lose CSS `:hover` on `.close-btn.hoverShow`
-      // during CDP scrollIntoViewIfNeeded. Invoke Vue's `.close-btn.click()` directly.
       for (let attempt = 0; attempt < 3 && observed > expected; attempt += 1) {
         await page.evaluate(`(() => {
           const btn = document.querySelector('.img-container .close-btn');
@@ -612,96 +632,197 @@ async function replaceImages(page, images) {
     }
   }
 
-  for (const [index, filePath] of images.entries()) {
-    emitProgress('uploading', { mediaType: 'image', index: index + 1, total: images.length });
-    const bytes = fs.readFileSync(filePath);
-    const encoded = {
-      name: path.basename(filePath),
-      mimeType: IMAGE_MIME_TYPES[path.extname(filePath).toLowerCase()],
-    };
-    // Browser Bridge can close its connection on multi-megabyte evaluate
-    // requests. Transfer bounded chunks and reconstruct the exact file bytes
-    // in this tab before dispatching the same native FileList event.
-    await page.evaluate('window.__opencliXhsUploadParts = []; true');
-    const chunkSize = 192 * 1024;
-    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-      const chunk = bytes.subarray(offset, offset + chunkSize);
-      const received = await page.evaluate(
-        `(encoded => {
-          const binary = atob(encoded);
-          const part = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i += 1) part[i] = binary.charCodeAt(i);
-          window.__opencliXhsUploadParts.push(part);
-          return part.byteLength;
-        })(${JSON.stringify(chunk.toString('base64'))})`,
-      );
-      if (Number(received) !== chunk.length) {
-        throw new CommandExecutionError(`Incomplete image transfer: ${encoded.name}`);
+  const liveBrowser = typeof page.cdp === 'function';
+  if (liveBrowser) {
+    // Fast multi-file batch DataTransfer path: upload all slides concurrently to XHS CDN
+    // while respecting the 18-image editor ceiling.
+    const attachImageBatch = async (batchFiles, startIndex, expectedTotalAfter) => {
+      emitProgress('uploading', { mediaType: 'image', index: startIndex + 1, batchCount: batchFiles.length, total: images.length });
+      await page.evaluate('window.__opencliXhsBatchFiles = []; window.__opencliXhsUploadParts = []; true');
+      const chunkSize = 512 * 1024;
+      let totalBatchBytes = 0;
+      try {
+        for (const fp of batchFiles) {
+          const bytes = fs.readFileSync(fp);
+          totalBatchBytes += bytes.length;
+          const meta = {
+            name: path.basename(fp),
+            mimeType: IMAGE_MIME_TYPES[path.extname(fp).toLowerCase()] || 'image/png',
+          };
+          await page.evaluate('window.__opencliXhsUploadParts = []; true');
+          for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+            const chunk = bytes.subarray(offset, offset + chunkSize);
+            const received = await page.evaluate(
+              `(encoded => {
+                const binary = atob(encoded);
+                const part = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i += 1) part[i] = binary.charCodeAt(i);
+                window.__opencliXhsUploadParts.push(part);
+                return part.byteLength;
+              })(${JSON.stringify(chunk.toString('base64'))})`,
+            );
+            if (Number(received) !== chunk.length) {
+              throw new CommandExecutionError(`Incomplete image transfer: ${meta.name}`);
+            }
+          }
+          const pushed = await page.evaluate(
+            `(meta => {
+              const parts = window.__opencliXhsUploadParts;
+              if (!Array.isArray(parts)) return { ok: false };
+              const file = new File(parts, meta.name, { type: meta.mimeType, lastModified: Date.now() });
+              window.__opencliXhsUploadParts = [];
+              window.__opencliXhsBatchFiles.push(file);
+              return { ok: true, bytes: file.size };
+            })(${JSON.stringify(meta)})`,
+          );
+          if (!pushed?.ok || Number(pushed.bytes) !== bytes.length) {
+            throw new CommandExecutionError(`Failed reconstructing image ${meta.name}`);
+          }
+        }
+        const upload = await page.evaluate(
+          `((inputSelector, expectedFiles) => {
+            const input = Array.from(document.querySelectorAll(inputSelector))
+              .find((element) => element.offsetParent !== null) ||
+              document.querySelector(inputSelector);
+            if (!input) return { ok: false, error: 'No image file input found' };
+            const files = window.__opencliXhsBatchFiles;
+            if (!Array.isArray(files) || files.length !== expectedFiles) return { ok: false, error: 'Batch file count mismatch' };
+            const transfer = new DataTransfer();
+            let sumBytes = 0;
+            for (const f of files) { transfer.items.add(f); sumBytes += f.size; }
+            delete window.__opencliXhsBatchFiles;
+            delete window.__opencliXhsUploadParts;
+            Object.defineProperty(input, 'files', { configurable: true, value: transfer.files });
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            return { ok: true, count: transfer.files.length, bytes: sumBytes };
+          })(${JSON.stringify(IMAGE_INPUT_SELECTOR)}, ${JSON.stringify(batchFiles.length)})`,
+        );
+        if (!upload?.ok || upload.count !== batchFiles.length || upload.bytes !== totalBatchBytes) {
+          throw new CommandExecutionError(`Batch image upload failed: ${upload?.error ?? 'unknown error'}`);
+        }
+      } finally {
+        await page.evaluate('delete window.__opencliXhsBatchFiles; delete window.__opencliXhsUploadParts; true').catch(() => {});
       }
-    }
-    const expectedCount = remainingOriginals + index + 1;
-    const upload = await page.evaluate(
-      `((image, inputSelector) => {
-        const input = Array.from(document.querySelectorAll(inputSelector))
-          .find((element) => element.offsetParent !== null) ||
-          document.querySelector(inputSelector);
-        if (!input) return { ok: false, error: 'No image file input found' };
-        const parts = window.__opencliXhsUploadParts;
-        if (!Array.isArray(parts)) return { ok: false, error: 'Missing image chunks' };
-        const transfer = new DataTransfer();
-        const file = new File(parts, image.name, { type: image.mimeType });
-        delete window.__opencliXhsUploadParts;
-        transfer.items.add(file);
-        Object.defineProperty(input, 'files', {
-          configurable: true,
-          value: transfer.files,
-        });
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        return { ok: true, count: transfer.files.length, bytes: file.size };
-      })(${JSON.stringify(encoded)}, ${JSON.stringify(IMAGE_INPUT_SELECTOR)})`,
-    );
-    if (!upload?.ok || upload.count !== 1 || upload.bytes !== bytes.length) {
-      throw new CommandExecutionError(
-        `Image upload did not attach ${path.basename(filePath)}: ${upload?.error ?? 'unknown error'}`,
+      emitProgress('processing', { mediaType: 'image', index: startIndex + batchFiles.length, total: images.length });
+      await waitFor(
+        page,
+        async () => Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) === expectedTotalAfter,
+        60000,
+        250,
+        `Xiaohongshu batch image upload (${batchFiles.length} slides)`,
       );
-    }
-    emitProgress('processing', { mediaType: 'image', index: index + 1, total: images.length });
-    await waitFor(
-      page,
-      async () =>
-        Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) ===
-        expectedCount,
-      45000,
-      1000,
-      `Xiaohongshu image upload ${index + 1}/${images.length}`,
-    );
+    };
 
-    if (index === 0 && remainingOriginals > 0 && remainingOriginals + images.length > MAX_CAROUSEL_IMAGES) {
+    if (remainingOriginals > 0 && remainingOriginals + images.length > MAX_CAROUSEL_IMAGES) {
+      await attachImageBatch([images[0]], 0, remainingOriginals + 1);
       await removeLeadingImageTiles(page, remainingOriginals, remainingOriginals + 1);
       remainingOriginals = 0;
       await waitFor(
         page,
-        async () =>
-          Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) === 1,
-        45000,
-        500,
+        async () => Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) === 1,
+        30000,
+        200,
         'Xiaohongshu post-first-upload anchor trim',
       );
+      if (images.length > 1) {
+        await attachImageBatch(images.slice(1), 1, images.length);
+      }
+    } else {
+      await attachImageBatch(images, 0, remainingOriginals + images.length);
+      if (remainingOriginals > 0) {
+        await removeLeadingImageTiles(page, remainingOriginals, remainingOriginals + images.length);
+      }
     }
-  }
-  await waitFor(
-    page,
-    async () =>
-      Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) ===
-      remainingOriginals + images.length,
-    45000,
-    1000,
-    'Xiaohongshu image upload',
-  );
+  } else {
+    for (const [index, filePath] of images.entries()) {
+      emitProgress('uploading', { mediaType: 'image', index: index + 1, total: images.length });
+      const bytes = fs.readFileSync(filePath);
+      const encoded = {
+        name: path.basename(filePath),
+        mimeType: IMAGE_MIME_TYPES[path.extname(filePath).toLowerCase()],
+      };
+      await page.evaluate('window.__opencliXhsUploadParts = []; true');
+      const chunkSize = 512 * 1024;
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        const chunk = bytes.subarray(offset, offset + chunkSize);
+        const received = await page.evaluate(
+          `(encoded => {
+            const binary = atob(encoded);
+            const part = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) part[i] = binary.charCodeAt(i);
+            window.__opencliXhsUploadParts.push(part);
+            return part.byteLength;
+          })(${JSON.stringify(chunk.toString('base64'))})`,
+        );
+        if (Number(received) !== chunk.length) {
+          throw new CommandExecutionError(`Incomplete image transfer: ${encoded.name}`);
+        }
+      }
+      const expectedCount = remainingOriginals + index + 1;
+      const upload = await page.evaluate(
+        `((image, inputSelector) => {
+          const input = Array.from(document.querySelectorAll(inputSelector))
+            .find((element) => element.offsetParent !== null) ||
+            document.querySelector(inputSelector);
+          if (!input) return { ok: false, error: 'No image file input found' };
+          const parts = window.__opencliXhsUploadParts;
+          if (!Array.isArray(parts)) return { ok: false, error: 'Missing image chunks' };
+          const transfer = new DataTransfer();
+          const file = new File(parts, image.name, { type: image.mimeType });
+          delete window.__opencliXhsUploadParts;
+          transfer.items.add(file);
+          Object.defineProperty(input, 'files', {
+            configurable: true,
+            value: transfer.files,
+          });
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true, count: transfer.files.length, bytes: file.size };
+        })(${JSON.stringify(encoded)}, ${JSON.stringify(IMAGE_INPUT_SELECTOR)})`,
+      );
+      if (!upload?.ok || upload.count !== 1 || upload.bytes !== bytes.length) {
+        throw new CommandExecutionError(
+          `Image upload did not attach ${path.basename(filePath)}: ${upload?.error ?? 'unknown error'}`,
+        );
+      }
+      emitProgress('processing', { mediaType: 'image', index: index + 1, total: images.length });
+      await waitFor(
+        page,
+        async () =>
+          Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) ===
+          expectedCount,
+        45000,
+        1000,
+        `Xiaohongshu image upload ${index + 1}/${images.length}`,
+      );
 
-  if (remainingOriginals > 0) {
-    await removeLeadingImageTiles(page, remainingOriginals, remainingOriginals + images.length);
+      if (index === 0 && remainingOriginals > 0 && remainingOriginals + images.length > MAX_CAROUSEL_IMAGES) {
+        await removeLeadingImageTiles(page, remainingOriginals, remainingOriginals + 1);
+        remainingOriginals = 0;
+        await waitFor(
+          page,
+          async () =>
+            Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) === 1,
+          45000,
+          500,
+          'Xiaohongshu post-first-upload anchor trim',
+        );
+      }
+    }
+    await waitFor(
+      page,
+      async () =>
+        Number(await page.evaluate(`document.querySelectorAll('.img-container').length`)) ===
+        remainingOriginals + images.length,
+      45000,
+      1000,
+      'Xiaohongshu image upload',
+    );
+
+    if (remainingOriginals > 0) {
+      await removeLeadingImageTiles(page, remainingOriginals, remainingOriginals + images.length);
+    }
   }
 
   const remaining = Number(await page.evaluate(`document.querySelectorAll('.img-container').length`));
@@ -913,9 +1034,9 @@ function replacementUploadStateScript(filename = '') {
   })(${JSON.stringify(filename)})`;
 }
 
-async function replaceVideo(page, video, timeoutMs = 600000) {
+async function replaceVideo(page, video, timeoutMs = 600000, { beforeSnapshot = null, onUploadStarted = null } = {}) {
   if (!video) return null;
-  const before = await readEditor(page);
+  const before = beforeSnapshot || await readEditor(page);
   if (!before?.videoPresent) {
     throw new CommandExecutionError('The edit target is not a video note');
   }
@@ -949,7 +1070,7 @@ async function replaceVideo(page, video, timeoutMs = 600000) {
     await page.evaluate('window.__stewardReplaceParts = []; true');
     try {
       const bytes = fs.readFileSync(video);
-      const chunkSize = 192 * 1024;
+      const chunkSize = 512 * 1024;
       for (let offset = 0; offset < bytes.length; offset += chunkSize) {
         const chunk = bytes.subarray(offset, offset + chunkSize);
         const received = await page.evaluate(
@@ -999,11 +1120,15 @@ async function replaceVideo(page, video, timeoutMs = 600000) {
   if (selectedFile?.name !== path.basename(video) || selectedFile?.bytes !== fs.statSync(video).size) {
     throw new CommandExecutionError('The replacement video selection could not be confirmed; inspect the current composer');
   }
-  if (liveBrowser) {
-    await page.wait({ time: 1 });
+  if (typeof onUploadStarted === 'function') {
+    // Overlap title/body/topic filling with the ongoing background MP4 upload & CDN transcode
+    await onUploadStarted();
+  } else if (liveBrowser) {
+    await page.wait({ time: 0.25 });
   }
   const filename = path.basename(video);
   const requiredStreak = liveBrowser ? 2 : 1;
+  const pollIntervalMs = liveBrowser ? 450 : 1000;
   let readyStreak = 0;
   let lastLogged = '';
   await waitFor(
@@ -1033,11 +1158,11 @@ async function replaceVideo(page, video, timeoutMs = 600000) {
       return readyStreak >= requiredStreak;
     },
     timeoutMs,
-    1000,
+    pollIntervalMs,
     'Xiaohongshu video upload and processing',
   );
   if (liveBrowser) {
-    await page.wait({ time: 1 });
+    await page.wait({ time: 0.25 });
   }
   const prepared = await readEditor(page);
   return { selectedFile, before: before.video, prepared: prepared.video };

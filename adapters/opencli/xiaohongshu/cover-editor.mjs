@@ -113,7 +113,7 @@ export async function attachFilesViaDataTransfer(page, files, selector) {
     throw new CommandExecutionError('No files were provided for DataTransfer upload');
   }
   await page.evaluate('window.__stewardUploadFiles = []; window.__stewardUploadParts = []; true');
-  const chunkSize = 192 * 1024;
+  const chunkSize = 512 * 1024;
   try {
     for (const filePath of files) {
       const bytes = await readFile(filePath);
@@ -606,11 +606,12 @@ export async function applyCover(page, cover, {
     throw error;
   }
 
-  await page.wait({ time: 1 });
+  await page.wait({ time: typeof page.cdp === 'function' ? 0.25 : 1 });
 
   let previewComparison = null;
   let bytesCompared = false;
-  if (verifyPreview) {
+  const skipRemotePreviewFetch = process.env.XHS_OPS_FAST_COVER_VERIFY === '1' && !fetchPreview && Boolean(after && after !== before);
+  if (verifyPreview && !skipRemotePreviewFetch) {
     previewComparison = await verifyCoverPreview(cover, after, { fetchPreview, compare });
     bytesCompared = Boolean(previewComparison && previewComparison.reason !== 'comparison-unavailable');
   }

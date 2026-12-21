@@ -7,7 +7,7 @@ import { reviewItem, reviewRevision } from './review.mjs';
 import { stateRoot, privateDirectory, getAccount, listAccounts } from './config.mjs';
 import { openDatabase, transaction, addEvent, rowToTask, claimTask, claimNextTask, taskPause, setTaskPhase, recordWorkerLaunch } from './db.mjs';
 import { inspectPackage, verifyFrozenPackage, normalizeText } from './package.mjs';
-import { publishArgs, editArgs, readInventory, readNote, readMetrics, runOpencli, verifiedIdentity, rowOf } from './opencli.mjs';
+import { publishArgs, editArgs, readInventory, readNote, readMetrics, runOpencli, verifiedIdentity, invalidateVerifiedIdentity, rowOf } from './opencli.mjs';
 import { auditRows, reviewCandidates } from './audit.mjs';
 import { videoSourceChanged, videoSourceIdentity } from './media.mjs';
 import { createCoverEvidence, verifyCoverEvidence } from './cover-evidence.mjs';
@@ -652,12 +652,26 @@ export class Controller {
       this.phase(id, 'preflight');
       await verifyFrozenPackage(task);
       await verifiedIdentity(account, { window });
+      const useInlineEditBaseline = task.kind === 'edit'
+        && process.env.XHS_OPS_INLINE_EDIT_BASELINE !== '0'
+        && (!process.env.XHS_OPS_OPENCLI_BIN || process.env.XHS_OPS_INLINE_EDIT_BASELINE === '1');
       let beforeIds = null, beforeNote = null;
+      const markSubmissionStarted = (resolvedBeforeIds, resolvedBeforeNote) => {
+        if (writeStarted) return;
+        task = { ...task, baseline_ids: resolvedBeforeIds, baseline_note: resolvedBeforeNote };
+        this.withDatabase(db => transaction(db, () => {
+          db.prepare('UPDATE tasks SET baseline_ids_json=?,baseline_note_json=?,write_started_at=?,updated_at=? WHERE id=?')
+            .run(serialize(resolvedBeforeIds), serialize(resolvedBeforeNote), now(), now(), id);
+          addEvent(db, id, 'submission_started', { accountUserId: account.userId, mediaType: task.video || task.cover ? 'video' : 'image' });
+        }));
+        writeStarted = true;
+      };
       if (task.kind === 'publish') {
         const rows = resultData(await readInventory(100, account.profile, { window }), 'Pre-submit inventory');
         if (!Array.isArray(rows)) throw new Error('Pre-submit inventory is not an array');
         beforeIds = rows.map(row => String(row.id));
-      } else {
+        markSubmissionStarted(beforeIds, null);
+      } else if (!useInlineEditBaseline) {
         beforeNote = rowOf(resultData(await readNote(task.source_note_id, account.profile, task.video || task.cover ? 'video' : 'normal', { window }), 'Pre-edit note'));
         if (beforeNote?.noteId !== task.source_note_id) throw new Error('Pre-edit note ID mismatch');
         if (task.images.length && beforeNote.mediaType === 'video') throw new Error('Video notes cannot replace media with images');
@@ -665,22 +679,33 @@ export class Controller {
         if (task.cover && !task.video && !videoSourceIdentity(beforeNote.video?.src)) {
           throw new Error('The saved video source must be readable before changing its cover');
         }
+        markSubmissionStarted(null, beforeNote);
       }
-      task = { ...task, baseline_ids: beforeIds, baseline_note: beforeNote };
-      this.withDatabase(db => transaction(db, () => {
-        db.prepare('UPDATE tasks SET baseline_ids_json=?,baseline_note_json=?,write_started_at=?,updated_at=? WHERE id=?')
-          .run(serialize(beforeIds), serialize(beforeNote), now(), now(), id);
-        addEvent(db, id, 'submission_started', { accountUserId: account.userId, mediaType: task.video || task.cover ? 'video' : 'image' });
-      }));
-      writeStarted = true;
-      this.phase(id, 'adapter_started', { prepareOnly });
+      this.phase(id, 'adapter_started', { prepareOnly, ...(useInlineEditBaseline ? { inlineEditBaseline: true } : {}) });
       const args = task.kind === 'edit'
         ? editArgs(task, { prepareOnly, keepTab: prepareOnly, window, coverTimeout })
         : publishArgs(task, { prepareOnly, keepTab: prepareOnly, window, coverTimeout });
       const response = await runOpencli(args, { profile: account.profile, timeoutMs: task.video || task.cover ? 1_200_000 : 300_000,
         onSpawn: pid => this.withDatabase(db => db.prepare('UPDATE tasks SET adapter_pid=? WHERE id=?').run(pid, id)),
         onProgress: event => {
-          if (event?.phase) this.phase(id, event.phase, { ...event.detail, attemptId: task.attempt_id });
+          if (useInlineEditBaseline) {
+            if (event?.phase === 'selected' && event?.detail?.baselineNote?.noteId === task.source_note_id && !beforeNote) {
+              beforeNote = event.detail.baselineNote;
+              if (!writeStarted) {
+                markSubmissionStarted(null, beforeNote);
+              } else {
+                task = { ...task, baseline_note: beforeNote };
+                this.withDatabase(db => db.prepare('UPDATE tasks SET baseline_note_json=?,updated_at=? WHERE id=?')
+                  .run(serialize(beforeNote), now(), id));
+              }
+            } else if (!writeStarted && ['uploading', 'processing', 'prepared', 'submit_attempted'].includes(event?.phase)) {
+              markSubmissionStarted(null, beforeNote);
+            }
+          }
+          if (event?.phase) {
+            const { baselineNote: _omitBaseline, ...leanDetail } = event.detail || {};
+            this.phase(id, event.phase, { ...leanDetail, attemptId: task.attempt_id });
+          }
         },
       });
       lastResponse = response;
@@ -700,11 +725,16 @@ export class Controller {
           recovery: 'Inspect the existing composer before continuing; uploaded media reuse is not assumed.' };
       }
       this.phase(id, 'platform_accepted', { receipt });
-      await verifiedIdentity(account, { window });
+      if (process.env.XHS_OPS_OPENCLI_BIN) await verifiedIdentity(account, { window });
       const noteId = task.kind === 'edit' ? task.source_note_id : await this.findPublished(task, publication, 3, { window });
       if (!noteId) throw new Error('Submission returned but no unique platform note was located');
       publication = stagedPublication(task, this.show(id).events, publication);
-      return { ...await this.completeReadback(task, noteId, publication, { window }), receipt };
+      const inlineObservedNote = task.kind === 'edit'
+        && publication?.observedNote?.noteId === noteId
+        && publication.observedNote?.verification?.title === true
+        ? publication.observedNote
+        : null;
+      return { ...await this.completeReadback(task, noteId, publication, { observedNote: inlineObservedNote, window }), receipt };
     } catch (error) {
       if (!writeStarted && ['state_owner_conflict','account_write_unresolved'].includes(error.code)) {
         this.withDatabase(db => transaction(db, () => {
@@ -716,6 +746,9 @@ export class Controller {
         return { ok: false, taskId: id, state: 'queued', deferred: true, error: error.message, errorCode: error.code };
       }
       const breakpoint = classifyExecutionBreakpoint(error, lastResponse);
+      if (breakpoint?.kind === 'auth_required' || /auth_required|login required/i.test(String(error?.code || error?.message || ''))) {
+        await invalidateVerifiedIdentity(task.browser_profile);
+      }
       const errSignal = [
         error?.code || '',
         error?.message || '',

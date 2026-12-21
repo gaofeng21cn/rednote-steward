@@ -160,7 +160,7 @@ async function waitForMedia(page, input) {
       return !last?.pending && (input.video
         ? Boolean(last?.videoPresent || last?.composerReady)
         : last?.imageCount === input.images.length);
-    }, input.timeoutMs, 1000, 'media upload and processing');
+    }, input.timeoutMs, typeof page.cdp === 'function' ? 450 : 1000, 'media upload and processing');
   } catch (error) {
     if (input.video && last?.pending === false && !last.videoPresent) {
       try {
@@ -243,28 +243,55 @@ export async function publishNote(page, kwargs) {
     await attachFiles(page, input.video ? [input.video] : input.images, selector);
   }
   emitProgress('processing');
-  const media = await waitForMedia(page, input);
-
-  // Fill copy/topics/declarations before applying custom cover so late React/Vue
-  // composer hydration or video-frame extraction finishes before cover binding.
-  await fillTitle(page, input.title);
-  await fillBody(page, input.body);
-  await page.wait({ time: 0.4 });
+  const liveBrowser = typeof page.cdp === 'function';
   let activeTopics = input.topics;
-  try {
-    activeTopics = await replaceTopics(page, input.topics);
-  } catch (error) {
+  let declarations = null;
+  const fillPublishCopyFields = async () => {
+    await fillTitle(page, input.title);
     await fillBody(page, input.body);
-    if (!String(error.message).includes('Visible suggestions: none')) throw error;
-    await page.wait({ time: 0.5 });
+    await page.wait({ time: liveBrowser ? 0.2 : 0.4 });
     try {
       activeTopics = await replaceTopics(page, input.topics);
-    } catch (retryError) {
+    } catch (error) {
       await fillBody(page, input.body);
-      throw retryError;
+      if (!String(error.message).includes('Visible suggestions: none')) throw error;
+      await page.wait({ time: 0.5 });
+      try {
+        activeTopics = await replaceTopics(page, input.topics);
+      } catch (retryError) {
+        await fillBody(page, input.body);
+        throw retryError;
+      }
     }
+    declarations = await applyDeclarations(page, input.declarations);
+  };
+
+  let media;
+  if (input.video && liveBrowser) {
+    // Overlap title/body/topic filling with ongoing background video upload & CDN transcoding
+    let copyOverlapped = false;
+    try {
+      await waitForEditor(page);
+      await fillPublishCopyFields();
+      copyOverlapped = true;
+    } catch {
+      copyOverlapped = false;
+    }
+    media = await waitForMedia(page, input);
+    if (!copyOverlapped) {
+      await fillPublishCopyFields();
+    } else {
+      const postUploadSnap = await readEditor(page);
+      if (!postUploadSnap || postUploadSnap.title !== input.title
+        || normalizeForComparison(postUploadSnap.body) !== normalizeForComparison(input.body)
+        || !sameTopics(postUploadSnap.topics, activeTopics)) {
+        await fillPublishCopyFields();
+      }
+    }
+  } else {
+    media = await waitForMedia(page, input);
+    await fillPublishCopyFields();
   }
-  const declarations = await applyDeclarations(page, input.declarations);
   let cover = input.cover ? await applyCustomCoverWithRetry(page, input.cover, input.coverTimeoutMs) : null;
 
   let prepared = await readEditor(page);
@@ -292,7 +319,7 @@ export async function publishNote(page, kwargs) {
       document.activeElement.blur();
     }
   }`);
-  await page.wait({ time: 1 });
+  await page.wait({ time: liveBrowser ? 0.35 : 1 });
 
   if (input.cover && cover) {
     const liveSource = await readCoverPreviewSource(page);
