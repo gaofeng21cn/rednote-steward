@@ -18,6 +18,7 @@ import { assertPackageCompliance, normalizeComplianceProfile, preflightPackageCo
 import { assignBoardNotes, ensureBoards, listBoardNotes, listBoards, reorderBoards } from './boards.mjs';
 import { assignCollectionNotes, deleteCollections, ensureCollections, listCollectionNotes, listCollections, removeCollectionNotes, sortCollectionNotes } from './collections.mjs';
 import { auditCommentMentions, replyComments, verifyCommentThreads } from './comments.mjs';
+import { showProfile, updateProfile } from './profile.mjs';
 import { autoBindAccounts, ensureBrowserProfiles } from './browser-profiles.mjs';
 import { importInventory, catalogNotes, updateCatalogNote, consolidateCatalogNotes, catalogReceipts, upsertSeries, seriesOverview,
   inspectionCandidates, getAccountPolicy, setAccountPolicy, getInspectionCursor, setInspectionCursor } from './catalog.mjs';
@@ -1287,6 +1288,8 @@ export class Controller {
   commentsMentions(alias, options = {}) { return auditCommentMentions(alias, { ...options, home: this.root }); }
   commentsVerify(alias, options = {}) { return verifyCommentThreads(alias, { ...options, home: this.root }); }
   commentsReply(alias, options = {}) { return replyComments(alias, { ...options, home: this.root }); }
+  profileShow(alias, options = {}) { return showProfile(alias, { ...options, home: this.root }); }
+  profileUpdate(alias, options = {}) { return updateProfile(alias, { ...options, home: this.root }); }
   browserEnsure(options = {}) { return ensureBrowserProfiles(options); }
   accountAutoBind(options = {}) { return autoBindAccounts(options); }
   async executeParallel({

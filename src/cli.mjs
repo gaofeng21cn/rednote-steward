@@ -103,6 +103,7 @@ Usage:
   xhs-ops run-batch BATCH_ID [--account ALIAS] [--limit N] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
   xhs-ops boards list|notes|ensure|assign|reorder --account ALIAS [--board ID_OR_TITLE] [--title TEXT] [--specs JSON] [--notes ID,...] [--order ID,...]
   xhs-ops collections list|notes|ensure|assign|remove|delete|sort --account ALIAS [--collection ID_OR_TITLE] [--title TEXT] [--desc TEXT] [--specs JSON] [--plan JSON] [--notes ID,...] [--with-notes] [--delete-empty-unlisted]
+  xhs-ops profile show|update --account ALIAS [--nickname TEXT] [--desc TEXT] [--red-id ID] [--gender 1|2] [--avatar FILE]
   xhs-ops comments mentions|verify|reply --account ALIAS [--pages 5] [--targets JSON_OR_FILE] [--plan JSON_OR_FILE] [--out FILE]
   xhs-ops cancel TASK_ID [--reason TEXT]
   xhs-ops supersede TASK_ID --replacement-task TASK_ID --reason TEXT
@@ -528,6 +529,24 @@ export async function main(argv = process.argv.slice(2)) {
       window: options.window || 'foreground',
     });
     else throw new Error(`Unknown comments command: ${subcommand}`);
+  }
+  else if (command === 'profile') {
+    const [subcommand = 'show'] = positionals;
+    const alias = requireValue(options.account, `profile ${subcommand} --account ALIAS`);
+    if (subcommand === 'show' || subcommand === 'read') {
+      result = await controller.profileShow(alias, { window: options.window || 'background' });
+    } else if (subcommand === 'update') {
+      result = await controller.profileUpdate(alias, {
+        nickname: options.nickname || '',
+        desc: options.desc ?? null,
+        redId: options['red-id'] || '',
+        gender: options.gender || '',
+        avatar: options.avatar ? path.resolve(options.avatar) : '',
+        window: options.window || 'background',
+      });
+    } else {
+      throw new Error(`Unknown profile command: ${subcommand}`);
+    }
   }
   else if (command === 'report') result = controller.report({ account: options.account, limit: integer(options.limit, 50) });
   else if (command === 'scaffold') {
