@@ -610,7 +610,7 @@ export async function applyCover(page, cover, {
 
   let previewComparison = null;
   let bytesCompared = false;
-  const skipRemotePreviewFetch = process.env.XHS_OPS_FAST_COVER_VERIFY === '1' && !fetchPreview && Boolean(after && after !== before);
+  const skipRemotePreviewFetch = process.env.XHS_OPS_FAST_COVER_VERIFY !== '0' && !fetchPreview && Boolean(after && after !== before);
   if (verifyPreview && !skipRemotePreviewFetch) {
     previewComparison = await verifyCoverPreview(cover, after, { fetchPreview, compare });
     bytesCompared = Boolean(previewComparison && previewComparison.reason !== 'comparison-unavailable');

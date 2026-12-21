@@ -22,6 +22,8 @@ function parseArgs(argv, command) {
     'status','uninstall','browser-extension','redact','prepare-only','apply','ffprobe',
     'force','allow-retry','allow-cover-retry','retry','no-retry','no-run',
     'keep-untitled','no-keep-active-tasks','pause-on-breakpoint','no-pause-on-breakpoint',
+    'parallel','open','no-creator-tabs','no-auto-heal','auto-repair-cover','no-auto-repair-cover',
+    'reconcile-quota','privatize-unlisted','delete-empty-unlisted',
   ]);
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index];
@@ -76,14 +78,17 @@ Usage:
   xhs-ops opencli <args...>
   xhs-ops account probe --profile PROFILE
   xhs-ops account add ALIAS --user-id ID --profile PROFILE [--name NAME]
+  xhs-ops account auto-bind [--specs JSON_OR_FILE] [--window background|foreground]
   xhs-ops account list
   xhs-ops account status [ALIAS]
   xhs-ops account takeover ALIAS --user-id ID --profile PROFILE --from-home DIRECTORY --reason TEXT
+  xhs-ops browser-profiles ensure [--accounts a,b] [--profiles-root DIR] [--open] [--no-creator-tabs]
   xhs-ops inventory --account ALIAS [--limit 100] [--window background|foreground]
   xhs-ops note NOTE_ID --account ALIAS [--note-type video] [--window background|foreground]
   xhs-ops inspect PACKAGE
-  xhs-ops ingest PACKAGE [--dry-run] [--allow-retry]
-  xhs-ops ingest-batch PACKAGE... [--batch BATCH_ID] [--dry-run] [--allow-retry]
+  xhs-ops preflight PACKAGE [--compliance general|medical-science|off]
+  xhs-ops ingest PACKAGE [--dry-run] [--allow-retry] [--compliance general|medical-science|off]
+  xhs-ops ingest-batch PACKAGE... [--batch BATCH_ID] [--dry-run] [--allow-retry] [--compliance general|medical-science|off]
   xhs-ops approve TASK_ID [--authorization TEXT] [--at ISO8601|--now] [--force]
   xhs-ops approve-batch BATCH_ID [--authorization TEXT] [--at ISO8601|--now] [--force]
   xhs-ops repair-cover [NOTE_ID] [--package PATH | --from-task TASK_ID | --account ALIAS --note-id NOTE_ID --cover FILE] [--force] [--no-retry] [--no-run] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS]
@@ -91,9 +96,13 @@ Usage:
   xhs-ops checkpoint [--account ALIAS] [--batch BATCH_ID]
   xhs-ops review [TASK_ID] [--account ALIAS] [--fingerprint HASH] [--revision REVISION]
   xhs-ops show TASK_ID
-  xhs-ops run [TASK_ID] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
+  xhs-ops heal [--account ALIAS]
+  xhs-ops run [TASK_ID] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint] [--parallel --accounts a,b]
+  xhs-ops run-parallel [--accounts a,b] [--batch BATCH_ID] [--limit N] [--min-interval-sec 48] [--window background|foreground] [--cover-timeout SECONDS] [--no-auto-heal] [--no-pause-on-breakpoint]
   xhs-ops prepare TASK_ID [--window background|foreground] [--cover-timeout SECONDS]
   xhs-ops run-batch BATCH_ID [--account ALIAS] [--limit N] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
+  xhs-ops boards list|notes|ensure|assign|reorder --account ALIAS [--board ID_OR_TITLE] [--title TEXT] [--specs JSON] [--notes ID,...] [--order ID,...]
+  xhs-ops comments mentions|verify|reply --account ALIAS [--pages 5] [--targets JSON_OR_FILE] [--plan JSON_OR_FILE] [--out FILE]
   xhs-ops cancel TASK_ID [--reason TEXT]
   xhs-ops supersede TASK_ID --replacement-task TASK_ID --reason TEXT
   xhs-ops pause [--account ALIAS] [--batch BATCH_ID] [--reason TEXT]
@@ -134,7 +143,7 @@ XHS_OPS_HOME selects the private data directory (default ~/.local/share/rednote-
 }
 export async function main(argv = process.argv.slice(2)) {
   const [command = 'help', ...rest] = argv;
-  if (['opencli', 'browser'].includes(command)) {
+  if (command === 'opencli' || (command === 'browser' && rest[0] !== 'ensure')) {
     const result = await runOpencli(command === 'browser' ? ['browser', ...rest] : rest, { timeoutMs: 1_200_000 });
     process.stdout.write(result.stdout); process.stderr.write(result.stderr);
     process.exitCode = result.exitCode === 0 ? 0 : 1;
@@ -175,22 +184,37 @@ export async function main(argv = process.argv.slice(2)) {
         reason: requireValue(options.reason, 'account takeover ALIAS --from-home DIRECTORY --reason TEXT') }) };
     }
     else if (subcommand === 'add') result = { ok: true, account: addAccount({ alias, userId: options['user-id'], profile: options.profile, name: options.name }) };
+    else if (subcommand === 'auto-bind') {
+      const specs = await jsonOption(options.specs, '--specs', []);
+      result = await controller.accountAutoBind({ specs, window: options.window || 'background' });
+    }
     else if (['probe', 'discover'].includes(subcommand)) {
       const profile = requireValue(options.profile, 'account probe --profile PROFILE');
       const response = await readAccount(profile, { window: options.window });
       const identity = rowOf(response.json);
       result = { ok: response.exitCode === 0 && identity?.logged_in === true && Boolean(identity.userId), profile, identity, error: response.exitCode === 0 ? undefined : response.stderr.trim() };
     } else throw new Error(`Unknown account command: ${subcommand}`);
+  } else if (command === 'browser-profiles' || (command === 'browser' && positionals[0] === 'ensure')) {
+    const sub = positionals[0] || 'ensure';
+    if (sub !== 'ensure') throw new Error(`Unknown browser-profiles command: ${sub}`);
+    const slots = options.accounts ? listIds(options.accounts) : (options.account ? listIds(options.account) : null);
+    result = controller.browserEnsure({
+      slots,
+      ...(options['profiles-root'] ? { profilesRoot: path.resolve(options['profiles-root']) } : {}),
+      open: Boolean(options.open),
+      creatorTabs: !options['no-creator-tabs'],
+    });
   } else if (command === 'doctor') {
     const report = await diagnose({ accountAlias: options.account });
     result = options.redact ? redactHealth(report) : report;
   } else if (command === 'inventory') result = await controller.inventory(requireValue(options.account, 'inventory --account ALIAS'), integer(options.limit, 100), { window: options.window });
   else if (command === 'note') result = await controller.note(requireValue(options.account, 'note NOTE_ID --account ALIAS'), requireValue(positionals[0], 'note NOTE_ID --account ALIAS'), options['note-type'] || 'normal', { window: options.window });
   else if (command === 'inspect') result = { ok: true, package: await inspectPackage(requireValue(positionals[0], 'inspect PACKAGE')) };
-  else if (command === 'ingest') result = await controller.ingest(requireValue(positionals[0], 'ingest PACKAGE'), { dryRun: Boolean(options['dry-run']), batchId: options.batch, allowCoverRetry: Boolean(options['allow-retry'] || options['allow-cover-retry']) });
+  else if (command === 'preflight') result = await controller.preflight(requireValue(positionals[0], 'preflight PACKAGE'), { compliance: options.compliance || 'general' });
+  else if (command === 'ingest') result = await controller.ingest(requireValue(positionals[0], 'ingest PACKAGE'), { dryRun: Boolean(options['dry-run']), batchId: options.batch, allowCoverRetry: Boolean(options['allow-retry'] || options['allow-cover-retry']), compliance: options.compliance });
   else if (command === 'ingest-batch') {
     if (!positionals.length) throw new Error('Usage: xhs-ops ingest-batch PACKAGE...');
-    result = await controller.ingestBatch(positionals, { batchId: options.batch, dryRun: Boolean(options['dry-run']), allowCoverRetry: Boolean(options['allow-retry'] || options['allow-cover-retry']) });
+    result = await controller.ingestBatch(positionals, { batchId: options.batch, dryRun: Boolean(options['dry-run']), allowCoverRetry: Boolean(options['allow-retry'] || options['allow-cover-retry']), compliance: options.compliance });
   }
   else if (['approve', 'authorize'].includes(command)) result = controller.approve(requireValue(positionals[0], 'approve TASK_ID'), { at: options.now ? new Date().toISOString() : options.at, authorization: options.authorization, fingerprint: options.fingerprint, revision: options.revision, force: Boolean(options.force) });
   else if (command === 'approve-batch') result = controller.approveBatch(requireValue(positionals[0], 'approve-batch BATCH_ID'), { at: options.now ? new Date().toISOString() : options.at, authorization: options.authorization, force: Boolean(options.force) });
@@ -222,14 +246,36 @@ export async function main(argv = process.argv.slice(2)) {
   else if (command === 'checkpoint') result = controller.checkpoint({ account: options.account || null, batchId: options.batch || null });
   else if (command === 'review') result = await controller.review({ taskId: positionals[0], account: options.account, fingerprint: options.fingerprint, revision: options.revision });
   else if (command === 'show') result = controller.show(requireValue(positionals[0], 'show TASK_ID'));
-  else if (command === 'run') result = await controller.execute(positionals[0], {
+  else if (command === 'heal') result = options['reconcile-quota']
+    ? await controller.healAccountBlockersLive({ account: options.account || null, reconcileQuotaBlockers: true, window: options.window || 'background' })
+    : controller.healAccountBlockers({ account: options.account || null });
+  else if (command === 'run' && !options.parallel) result = await controller.execute(positionals[0], {
     dryRun: Boolean(options['dry-run']),
     account: options.account,
     batchId: options.batch,
     window: options.window,
     coverTimeout: options['cover-timeout'],
     pauseOnBreakpoint: !options['no-pause-on-breakpoint'],
+    autoRepairCover: Boolean(options['auto-repair-cover']),
   });
+  else if (command === 'run-parallel' || (command === 'run' && options.parallel)) {
+    const accounts = options.accounts ? listIds(options.accounts) : (options.account ? listIds(options.account) : null);
+    const minIntervalSec = options['min-interval-sec'] != null ? Number(options['min-interval-sec']) : 48;
+    if (!Number.isFinite(minIntervalSec) || minIntervalSec < 0 || minIntervalSec > 3600) {
+      throw new Error('--min-interval-sec must be between 0 and 3600');
+    }
+    result = await controller.executeParallel({
+      accounts,
+      batchId: options.batch || null,
+      limitPerAccount: integer(options.limit, 25, 1000),
+      minIntervalMs: Math.round(minIntervalSec * 1000),
+      autoHealBlockers: !options['no-auto-heal'],
+      autoRepairCover: !options['no-auto-repair-cover'],
+      window: options.window,
+      coverTimeout: options['cover-timeout'],
+      pauseOnBreakpoint: !options['no-pause-on-breakpoint'],
+    });
+  }
   else if (command === 'prepare') result = await controller.prepare(requireValue(positionals[0], 'prepare TASK_ID'), {
     window: options.window,
     coverTimeout: options['cover-timeout'],
@@ -389,6 +435,50 @@ export async function main(argv = process.argv.slice(2)) {
     if (!positionals.length) throw new Error('Usage: xhs-ops compare-qualifications FILE...');
     const { compareQualifications } = await import('./lib/qualification.mjs');
     result = await compareQualifications({ paths: positionals.map(value => path.resolve(value)) });
+  }
+  else if (command === 'boards') {
+    const [subcommand = 'list'] = positionals;
+    const alias = requireValue(options.account, `boards ${subcommand} --account ALIAS`);
+    if (subcommand === 'list') result = await controller.boardsList(alias, { window: options.window || 'background' });
+    else if (subcommand === 'notes') result = await controller.boardsNotes(alias, { board: requireValue(options.board, 'boards notes --account ALIAS --board ID_OR_TITLE'), window: options.window || 'background' });
+    else if (subcommand === 'ensure') result = await controller.boardsEnsure(alias, {
+      title: options.title || '',
+      desc: options.desc || '',
+      privacy: options.privacy || 'public',
+      specs: options.specs ? await jsonOption(options.specs, '--specs') : null,
+      privatizeUnlisted: Boolean(options['privatize-unlisted']),
+      deleteEmptyUnlisted: Boolean(options['delete-empty-unlisted']),
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'assign') result = await controller.boardsAssign(alias, {
+      board: requireValue(options.board, 'boards assign --account ALIAS --board ID_OR_TITLE --notes ID,...'),
+      notes: listIds(requireValue(options.notes, 'boards assign --account ALIAS --board ID_OR_TITLE --notes ID,...')),
+      delayMs: options['delay-ms'] != null ? Number(options['delay-ms']) : 1000,
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'reorder') result = await controller.boardsReorder(alias, {
+      order: listIds(requireValue(options.order, 'boards reorder --account ALIAS --order ID_OR_TITLE,...')),
+      window: options.window || 'background',
+    });
+    else throw new Error(`Unknown boards command: ${subcommand}`);
+  }
+  else if (command === 'comments') {
+    const [subcommand = 'mentions'] = positionals;
+    const alias = requireValue(options.account, `comments ${subcommand} --account ALIAS`);
+    if (subcommand === 'mentions') result = await controller.commentsMentions(alias, { pages: integer(options.pages, 5, 15), window: options.window || 'background' });
+    else if (subcommand === 'verify') result = await controller.commentsVerify(alias, {
+      targets: requireValue(options.targets || options['targets-file'], 'comments verify --account ALIAS --targets JSON_OR_FILE'),
+      creatorName: options['creator-name'] || '',
+      window: options.window || 'background',
+    });
+    else if (subcommand === 'reply') result = await controller.commentsReply(alias, {
+      plan: requireValue(options.plan || options['plan-file'], 'comments reply --account ALIAS --plan JSON_OR_FILE'),
+      outFile: options.out || options['out-file'] || '',
+      creatorName: options['creator-name'] || '',
+      onlyLabel: options['only-label'] || '',
+      window: options.window || 'foreground',
+    });
+    else throw new Error(`Unknown comments command: ${subcommand}`);
   }
   else if (command === 'report') result = controller.report({ account: options.account, limit: integer(options.limit, 50) });
   else if (command === 'scaffold') {

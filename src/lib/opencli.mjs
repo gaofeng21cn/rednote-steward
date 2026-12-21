@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
+import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stateRoot } from './config.mjs';
 import { createProgressReader } from './progress.mjs';
 
 const runner = fileURLToPath(new URL('../opencli-runner.mjs', import.meta.url));
@@ -208,6 +210,9 @@ export function publishArgs(task, { prepareOnly = false, keepTab = false, window
   else args.push('--images', imagePathsArg(task.images));
   if (task.cover) args.push('--cover', task.cover.path);
   args.push('--topics', task.topics.join(','));
+  if (Array.isArray(task.required_topics) && task.required_topics.length) {
+    args.push('--required-topics', task.required_topics.join(','));
+  }
   const uploadSeconds = resolveUploadTimeout(uploadTimeout);
   if (task.video && uploadSeconds != null) args.push('--upload-timeout', String(uploadSeconds));
   const coverSeconds = resolveCoverTimeout(coverTimeout);
@@ -223,6 +228,9 @@ export function publishArgs(task, { prepareOnly = false, keepTab = false, window
 export function editArgs(task, { prepareOnly = false, keepTab = false, window, uploadTimeout, coverTimeout, trace } = {}) {
   const args = ['xiaohongshu', 'edit-note', task.source_note_id, '--title', task.title,
     '--content', task.body, '--topics', task.topics.join(',')];
+  if (Array.isArray(task.required_topics) && task.required_topics.length) {
+    args.push('--required-topics', task.required_topics.join(','));
+  }
   if (task.images.length) args.push('--images', imagePathsArg(task.images));
   if (task.video) args.push('--video', task.video.path);
   if (task.cover) args.push('--cover', task.cover.path);
@@ -242,9 +250,13 @@ export function rowOf(value) { return Array.isArray(value) ? value[0] : value; }
 
 const IDENTITY_MEM_CACHE = new Map();
 
-function identityCachePath() {
-  const root = process.env.XHS_OPS_HOME;
-  return root ? `${root}/identity-cache.json` : null;
+function identityCachePath(home = null) {
+  try {
+    const root = home || stateRoot();
+    return root ? path.join(root, 'identity-cache.json') : null;
+  } catch {
+    return null;
+  }
 }
 
 function identityTtlMs() {
@@ -257,14 +269,14 @@ function identityTtlMs() {
   return 15 * 60 * 1000;
 }
 
-export async function invalidateVerifiedIdentity(profile) {
+export async function invalidateVerifiedIdentity(profile, { home = null } = {}) {
   if (!profile) IDENTITY_MEM_CACHE.clear();
   else {
     for (const key of [...IDENTITY_MEM_CACHE.keys()]) {
       if (key.startsWith(`${profile}:`)) IDENTITY_MEM_CACHE.delete(key);
     }
   }
-  const cacheFile = identityCachePath();
+  const cacheFile = identityCachePath(home);
   if (!cacheFile) return;
   try {
     const fsMod = await import('node:fs/promises');
@@ -279,14 +291,14 @@ export async function invalidateVerifiedIdentity(profile) {
   } catch {}
 }
 
-export async function verifiedIdentity(account, { window, forceRefresh = false } = {}) {
+export async function verifiedIdentity(account, { window, forceRefresh = false, home = null } = {}) {
   const ttlMs = forceRefresh ? 0 : identityTtlMs();
   const cacheKey = `${account.profile}:${account.userId}`;
   const nowMs = Date.now();
   if (ttlMs > 0) {
     const memHit = IDENTITY_MEM_CACHE.get(cacheKey);
     if (memHit && (nowMs - memHit.verifiedAtMs) < ttlMs) return memHit.identity;
-    const cacheFile = identityCachePath();
+    const cacheFile = identityCachePath(home);
     if (cacheFile) {
       try {
         const fsMod = await import('node:fs/promises');
@@ -312,7 +324,7 @@ export async function verifiedIdentity(account, { window, forceRefresh = false }
   if (ttlMs > 0) {
     const entry = { identity, verifiedAtMs: nowMs };
     IDENTITY_MEM_CACHE.set(cacheKey, entry);
-    const cacheFile = identityCachePath();
+    const cacheFile = identityCachePath(home);
     if (cacheFile) {
       try {
         const fsMod = await import('node:fs/promises');

@@ -14,6 +14,10 @@ import { createCoverEvidence, verifyCoverEvidence } from './cover-evidence.mjs';
 import { acquireAccountWrite, resolveAccountWrite } from './owner.mjs';
 import { classifyExecutionBreakpoint } from './breakpoint.mjs';
 import { auditDrafts, pruneDrafts } from './drafts.mjs';
+import { assertPackageCompliance, normalizeComplianceProfile, preflightPackageCompliance } from './compliance.mjs';
+import { assignBoardNotes, ensureBoards, listBoardNotes, listBoards, reorderBoards } from './boards.mjs';
+import { auditCommentMentions, replyComments, verifyCommentThreads } from './comments.mjs';
+import { autoBindAccounts, ensureBrowserProfiles } from './browser-profiles.mjs';
 import { importInventory, catalogNotes, updateCatalogNote, consolidateCatalogNotes, catalogReceipts, upsertSeries, seriesOverview,
   inspectionCandidates, getAccountPolicy, setAccountPolicy, getInspectionCursor, setInspectionCursor } from './catalog.mjs';
 
@@ -266,13 +270,32 @@ export class Controller {
     }
     return { ok: true, items };
   }
-  async ingest(input, { dryRun = false, batchId, allowCoverRetry = false } = {}) {
+  async preflight(input, { compliance = 'general' } = {}) {
     const content = await inspectPackage(input);
+    const report = await preflightPackageCompliance(content, { profile: compliance });
+    return { ok: report.ok, package: content, compliance: report };
+  }
+  async ingest(input, { dryRun = false, batchId, allowCoverRetry = false, compliance = null } = {}) {
+    const content = await inspectPackage(input);
+    const activeCompliance = normalizeComplianceProfile(
+      compliance ?? content.complianceProfile ?? process.env.XHS_OPS_COMPLIANCE_PROFILE,
+      'off',
+    );
+    const complianceReport = activeCompliance !== 'off'
+      ? await assertPackageCompliance(content, { profile: activeCompliance })
+      : null;
     batchId = batchIdentifier(batchId);
     if (allowCoverRetry && !isCoverOnlyEdit(content)) {
       throw new Error('--allow-retry applies only to cover-only edit tasks');
     }
-    if (dryRun) return { ok: true, dryRun: true, package: content };
+    if (dryRun) {
+      return {
+        ok: true,
+        dryRun: true,
+        package: content,
+        ...(complianceReport ? { compliance: complianceReport } : {}),
+      };
+    }
     const account = getAccount(content.account);
     const result = this.withDatabase(db => transaction(db, () => {
       const duplicate = db.prepare(`SELECT id, state, batch_id, runner_pid, adapter_pid, write_started_at FROM tasks WHERE account_user_id = ? AND kind = ?
@@ -314,15 +337,18 @@ export class Controller {
       const timestamp = now();
       db.prepare(`INSERT INTO tasks (
         id,fingerprint,kind,account,account_user_id,browser_profile,source_note_id,replaces_note_id,
-        title,body,topics_json,images_json,video_json,cover_json,subtitle_json,manifest_path,package_dir,
-        state,scheduled_at,created_at,updated_at,batch_id,media_lineage_json,declarations_json,series_id,episode,content_type
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?,?,?,?,?,?,?,?,?)`).run(
+        title,body,topics_json,required_topics_json,images_json,video_json,cover_json,subtitle_json,manifest_path,package_dir,
+        state,scheduled_at,created_at,updated_at,batch_id,media_lineage_json,declarations_json,series_id,episode,content_type,
+        board_target,compliance_profile
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?,?,?,?,?,?,?,?,?,?,?)`).run(
         id, content.fingerprint, content.kind, content.account, account.userId, account.profile,
         content.sourceNoteId, content.replacesNoteId, content.title, content.body,
-        serialize(content.topics), serialize(content.images), serialize(content.video), serialize(content.cover), serialize(content.subtitle),
+        serialize(content.topics), serialize(content.requiredTopics ?? null),
+        serialize(content.images), serialize(content.video), serialize(content.cover), serialize(content.subtitle),
         content.manifestPath, content.packageDir, content.publishAt, timestamp, timestamp, batchId,
         serialize(content.mediaLineage), serialize(content.declarations), content.seriesId ?? null,
         content.episode == null ? null : String(content.episode), content.contentType ?? null,
+        content.board ?? null, activeCompliance !== 'off' ? activeCompliance : null,
       );
       addEvent(db, id, 'ingested', {
         fingerprint: content.fingerprint,
@@ -352,12 +378,12 @@ export class Controller {
     }
     return result;
   }
-  async ingestBatch(inputs, { batchId = `batch_${randomUUID().replaceAll('-', '').slice(0, 20)}`, dryRun = false, allowCoverRetry = false } = {}) {
+  async ingestBatch(inputs, { batchId = `batch_${randomUUID().replaceAll('-', '').slice(0, 20)}`, dryRun = false, allowCoverRetry = false, compliance = null } = {}) {
     batchIdentifier(batchId);
     if (!Array.isArray(inputs) || !inputs.length) throw new Error('A nonempty package path list is required');
     const results = [];
     for (const input of inputs) {
-      try { results.push({ input, ...await this.ingest(input, { batchId, dryRun, allowCoverRetry }) }); }
+      try { results.push({ input, ...await this.ingest(input, { batchId, dryRun, allowCoverRetry, compliance }) }); }
       catch (error) { results.push({ input, ok: false, error: error.message }); }
     }
     return { ok: results.every(result => result.ok), batchId, results,
@@ -599,7 +625,91 @@ export class Controller {
     }
     return { ok: verification.matched, taskId: task.id, state, platformNoteId: noteId, verification, readback: row };
   }
-  async execute(id, { dryRun = false, account, batchId, prepareOnly = false, excludeIds = [], preclaimedTask = null, window, coverTimeout, pauseOnBreakpoint = true } = {}) {
+  healAccountBlockers({ account = null } = {}) {
+    if (account) getAccount(account);
+    const healed = [];
+    this.withDatabase(db => transaction(db, () => {
+      const where = ["state = 'running'"];
+      const params = [];
+      if (account) { where.push('account = ?'); params.push(account); }
+      const runningRows = db.prepare(`SELECT * FROM tasks WHERE ${where.join(' AND ')}`).all(...params);
+      for (const raw of runningRows) {
+        const alive = activeProcess(raw.runner_pid) || activeProcess(raw.adapter_pid);
+        if (alive) continue;
+        if (!raw.write_started_at && !raw.platform_note_id) {
+          db.prepare(`UPDATE tasks SET state='failed', runner_pid=NULL, adapter_pid=NULL,
+            last_error='Worker exited before submission began (auto-healed)',
+            last_error_code='preflight_interrupted', phase='preflight_interrupted', phase_at=?, updated_at=? WHERE id=?`)
+            .run(now(), now(), raw.id);
+          addEvent(db, raw.id, 'preflight_interrupted', { autoHealed: true });
+          healed.push({
+            taskId: raw.id,
+            account: raw.account,
+            accountUserId: raw.account_user_id,
+            browserProfile: raw.browser_profile,
+            previousState: 'running',
+            newState: 'failed',
+            reason: 'dead_worker_before_write',
+          });
+        }
+      }
+    }));
+    for (const item of healed) {
+      try {
+        resolveAccountWrite({
+          accountUserId: item.accountUserId,
+          browserProfile: item.browserProfile,
+          home: this.root,
+          taskId: item.taskId,
+          reason: 'Auto-healed dead worker before any platform submission began',
+        });
+      } catch {}
+    }
+    return { ok: true, account: account ?? null, healedCount: healed.length, healed };
+  }
+  async healAccountBlockersLive({ account = null, reconcileQuotaBlockers = false, window = 'background' } = {}) {
+    const syncRes = this.healAccountBlockers({ account });
+    const healed = [...syncRes.healed];
+    if (reconcileQuotaBlockers) {
+      const candidates = this.withReadDatabase(db => {
+        const where = ["state = 'needs_review'", 'platform_note_id IS NULL'];
+        const params = [];
+        if (account) { where.push('account = ?'); params.push(account); }
+        return db.prepare(`SELECT * FROM tasks WHERE ${where.join(' AND ')}`).all(...params).map(rowToTask);
+      }, []);
+      for (const task of (Array.isArray(candidates) ? candidates : [])) {
+        if (task.last_error_detail?.breakpoint?.kind !== 'daily_quota_exceeded' && task.last_error_code !== 'daily_quota_exceeded') {
+          continue;
+        }
+        try {
+          if (task.kind === 'publish' && Array.isArray(task.baseline_ids)) {
+            const found = await this.findPublished(task, null, 1, { window });
+            if (!found) {
+              const rec = await this.reconcile(task.id, {
+                absent: true,
+                reason: 'Confirmed absent in creator inventory after platform -14000 daily quota rejection',
+                window,
+              });
+              if (rec.state === 'failed') {
+                healed.push({ taskId: task.id, account: task.account, previousState: 'needs_review', newState: 'failed', reason: 'verified_absent_quota_rejection' });
+              }
+            }
+          } else if (task.kind === 'edit' && task.baseline_note) {
+            const rec = await this.reconcile(task.id, {
+              absent: true,
+              reason: 'Confirmed unchanged edit target after platform -14000 daily quota rejection',
+              window,
+            });
+            if (rec.state === 'failed') {
+              healed.push({ taskId: task.id, account: task.account, previousState: 'needs_review', newState: 'failed', reason: 'verified_unchanged_quota_rejection' });
+            }
+          }
+        } catch {}
+      }
+    }
+    return { ok: true, account: account ?? null, healedCount: healed.length, healed };
+  }
+  async execute(id, { dryRun = false, account, batchId, prepareOnly = false, excludeIds = [], preclaimedTask = null, window, coverTimeout, pauseOnBreakpoint = true, autoRepairCover = false, _inAutoCoverRepair = false } = {}) {
     let task = preclaimedTask;
     if (id && (account || batchId)) {
       const selected = this.show(id).task;
@@ -651,7 +761,7 @@ export class Controller {
         home: this.root, taskId: id, attemptId: task.attempt_id });
       this.phase(id, 'preflight');
       await verifyFrozenPackage(task);
-      await verifiedIdentity(account, { window });
+      await verifiedIdentity(account, { window, home: this.root });
       const useInlineEditBaseline = task.kind === 'edit'
         && process.env.XHS_OPS_INLINE_EDIT_BASELINE !== '0'
         && (!process.env.XHS_OPS_OPENCLI_BIN || process.env.XHS_OPS_INLINE_EDIT_BASELINE === '1');
@@ -734,7 +844,41 @@ export class Controller {
         && publication.observedNote?.verification?.title === true
         ? publication.observedNote
         : null;
-      return { ...await this.completeReadback(task, noteId, publication, { observedNote: inlineObservedNote, window }), receipt };
+      let readbackOutcome = await this.completeReadback(task, noteId, publication, { observedNote: inlineObservedNote, window });
+      if (!readbackOutcome.ok
+        && autoRepairCover
+        && !_inAutoCoverRepair
+        && task.kind === 'edit'
+        && task.video
+        && task.cover
+        && readbackOutcome.verification?.checks?.videoReplacement === true
+        && readbackOutcome.verification?.checks?.customCover === false) {
+        try {
+          const repaired = await this.repairCover({ fromTask: id, force: true, window, coverTimeout });
+          if (repaired?.ok && repaired.state === 'verified') {
+            this.withDatabase(db => addEvent(db, id, 'auto_cover_repair_succeeded', { repairTaskId: repaired.taskId }));
+            readbackOutcome = { ...repaired, autoCoverRepairedFromTaskId: id };
+          }
+        } catch (repErr) {
+          this.withDatabase(db => addEvent(db, id, 'auto_cover_repair_failed', { error: repErr.message }));
+        }
+      }
+      let boardAssignment = null;
+      if (readbackOutcome.ok && readbackOutcome.state === 'verified' && task.board_target) {
+        try {
+          boardAssignment = await assignBoardNotes(task.account, {
+            board: task.board_target,
+            notes: [noteId],
+            window: 'background',
+            home: this.root,
+          });
+          this.withDatabase(db => addEvent(db, id, 'board_assigned', { board: task.board_target, noteId, result: boardAssignment }));
+        } catch (boardError) {
+          boardAssignment = { ok: false, board: task.board_target, error: boardError.message };
+          this.withDatabase(db => addEvent(db, id, 'board_assign_failed', { board: task.board_target, noteId, error: boardError.message, publicationUnaffected: true }));
+        }
+      }
+      return { ...readbackOutcome, receipt, ...(boardAssignment ? { boardAssignment } : {}) };
     } catch (error) {
       if (!writeStarted && ['state_owner_conflict','account_write_unresolved'].includes(error.code)) {
         this.withDatabase(db => transaction(db, () => {
@@ -747,7 +891,7 @@ export class Controller {
       }
       const breakpoint = classifyExecutionBreakpoint(error, lastResponse);
       if (breakpoint?.kind === 'auth_required' || /auth_required|login required/i.test(String(error?.code || error?.message || ''))) {
-        await invalidateVerifiedIdentity(task.browser_profile);
+        await invalidateVerifiedIdentity(task.browser_profile, { home: this.root });
       }
       const errSignal = [
         error?.code || '',
@@ -755,13 +899,22 @@ export class Controller {
         lastResponse?.stderr || '',
         lastResponse?.stdout || '',
       ].join('\n');
+      const taskEvents = this.show(id).events;
+      const reachedPlatformAccepted = taskEvents.some(ev => ev.event === 'phase'
+        && ev.payload?.phase === 'platform_accepted'
+        && (!ev.payload?.detail?.attemptId || ev.payload.detail.attemptId === task.attempt_id));
       const deletedManuscriptRejected = task.kind === 'edit'
         && /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布|原稿已不存在|原稿已删除|此草稿原笔记不可用|草稿原笔记不可用|原笔记不可用|原笔记.{0,8}不可用.{0,12}重新创建|code=-9129|原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|笔记不存在(?:或已删除)?|(?:该|此)笔记不存在/i.test(errSignal)
-        && !this.show(id).events.some(ev => ev.event === 'phase'
-          && ev.payload?.phase === 'platform_accepted'
-          && (!ev.payload?.detail?.attemptId || ev.payload.detail.attemptId === task.attempt_id));
+        && !reachedPlatformAccepted;
       if (deletedManuscriptRejected && (!error.code || error.code === 'adapter_failed')) {
         error.code = 'deleted_manuscript_requires_republish';
+      }
+      const mediaKindMismatchRejected = task.kind === 'edit'
+        && !reachedPlatformAccepted
+        && (error?.code === 'media_kind_mismatch'
+          || /media_kind_mismatch|Video notes cannot replace media with images|Video replacement and custom covers require an existing video note/i.test(errSignal));
+      if (mediaKindMismatchRejected && (!error.code || error.code === 'adapter_failed')) {
+        error.code = 'media_kind_mismatch';
       }
       const detail = {
         ...(error.detail || error.details || {}),
@@ -770,15 +923,23 @@ export class Controller {
           republishRequired: true,
           remediation: 'Ingest a fresh kind="publish" package with replacesNoteId pointing to the takedown note, then run catalog consolidate.',
         } : {}),
+        ...(mediaKindMismatchRejected ? {
+          mediaKindMismatch: true,
+          remediation: 'Target note media type differs from package media type; preserve existing note or supply matching media.',
+        } : {}),
       };
-      const state = (!writeStarted || deletedManuscriptRejected) ? 'failed' : 'needs_review';
+      const cleanTerminalReject = !writeStarted || deletedManuscriptRejected || mediaKindMismatchRejected;
+      const state = cleanTerminalReject ? 'failed' : 'needs_review';
+      const terminalPhase = !writeStarted
+        ? 'preflight_failed'
+        : deletedManuscriptRejected
+          ? 'deleted_manuscript_requires_republish'
+          : mediaKindMismatchRejected
+            ? 'media_kind_mismatch'
+            : null;
       this.update(id, state, { last_error: error.message, last_error_code: error.code || null,
         last_error_detail_json: serialize(Object.keys(detail).length ? detail : null),
-        ...(!writeStarted
-          ? { phase: 'preflight_failed', phase_at: now() }
-          : deletedManuscriptRejected
-            ? { phase: 'deleted_manuscript_requires_republish', phase_at: now() }
-            : {}) }, state,
+        ...(terminalPhase ? { phase: terminalPhase, phase_at: now() } : {}) }, state,
       { error: error.message, code: error.code || null, detail: Object.keys(detail).length ? detail : null },
       { expectedStates: ['running', 'submitted', 'needs_review'], expectedAttemptId: task.attempt_id });
       let pausedQueue = null;
@@ -1085,6 +1246,147 @@ export class Controller {
   }
   draftsAudit(options = {}) { return auditDrafts(this, options); }
   draftsPrune(options = {}) { return pruneDrafts(this, options); }
+  boardsList(alias, options = {}) { return listBoards(alias, { ...options, home: this.root }); }
+  boardsNotes(alias, options = {}) { return listBoardNotes(alias, { ...options, home: this.root }); }
+  boardsEnsure(alias, options = {}) { return ensureBoards(alias, { ...options, home: this.root }); }
+  boardsAssign(alias, options = {}) { return assignBoardNotes(alias, { ...options, home: this.root }); }
+  boardsReorder(alias, options = {}) { return reorderBoards(alias, { ...options, home: this.root }); }
+  commentsMentions(alias, options = {}) { return auditCommentMentions(alias, { ...options, home: this.root }); }
+  commentsVerify(alias, options = {}) { return verifyCommentThreads(alias, { ...options, home: this.root }); }
+  commentsReply(alias, options = {}) { return replyComments(alias, { ...options, home: this.root }); }
+  browserEnsure(options = {}) { return ensureBrowserProfiles(options); }
+  accountAutoBind(options = {}) { return autoBindAccounts(options); }
+  async executeParallel({
+    accounts = null,
+    batchId = null,
+    limitPerAccount = 25,
+    minIntervalMs = 48_000,
+    autoHealBlockers = true,
+    autoRepairCover = true,
+    maxNoteFailures = 2,
+    noteCooldownMs = 300_000,
+    window,
+    coverTimeout,
+    pauseOnBreakpoint = true,
+  } = {}) {
+    const checkedBatch = batchIdentifier(batchId);
+    if (!Number.isInteger(limitPerAccount) || limitPerAccount < 1 || limitPerAccount > 1000) {
+      throw new Error('limitPerAccount must be an integer between 1 and 1000');
+    }
+    const configuredAliases = listAccounts().map(a => a.alias);
+    const targetAccounts = (Array.isArray(accounts) && accounts.length ? accounts : configuredAliases)
+      .map(a => String(a || '').trim())
+      .filter(Boolean);
+    for (const alias of targetAccounts) getAccount(alias);
+
+    const perAccount = {};
+    const pacingMs = Math.max(0, Number(minIntervalMs) || 0);
+
+    await Promise.all([...new Set(targetAccounts)].map(async (alias) => {
+      const healed = autoHealBlockers ? this.healAccountBlockers({ account: alias }) : { healedCount: 0, healed: [] };
+      const results = [];
+      const skippedTaskIds = new Set();
+      const noteFailureState = new Map();
+      const quarantinedNotes = [];
+      let stoppedByBreakpoint = null;
+      let lastStartMs = 0;
+
+      for (let step = 0; step < limitPerAccount; step += 1) {
+        const nowMs = Date.now();
+        // Temporarily exclude queued edit tasks whose source_note_id is cooling down or quarantined
+        const planTasks = this.plan({ account: alias, batchId: checkedBatch }).tasks;
+        for (const candidate of planTasks) {
+          if (candidate.state !== 'queued' || !candidate.source_note_id) continue;
+          const nf = noteFailureState.get(candidate.source_note_id);
+          if (nf && (nf.quarantined || nf.cooldownUntil > nowMs)) {
+            skippedTaskIds.add(candidate.id);
+          }
+        }
+
+        const hasEligible = planTasks.some(t => t.execution?.eligible && !skippedTaskIds.has(t.id));
+        if (!hasEligible) break;
+
+        if (pacingMs > 0 && lastStartMs > 0) {
+          const elapsed = Date.now() - lastStartMs;
+          if (elapsed < pacingMs) {
+            await new Promise(resolve => setTimeout(resolve, pacingMs - elapsed));
+          }
+        }
+        lastStartMs = Date.now();
+
+        let res;
+        try {
+          res = await this.execute(null, {
+            account: alias,
+            batchId: checkedBatch,
+            excludeIds: [...skippedTaskIds],
+            window,
+            coverTimeout,
+            pauseOnBreakpoint,
+            autoRepairCover,
+          });
+        } catch (err) {
+          results.push({ ok: false, account: alias, state: 'blocked', error: err.message });
+          break;
+        }
+        if (Array.isArray(res.executed) && res.executed.length === 0) break;
+        results.push(res);
+
+        if (res.deferred && res.taskId) {
+          skippedTaskIds.add(res.taskId);
+        }
+        if (!res.ok && res.taskId) {
+          const failedTask = this.show(res.taskId).task;
+          const srcNid = failedTask?.source_note_id;
+          if (srcNid) {
+            const prev = noteFailureState.get(srcNid) || { failures: 0, cooldownUntil: 0, quarantined: false };
+            const failures = prev.failures + 1;
+            const terminalCode = ['deleted_manuscript_requires_republish', 'media_kind_mismatch'].includes(res.errorCode);
+            const quarantined = terminalCode || failures >= Math.max(1, Number(maxNoteFailures) || 2);
+            noteFailureState.set(srcNid, {
+              failures,
+              quarantined,
+              cooldownUntil: quarantined ? Number.POSITIVE_INFINITY : Date.now() + Math.max(0, Number(noteCooldownMs) || 0),
+              lastErrorCode: res.errorCode || null,
+            });
+            if (quarantined && !quarantinedNotes.includes(srcNid)) {
+              quarantinedNotes.push(srcNid);
+            }
+          }
+        }
+        if (res.breakpoint?.stopBatch) {
+          stoppedByBreakpoint = res.breakpoint;
+          break;
+        }
+      }
+
+      perAccount[alias] = {
+        account: alias,
+        ok: results.every(r => r.ok) && !stoppedByBreakpoint,
+        healedBlockers: healed.healedCount,
+        executedCount: results.length,
+        quarantinedNotes,
+        ...(stoppedByBreakpoint ? { stoppedByBreakpoint } : {}),
+        summary: results.reduce((acc, r) => ({ ...acc, [r.state]: (acc[r.state] || 0) + 1 }), {}),
+        results,
+      };
+    }));
+
+    const accountReports = Object.values(perAccount);
+    return {
+      ok: accountReports.every(r => r.ok),
+      concurrencyMode: 'per_account_isolated_parallel',
+      accounts: targetAccounts,
+      batchId: checkedBatch,
+      minIntervalMs: pacingMs,
+      perAccount,
+      summary: {
+        accountsDispatched: accountReports.filter(r => r.executedCount > 0).length,
+        totalExecuted: accountReports.reduce((sum, r) => sum + r.executedCount, 0),
+        totalHealedBlockers: accountReports.reduce((sum, r) => sum + r.healedBlockers, 0),
+      },
+    };
+  }
   async reconcile(id, { noteId, absent = false, reason, window } = {}) {
     let { task, events } = this.show(id);
     if (task.state === 'verified') {

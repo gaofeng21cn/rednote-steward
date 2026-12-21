@@ -15,7 +15,7 @@ export async function hashFile(file) {
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest('hex');
 }
-export function contentFingerprint({ kind, account, sourceNoteId, replacesNoteId, title, body, topics, images, video, cover, subtitle, mediaLineage, declarations, seriesId, episode, contentType }) {
+export function contentFingerprint({ kind, account, sourceNoteId, replacesNoteId, title, body, topics, requiredTopics, images, video, cover, subtitle, mediaLineage, declarations, seriesId, episode, contentType }) {
   const payload = { platform: 'xiaohongshu', kind, account,
     sourceNoteId: sourceNoteId || null, replacesNoteId: replacesNoteId || null,
     title, body, topics, images: images.map(item => item.sha256),
@@ -23,6 +23,7 @@ export function contentFingerprint({ kind, account, sourceNoteId, replacesNoteId
   // Keep legacy package fingerprints stable. Optional metadata enters the
   // fingerprint only when the manifest explicitly supplies it.
   if (mediaLineage?.length) payload.mediaLineage = lineageFingerprint(mediaLineage);
+  if (Array.isArray(requiredTopics) && requiredTopics.length) payload.requiredTopics = requiredTopics;
   if (declarations && Object.keys(declarations).length) payload.declarations = declarations;
   if (seriesId || episode != null || contentType) payload.organization = { seriesId: seriesId || null, episode: episode ?? null, contentType: contentType || null };
   return sha256(JSON.stringify(payload));
@@ -84,9 +85,25 @@ export async function inspectPackage(input) {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(account)) throw new Error('account must be an alias using letters, numbers, _ or -');
   const title = text(raw.title, 'title', { max: 20 });
   const body = text(raw.body, 'body', { required: kind === 'publish', max: 1000 }).replace(/\r\n?/g, '\n');
-  if (!Array.isArray(raw.topics)) throw new Error('topics must be an array of platform topic names');
-  const topics = [...new Set(raw.topics.map(value => text(value, 'topic').replace(/^#/, '')))];
+  if (raw.requiredTopics != null && !Array.isArray(raw.requiredTopics)) throw new Error('requiredTopics must be an array of platform topic names');
+  if (raw.optionalTopics != null && !Array.isArray(raw.optionalTopics)) throw new Error('optionalTopics must be an array of platform topic names');
+  const hasTieredTopics = Array.isArray(raw.requiredTopics) || Array.isArray(raw.optionalTopics);
+  if (raw.topics == null && !hasTieredTopics) throw new Error('topics must be an array of platform topic names');
+  if (raw.topics != null && !Array.isArray(raw.topics)) throw new Error('topics must be an array of platform topic names');
+  const requiredTopics = Array.isArray(raw.requiredTopics)
+    ? [...new Set(raw.requiredTopics.map(value => text(value, 'requiredTopic').replace(/^#/, '')))]
+    : null;
+  const optionalTopics = Array.isArray(raw.optionalTopics)
+    ? [...new Set(raw.optionalTopics.map(value => text(value, 'optionalTopic').replace(/^#/, '')))]
+    : [];
+  const baseTopics = Array.isArray(raw.topics)
+    ? raw.topics.map(value => text(value, 'topic').replace(/^#/, ''))
+    : [];
+  const topics = [...new Set([...(requiredTopics || []), ...baseTopics, ...optionalTopics])];
   if (topics.length > 10 || topics.some(topic => !topic || topic.includes(','))) throw new Error('topics supports at most 10 names without commas');
+  if (requiredTopics && requiredTopics.some(topic => !topic || topic.includes(','))) throw new Error('requiredTopics supports names without commas');
+  const board = raw.board == null ? null : text(raw.board, 'board', { required: false, max: 80 }) || null;
+  const complianceProfile = raw.complianceProfile == null ? null : text(raw.complianceProfile, 'complianceProfile', { required: false, max: 40 }) || null;
   const sourceNoteId = kind === 'edit' ? noteId(raw.sourceNoteId ?? raw.id, 'sourceNoteId') : null;
   const replacesNoteId = raw.replacesNoteId ? noteId(raw.replacesNoteId, 'replacesNoteId') : null;
   const seriesId = raw.seriesId == null ? null : text(raw.seriesId, 'seriesId');
@@ -126,7 +143,12 @@ export async function inspectPackage(input) {
     ? 'The saved video will be preserved; its custom cover will change.' : 'Existing media will be preserved.');
   if (subtitle) warnings.push('Subtitle is a provenance asset. Use a final video with subtitles already rendered; separate subtitle upload is not supported.');
   const result = { schemaVersion: 1, manifestPath, packageDir, platform: 'xiaohongshu', kind, account,
-    sourceNoteId, replacesNoteId, title, body, topics, images, imageCount: images.length,
+    sourceNoteId, replacesNoteId, title, body, topics,
+    ...(requiredTopics ? { requiredTopics } : {}),
+    ...(optionalTopics.length ? { optionalTopics } : {}),
+    ...(board ? { board } : {}),
+    ...(complianceProfile ? { complianceProfile } : {}),
+    images, imageCount: images.length,
     video, cover, subtitle, mediaType: video || cover ? 'video' : 'image',
     seriesId, episode, contentType, declarations, mediaLineage,
     publishAt: raw.publishAt ? new Date(raw.publishAt).toISOString() : null,

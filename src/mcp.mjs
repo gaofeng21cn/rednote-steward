@@ -106,6 +106,22 @@ tool('account_bind', 'Save a local account binding. This configures an account; 
   'account', 'add', account, '--user-id', userId, '--profile', profile,
   ...(name ? ['--name', name] : []),
 ]), { readOnly: false });
+tool('account_auto_bind', 'Probe connected OpenCLI Browser Bridge profiles and bind matching logged-in platform user IDs automatically.', {
+  specs: z.array(z.object({ alias: z.string().min(1), userId: z.string().optional(), name: z.string().optional() })).default([]),
+  window: windowMode.default('background'),
+}, ({ specs, window }) => callCli(['account', 'auto-bind', '--specs', JSON.stringify(specs), '--window', window]), { readOnly: false, browser: true });
+tool('browser_profiles_ensure', 'Provision isolated side-by-side Chrome user-data-dir profiles and inspect OpenCLI extension readiness.', {
+  accounts: z.array(account).optional(),
+  profilesRoot: packagePath.optional(),
+  open: z.boolean().default(false),
+  creatorTabs: z.boolean().default(true),
+}, ({ accounts, profilesRoot, open, creatorTabs }) => callCli([
+  'browser-profiles', 'ensure',
+  ...(accounts?.length ? ['--accounts', accounts.join(',')] : []),
+  ...(profilesRoot ? ['--profiles-root', profilesRoot] : []),
+  ...(open ? ['--open'] : []),
+  ...(!creatorTabs ? ['--no-creator-tabs'] : []),
+]), { readOnly: false, browser: true });
 tool('doctor', 'Check the local installation and browser connection; optionally verify a bound account.', {
   account: account.optional(), redact: z.boolean().default(false),
 }, ({ account, redact }) => callCli(['doctor', ...(account ? ['--account', account] : []), ...(redact ? ['--redact'] : [])]), { browser: true });
@@ -118,6 +134,9 @@ tool('note_get', 'Read the same platform note title, body, native topics and exp
 }, ({ account, noteId, noteType, window }) => callCli(['note', noteId, '--account', account, '--note-type', noteType, ...(window ? ['--window', window] : [])]), { browser: true });
 tool('package_inspect', 'Validate a local image or video package and calculate its content fingerprint.', { path: packagePath },
   ({ path }) => callCli(['inspect', path, '--json']));
+tool('package_preflight', 'Run zero-browser pre-flight schema and platform compliance checks (Markdown syntax leaks, medical/popular-science dual-surface rules) on a package.', {
+  path: packagePath, compliance: z.enum(['general', 'medical-science', 'off']).default('general'),
+}, ({ path, compliance }) => callCli(['preflight', path, '--compliance', compliance]));
 tool('package_ingest', 'Import a local package as a draft task. Duplicate content is detected unless allowCoverRetry supersedes an earlier cover-only retry.', {
   path: packagePath, allowCoverRetry: z.boolean().default(false),
 }, ({ path, allowCoverRetry }) => callCli(['ingest', path, ...(allowCoverRetry ? ['--allow-retry'] : [])]), { readOnly: false });
@@ -364,6 +383,85 @@ tool('queue_execute', 'Execute due authorized tasks for one bounded batch or acc
 }, { readOnly: false, browser: true });
 tool('account_audit', 'Read metrics and surface review candidates for the requested account.', { account, limit, window: windowMode.optional() },
   ({ account, limit, window }) => callCli(['audit', '--account', account, '--limit', String(limit), ...(window ? ['--window', window] : [])]), { browser: true });
+tool('queue_heal', 'Reclaim orphaned pre-submission dead-worker running tasks and release stale account write blockers safely.', {
+  account: account.optional(),
+}, ({ account }) => callCli(['heal', ...(account ? ['--account', account] : [])]), { readOnly: false });
+tool('queue_execute_parallel', 'Execute due authorized tasks concurrently across multiple isolated accounts with per-account pacing and circuit-breaker quarantine.', {
+  accounts: z.array(account).optional(),
+  batchId: batchId.optional(),
+  limit: z.number().int().min(1).max(1000).default(25),
+  minIntervalSec: z.number().min(0).max(3600).default(48),
+  window: windowMode.optional(),
+  coverTimeout: z.number().int().min(10).max(900).optional(),
+}, ({ accounts, batchId, limit, minIntervalSec, window, coverTimeout }) => callCli([
+  'run-parallel',
+  ...(accounts?.length ? ['--accounts', accounts.join(',')] : []),
+  ...(batchId ? ['--batch', batchId] : []),
+  '--limit', String(limit),
+  '--min-interval-sec', String(minIntervalSec),
+  ...(window ? ['--window', window] : []),
+  ...(coverTimeout != null ? ['--cover-timeout', String(coverTimeout)] : []),
+], { timeout: 1_800_000 }), { readOnly: false, browser: true });
+tool('boards_list', 'List public and private profile boards (albums) for a bound account.', {
+  account, window: windowMode.default('background'),
+}, ({ account, window }) => callCli(['boards', 'list', '--account', account, '--window', window]), { browser: true });
+tool('boards_ensure', 'Idempotently create or update profile boards (albums) for a bound account.', {
+  account,
+  title: z.string().optional(),
+  desc: z.string().optional(),
+  privacy: z.enum(['public', 'private']).default('public'),
+  specs: z.array(z.object({ title: z.string().min(1), desc: z.string().optional(), privacy: z.union([z.literal(0), z.literal(1), z.enum(['public', 'private'])]).optional(), order: z.number().optional(), boardId: z.string().optional() })).optional(),
+  privatizeUnlisted: z.boolean().default(false),
+  deleteEmptyUnlisted: z.boolean().default(false),
+  window: windowMode.default('background'),
+}, ({ account, title, desc, privacy, specs, privatizeUnlisted, deleteEmptyUnlisted, window }) => callCli([
+  'boards', 'ensure', '--account', account, '--privacy', privacy, '--window', window,
+  ...(title ? ['--title', title] : []),
+  ...(desc ? ['--desc', desc] : []),
+  ...(specs ? ['--specs', JSON.stringify(specs)] : []),
+  ...(privatizeUnlisted ? ['--privatize-unlisted'] : []),
+  ...(deleteEmptyUnlisted ? ['--delete-empty-unlisted'] : []),
+]), { readOnly: false, browser: true });
+tool('boards_assign', 'Assign published notes to a profile board with rate-limit detection and anti-spam pacing.', {
+  account,
+  board: z.string().min(1),
+  notes: z.array(noteId).min(1).max(200),
+  delayMs: z.number().int().min(250).max(30000).default(1000),
+  window: windowMode.default('background'),
+}, ({ account, board, notes, delayMs, window }) => callCli([
+  'boards', 'assign', '--account', account, '--board', board, '--notes', notes.join(','), '--delay-ms', String(delayMs), '--window', window,
+], { timeout: 600_000 }), { readOnly: false, browser: true });
+tool('boards_reorder', 'Reorder profile boards top-to-bottom on the creator profile page.', {
+  account,
+  order: z.array(z.string().min(1)).min(1),
+  window: windowMode.default('background'),
+}, ({ account, order, window }) => callCli([
+  'boards', 'reorder', '--account', account, '--order', order.join(','), '--window', window,
+]), { readOnly: false, browser: true });
+tool('comments_mentions', 'Read incoming comment notifications on owned notes without mutating state.', {
+  account, pages: z.number().int().min(1).max(15).default(5), window: windowMode.default('background'),
+}, ({ account, pages, window }) => callCli(['comments', 'mentions', '--account', account, '--pages', String(pages), '--window', window]), { browser: true });
+tool('comments_verify', 'Verify live comment threads and check whether the creator has already replied to candidate comments.', {
+  account,
+  targets: z.array(z.object({ note_id: noteId, note_title: z.string().optional(), xsec_token: z.string().optional(), comment_ids: z.array(z.string().min(1)) })).min(1),
+  creatorName: z.string().optional(),
+  window: windowMode.default('background'),
+}, ({ account, targets, creatorName, window }) => callCli([
+  'comments', 'verify', '--account', account, '--targets', JSON.stringify(targets),
+  ...(creatorName ? ['--creator-name', creatorName] : []), '--window', window,
+]), { browser: true });
+tool('comments_reply', 'Post replies to reader comments with 2-factor target quote verification and live DOM readback.', {
+  account,
+  plan: z.array(z.object({ label: z.string().optional(), note_id: noteId, note_title: z.string().optional(), xsec_token: z.string().optional(), comment_id: z.string().min(1), expected_snippet: z.string().min(1), reply_text: z.string().min(1) })).min(1),
+  outFile: packagePath.optional(),
+  creatorName: z.string().optional(),
+  window: windowMode.default('foreground'),
+}, ({ account, plan, outFile, creatorName, window }) => callCli([
+  'comments', 'reply', '--account', account, '--plan', JSON.stringify(plan),
+  ...(outFile ? ['--out', outFile] : []),
+  ...(creatorName ? ['--creator-name', creatorName] : []),
+  '--window', window,
+], { timeout: 600_000 }), { readOnly: false, browser: true });
 
 server.registerResource('capabilities', 'rednote://capabilities', {
   description: 'RedNote Steward entry points and operating boundaries.', mimeType: 'application/json',

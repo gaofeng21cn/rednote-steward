@@ -485,15 +485,18 @@ async function addTopic(page, topic, { allowFallback = false, selectedNames = nu
   return null;
 }
 
-async function replaceTopics(page, topics) {
+async function replaceTopics(page, topics, { requiredTopics = null } = {}) {
   const resolved = [];
   const selectedNames = new Set();
+  const explicitRequired = Array.isArray(requiredTopics) && requiredTopics.length > 0
+    ? new Set(requiredTopics.map(t => String(t || '').replace(/^#/, '').replace(/\s+/g, '').trim()).filter(Boolean))
+    : null;
   for (const [idx, topic] of topics.entries()) {
     const normWanted = String(topic || '').replace(/^#/, '').replace(/\s+/g, '').trim();
     if (!normWanted || selectedNames.has(normWanted)) continue;
-    const isPrimaryBrand = idx === 0 || /^(?:Dr咩|旅行中的人类学家)$/i.test(normWanted);
+    const isRequired = explicitRequired ? explicitRequired.has(normWanted) : idx === 0;
     const chosen = await addTopic(page, topic, {
-      allowFallback: !isPrimaryBrand,
+      allowFallback: !isRequired,
       selectedNames,
     });
     if (chosen && !selectedNames.has(chosen)) {

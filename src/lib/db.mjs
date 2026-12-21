@@ -75,6 +75,7 @@ export function openDatabase(dbPath) {
     last_error_code: 'TEXT', last_error_detail_json: 'TEXT', worker_launch_json: 'TEXT',
     worker_launched_at: 'TEXT', paused_at: 'TEXT', pause_reason: 'TEXT',
     media_lineage_json: 'TEXT', declarations_json: 'TEXT', series_id: 'TEXT', episode: 'TEXT', content_type: 'TEXT',
+    required_topics_json: 'TEXT', board_target: 'TEXT', compliance_profile: 'TEXT',
   });
   ensureColumns(db, 'metrics', {
     account: 'TEXT', account_user_id: 'TEXT', shares: 'INTEGER', avg_view_time: 'TEXT', rise_fans: 'TEXT',
@@ -110,7 +111,7 @@ export function addEvent(db, taskId, event, payload = null) {
 export function rowToTask(row) {
   if (!row) return null;
   const result = { ...row };
-  for (const name of ['topics', 'images', 'video', 'cover', 'subtitle', 'readback', 'verification', 'baseline_ids', 'baseline_note', 'last_error_detail', 'worker_launch', 'media_lineage', 'declarations']) {
+  for (const name of ['topics', 'required_topics', 'images', 'video', 'cover', 'subtitle', 'readback', 'verification', 'baseline_ids', 'baseline_note', 'last_error_detail', 'worker_launch', 'media_lineage', 'declarations']) {
     result[name] = row[`${name}_json`] ? JSON.parse(row[`${name}_json`]) : ['topics', 'images'].includes(name) ? [] : null;
     delete result[`${name}_json`];
   }

@@ -28,6 +28,7 @@ export function validatePublishInput(kwargs) {
   const title = validateTitle(kwargs.title);
   const body = validateBody(kwargs.content);
   const topics = validateTopics(kwargs.topics);
+  const requiredTopics = kwargs['required-topics'] ? validateTopics(kwargs['required-topics']) : null;
   const images = validateImages(kwargs.images);
   const video = kwargs.video ? path.resolve(String(kwargs.video)) : null;
   const cover = kwargs.cover ? path.resolve(String(kwargs.cover)) : null;
@@ -43,7 +44,7 @@ export function validatePublishInput(kwargs) {
     throw new ArgumentError('cover-timeout must be 10–900 seconds');
   }
   const prepareOnly = kwargs['prepare-only'] === true || kwargs['prepare-only'] === 'true';
-  return { title, body, topics, images, video, cover, declarations: validateDeclarations(kwargs),
+  return { title, body, topics, requiredTopics, images, video, cover, declarations: validateDeclarations(kwargs),
     prepareOnly, timeoutMs: timeoutSeconds * 1000, coverTimeoutMs: coverTimeoutSeconds * 1000 };
 }
 
@@ -251,13 +252,13 @@ export async function publishNote(page, kwargs) {
     await fillBody(page, input.body);
     await page.wait({ time: liveBrowser ? 0.2 : 0.4 });
     try {
-      activeTopics = await replaceTopics(page, input.topics);
+      activeTopics = await replaceTopics(page, input.topics, { requiredTopics: input.requiredTopics });
     } catch (error) {
       await fillBody(page, input.body);
       if (!String(error.message).includes('Visible suggestions: none')) throw error;
       await page.wait({ time: 0.5 });
       try {
-        activeTopics = await replaceTopics(page, input.topics);
+        activeTopics = await replaceTopics(page, input.topics, { requiredTopics: input.requiredTopics });
       } catch (retryError) {
         await fillBody(page, input.body);
         throw retryError;
@@ -421,6 +422,7 @@ cli({
     { name: 'video', help: 'Local video file; mutually exclusive with images' },
     { name: 'cover', help: 'Custom video cover image' },
     { name: 'topics', help: 'Comma-separated exact native topic names' },
+    { name: 'required-topics', help: 'Optional comma-separated subset of topics requiring exact dropdown match' },
     { name: 'original', help: 'Explicit original declaration: true or false; omitted leaves the current setting' },
     { name: 'ai-declaration', help: 'Explicit AI-generated declaration: true or false; omitted leaves the current setting' },
     { name: 'prepare-only', type: 'bool', default: false, help: 'Prepare and inspect the composer without invoking submission' },

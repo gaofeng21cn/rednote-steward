@@ -17,7 +17,14 @@ const output = value => process.stdout.write(`${JSON.stringify(value)}\n`);
 const progress = (phase, detail) => {
   if (process.env.XHS_OPS_PROGRESS === '1') process.stderr.write(`@@REDNOTE_PROGRESS@@${JSON.stringify({ phase, detail })}\n`);
 };
-if (command === 'steward-account') output([{ logged_in: true, userId: process.env.FAKE_USER_ID ||
+if (args[0] === 'profile' && command === 'list') {
+  const rows = state.profiles || [
+    { contextId: 'demo-profile', connected: true },
+    { contextId: 'second-profile', connected: true },
+  ];
+  process.stdout.write(rows.map(p => `  ${p.contextId} — ${p.connected ? 'connected' : 'disconnected'}`).join('\n') + '\n');
+}
+else if (command === 'steward-account') output([{ logged_in: true, userId: process.env.FAKE_USER_ID ||
   (process.env.FAKE_USER_ID_BY_PROFILE && process.env.OPENCLI_PROFILE === 'second-profile' ? 'demo-user-002' : 'demo-user-001'), username: 'Example creator', identitySource: 'fixture' }]);
 else if (command === 'inventory') output(state.notes.map(note => ({ id: note.noteId, title: note.title })));
 else if (command === 'steward-read-note') {
@@ -83,6 +90,21 @@ else if (['steward-publish','edit-note'].includes(command)) {
   if (process.env.FAKE_MODE === 'deleted-draft-note-unavailable-9129') {
     output({ error: { code: 'adapter_failed', message: '发布失败，此草稿原笔记不可用，请重新创建 (code=-9129)' } });
     process.exit(1);
+  }
+  if (command === 'edit-note') {
+    const existing = (state.notes || []).find(n => n.noteId === args[2]);
+    if (existing && args.includes('--images') && existing.mediaType === 'video') {
+      output({ error: { code: 'media_kind_mismatch', message: 'media_kind_mismatch: Video notes cannot replace media with images' } });
+      process.exit(1);
+    }
+    if (existing && (args.includes('--video') || args.includes('--cover')) && existing.mediaType === 'image') {
+      output({ error: { code: 'media_kind_mismatch', message: 'media_kind_mismatch: Video replacement and custom covers require an existing video note' } });
+      process.exit(1);
+    }
+    if (process.env.FAKE_FAIL_NOTE_ID && args[2] === process.env.FAKE_FAIL_NOTE_ID) {
+      output({ error: { code: 'selector_drift', message: 'Synthetic note-specific failure' } });
+      process.exit(1);
+    }
   }
   if (process.env.XHS_OPS_PROGRESS === '1') process.stderr.write('@@REDNOTE_PROGRESS@@{"phase":"prepared","detail":{"mediaReady":true}}\n');
   if (args.includes('--prepare-only')) {
@@ -167,5 +189,117 @@ else if (['steward-publish','edit-note'].includes(command)) {
       preCoverSource,
       source: row.cover?.url,
     } : null }]);
+} else if (command === 'steward-boards') {
+  const action = args[2] || 'list';
+  const uid = option('--user-id');
+  state.boards = state.boards || [];
+  if (action === 'list') {
+    output([{
+      action: 'list',
+      userId: uid,
+      totalBoards: state.boards.length,
+      publicBoards: state.boards.filter(b => b.privacy === 0),
+      privateBoards: state.boards.filter(b => b.privacy === 1),
+      boards: state.boards,
+    }]);
+  } else if (action === 'ensure') {
+    const specsRaw = args.includes('--specs') ? JSON.parse(option('--specs')) : [{
+      title: option('--title'),
+      desc: args.includes('--desc') ? option('--desc') : '',
+      privacy: (args.includes('--privacy') && option('--privacy') === 'private') ? 1 : 0,
+      order: 1,
+    }];
+    const ensured = [];
+    for (const [idx, sp] of specsRaw.entries()) {
+      let hit = state.boards.find(b => b.name === sp.title || b.id === sp.boardId);
+      const priv = sp.privacy === 1 || sp.privacy === 'private' ? 1 : 0;
+      if (hit) {
+        hit.name = sp.title;
+        hit.desc = sp.desc || '';
+        hit.privacy = priv;
+        ensured.push({ ...sp, boardId: hit.id, created: false, order: sp.order ?? idx + 1 });
+      } else {
+        const created = { id: `board_${state.boards.length + 1}`, name: sp.title, desc: sp.desc || '', privacy: priv, total: 0, covers: 0, notes: [] };
+        state.boards.push(created);
+        ensured.push({ ...sp, boardId: created.id, created: true, order: sp.order ?? idx + 1 });
+      }
+    }
+    save();
+    output([{ action: 'ensure', userId: uid, ensured, unlistedActions: [], boards: state.boards }]);
+  } else if (action === 'assign') {
+    const target = option('--board');
+    const hit = state.boards.find(b => b.id === target || b.name === target);
+    if (!hit) { process.stderr.write(`Board not found: ${target}\n`); process.exit(1); }
+    const noteIds = option('--notes').split(',').filter(Boolean);
+    hit.notes = [...new Set([...(hit.notes || []), ...noteIds])];
+    hit.total = hit.notes.length;
+    save();
+    output([{ action: 'assign', ok: true, userId: uid, boardId: hit.id, boardTitle: hit.name, assigned: noteIds, skipped: [], rateLimited: null }]);
+  } else if (action === 'reorder') {
+    const order = option('--order').split(',').filter(Boolean);
+    const reordered = order.map(tok => state.boards.find(b => b.id === tok || b.name === tok)).filter(Boolean);
+    state.boards = [...reordered, ...state.boards.filter(b => !reordered.includes(b))];
+    save();
+    output([{ action: 'reorder', userId: uid, reordered: reordered.map(b => ({ id: b.id, name: b.name })), boards: state.boards }]);
+  }
+} else if (command === 'steward-comments') {
+  const action = args[2] || 'mentions';
+  if (action === 'mentions') {
+    output([{
+      captured_at: '2026-12-21T00:00:00.000Z',
+      raw_mentions_loaded: (state.mentions || []).length,
+      owned_note_comments_count: (state.mentions || []).length,
+      items: state.mentions || [],
+    }]);
+  } else if (action === 'verify') {
+    const targets = JSON.parse(option('--targets-file'));
+    const notes = targets.map(t => ({
+      note_id: t.note_id,
+      note_title: t.note_title || '',
+      security_block: false,
+      comments: Object.fromEntries((t.comment_ids || []).map(cid => [cid, {
+        live: true,
+        author: 'Reader A',
+        text: (state.commentTexts && state.commentTexts[cid]) || 'Great explanation!',
+        time: '1h ago',
+        creator_replied: Boolean(state.repliedComments && state.repliedComments.includes(cid)),
+      }])),
+    }));
+    output([{ action: 'verify', notes }]);
+  } else if (action === 'reply') {
+    const rawPlan = JSON.parse(option('--plan-file'));
+    const items = Array.isArray(rawPlan) ? rawPlan : (rawPlan.items || []);
+    const outFile = args.includes('--out-file') ? option('--out-file') : '';
+    const receipts = [];
+    state.repliedComments = state.repliedComments || [];
+    for (const it of items) {
+      const actualText = (state.commentTexts && state.commentTexts[it.comment_id]) || '';
+      const matchedQuote = !actualText || actualText.includes(it.expected_snippet);
+      const status = state.repliedComments.includes(it.comment_id)
+        ? 'already_replied'
+        : (matchedQuote ? 'verified' : 'failed');
+      if (status === 'verified') state.repliedComments.push(it.comment_id);
+      const rec = {
+        label: it.label || `${it.note_id}:${it.comment_id}`,
+        note_id: it.note_id,
+        comment_id: it.comment_id,
+        status,
+        detail: matchedQuote ? { ok: true, replyCommentId: `rep_${it.comment_id}` } : { ok: false, reason: 'target_quote_mismatch' },
+        at: '2026-12-21T00:00:00.000Z',
+      };
+      if (outFile) fs.appendFileSync(outFile, `${JSON.stringify(rec)}\n`, { mode: 0o600 });
+      receipts.push(rec);
+    }
+    save();
+    output([{
+      action: 'reply',
+      ok: receipts.every(r => ['verified', 'already_replied'].includes(r.status)),
+      total: receipts.length,
+      verified: receipts.filter(r => r.status === 'verified').length,
+      alreadyReplied: receipts.filter(r => r.status === 'already_replied').length,
+      failed: receipts.filter(r => !['verified', 'already_replied'].includes(r.status)).length,
+      receipts,
+    }]);
+  }
 } else if (args[0] === 'doctor') output({ ok: true });
 else { process.stderr.write(`Unexpected fixture command: ${command}\n`); process.exitCode = 1; }

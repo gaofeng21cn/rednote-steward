@@ -253,4 +253,19 @@ Starting in `0.4.0`, Steward eliminates redundant subprocess spawns and page rel
 - **Multi-file batch carousel replacement**: Image-carousel edits transfer files in `512 KiB` chunks and attach replacement slides in a single multi-file `DataTransfer` batch (splitting into an anchor upload plus batch upload only when `existing + replacement > 18`), removing leading old tiles directly through Vue `.close-btn.click()` micro-steps.
 - **Per-account isolated browser parallelism**: Multiple accounts bound to separate Chrome `--user-data-dir` profiles and OpenCLI Bridge contexts can execute uploads, transcoding, and edits concurrently under per-account write leases while maintaining a safe `45–55 s` per-account submission cadence.
 
+## Multi-account orchestration, compliance preflight, boards, and comments
+
+Starting in `0.5.0`, Steward consolidates multi-account browser orchestration, queue self-healing, pre-flight compliance checks, profile boards, and guarded comment engagement into first-class CLI commands and MCP tools:
+
+- **Tiered topics, auto-board assignment, and pre-flight compliance (`preflight`, `ingest --compliance`)**:
+  - `post.json` accepts `requiredTopics` (strictly matched against platform dropdown nodes) and `optionalTopics` (gracefully degraded or skipped if unavailable), plus an optional `"board"` target (board ID or exact title) that is assigned automatically once publication or edit reaches `verified`.
+  - `xhs-ops preflight ./post.json --compliance general|medical-science` (or `ingest --compliance ...`) catches raw Markdown syntax leaks (`**bold**`, inline backticks, headings, raw `#topic[话题]#` tokens) and optional dual-surface popular-science moderation rules across `post.json` and `subtitles.srt` (permitting negated debunking context).
+- **Multi-account browser provisioning, UID auto-binding, and parallel execution**:
+  - `xhs-ops browser-profiles ensure --accounts acct1,acct2 --open` provisions isolated side-by-side Chrome `--user-data-dir` viewports (`30,55` and `775,55`, `730x860`) and inspects Chrome `Secure Preferences` for pending external-extension enablement (`8192`).
+  - `xhs-ops account auto-bind --specs '[...]'` probes connected OpenCLI profiles in background mode and binds matching logged-in platform user IDs automatically.
+  - `xhs-ops run-parallel --accounts acct1,acct2 --min-interval-sec 48` dispatches independent accounts concurrently while enforcing per-account write leases, natural per-account pacing, automatic Stage-2 cover recovery, `media_kind_mismatch` fast-fail unlocking, and per-note failure quarantine so a single bad edit target never head-of-line blocks an account queue.
+  - `xhs-ops heal [--account ALIAS] [--reconcile-quota]` reclaims crashed pre-submission dead-worker `running` leases and reconciles `-14000` daily-quota blockers after confirming inventory absence.
+- **Profile boards (`xhs-ops boards`) and 2-factor guarded comments (`xhs-ops comments`)**:
+  - `xhs-ops boards list|notes|ensure|assign|reorder --account ALIAS` manages public and private profile albums with anti-rate-limit pacing.
+  - `xhs-ops comments mentions|verify|reply --account ALIAS` audits incoming comment notifications on owned notes, verifies live nested thread reply state (detecting the creator's `"作者"` badge or display name), and enforces a 2-factor target quote check against `.engage-bar` before typing plus live DOM readback before recording `verified` receipts.
 

@@ -32,14 +32,14 @@ function toReadbackNoteSnapshot(noteId, row, declarations) {
   };
 }
 
-async function updateBodyAndTopics(page, current, content, topics) {
+async function updateBodyAndTopics(page, current, content, topics, requiredTopics = null) {
   if (normalizeForComparison(current.body) === normalizeForComparison(content)
     && sameTopics(current.topics, topics)) return topics;
 
   // Replacing the rich-text body clears its embedded topic nodes, so rebuild
   // the body and add the full requested set together.
   await fillBody(page, content);
-  return await replaceTopics(page, topics);
+  return await replaceTopics(page, topics, { requiredTopics });
 }
 
 cli({
@@ -58,6 +58,7 @@ cli({
     { name: 'title', default: '', help: 'Replacement title (max 20 characters; required unless --dry-run)' },
     { name: 'content', default: '', help: 'Replacement body without hashtags (required unless --dry-run)' },
     { name: 'topics', default: '', help: 'Comma-separated exact Xiaohongshu topics; empty removes topics when replacing the body' },
+    { name: 'required-topics', default: '', help: 'Optional comma-separated subset of topics requiring exact dropdown match' },
     { name: 'images', default: '', help: 'Comma-separated complete image list in display order; empty keeps existing images' },
     { name: 'video', default: '', help: 'Replacement video file; empty keeps existing video' },
     { name: 'cover', default: '', help: 'Custom video cover; may be used alone to preserve the saved video' },
@@ -74,6 +75,7 @@ cli({
     const title = kwargs['dry-run'] ? String(kwargs.title ?? '').trim() : validateTitle(kwargs.title);
     const content = kwargs['dry-run'] ? String(kwargs.content ?? '').trim() : validateBody(kwargs.content);
     const topics = validateTopics(kwargs.topics);
+    const requiredTopics = kwargs['required-topics'] ? validateTopics(kwargs['required-topics']) : null;
     const images = validateImages(kwargs.images);
     const video = validateVideo(kwargs.video);
     const cover = kwargs.cover ? validateImages(kwargs.cover) : [];
@@ -103,10 +105,16 @@ cli({
       }, 15_000, 350, 'initial saved video source');
     }
     if (images.length && before.mediaType === 'video') {
-      throw new CommandExecutionError('Video notes cannot replace media with images');
+      const err = new CommandExecutionError('media_kind_mismatch: Video notes cannot replace media with images');
+      err.code = 'media_kind_mismatch';
+      err.detail = { expectedMediaType: 'image', observedMediaType: before.mediaType };
+      throw err;
     }
     if (editsVideo && before.mediaType !== 'video') {
-      throw new CommandExecutionError('Video replacement and custom covers require an existing video note');
+      const err = new CommandExecutionError('media_kind_mismatch: Video replacement and custom covers require an existing video note');
+      err.code = 'media_kind_mismatch';
+      err.detail = { expectedMediaType: 'video', observedMediaType: before.mediaType };
+      throw err;
     }
     const savedVideoSource = videoSourceIdentity(before.video?.src);
     if (cover.length && !video && !savedVideoSource) {
@@ -137,7 +145,7 @@ cli({
     let declarations = null;
     const fillCopyFieldsOnce = async () => {
       if (before.title !== title) await fillTitle(page, title);
-      activeTopics = await updateBodyAndTopics(page, before, content, topics);
+      activeTopics = await updateBodyAndTopics(page, before, content, topics, requiredTopics);
       declarations = await applyDeclarations(page, desiredDeclarations);
       copyFilledDuringVideoUpload = true;
     };
@@ -173,7 +181,7 @@ cli({
     }
     if (!copyFilledDuringVideoUpload) {
       if (before.title !== title) await fillTitle(page, title);
-      activeTopics = await updateBodyAndTopics(page, before, content, topics);
+      activeTopics = await updateBodyAndTopics(page, before, content, topics, requiredTopics);
       await replaceImages(page, images);
       declarations = await applyDeclarations(page, desiredDeclarations);
     } else {
@@ -186,7 +194,7 @@ cli({
       || !sameTopics(prepared.topics, activeTopics))) {
       if (prepared.title !== title) await fillTitle(page, title);
       await fillBody(page, content);
-      activeTopics = await replaceTopics(page, topics);
+      activeTopics = await replaceTopics(page, topics, { requiredTopics });
       await page.wait({ time: typeof page.cdp === 'function' ? 0.25 : 0.4 });
       prepared = await readEditor(page);
     }
@@ -263,7 +271,7 @@ cli({
         preCoverSource,
       };
       if (videoSaved.title !== title) await fillTitle(page, title);
-      activeTopics = await updateBodyAndTopics(page, videoSaved, content, activeTopics);
+      activeTopics = await updateBodyAndTopics(page, videoSaved, content, activeTopics, requiredTopics);
       await applyDeclarations(page, desiredDeclarations);
       const coverPrepared = await readEditor(page);
       if (!coverPrepared || coverPrepared.title !== title
