@@ -82,6 +82,20 @@ test('M-WP4 Chaos Scenario 4: account soft-block cooldown never quarantines inno
     const nextMorningMs = Date.parse(qOut.cooldownUntil) + 1000;
     assert.equal(guard.getAccountState('dr-mie', { nowMs: nextMorningMs }).dispatchAllowed, true);
 
+    // 1b. Security rate-limit (300013) -> account enters 90m cooldown, 0 episodes quarantined
+    const secOut = guard.recordOutcome({
+      accountId: 'traveling-anthropologist',
+      episodeKey: 'ta:s07:ep01',
+      error: Object.assign(new Error('security_rate_limit_300013: website-login/error?error_code=300013'), { code: 'SECURITY_RATE_LIMIT_300013' }),
+      nowMs: baseMs,
+    });
+    assert.equal(secOut.accountState, 'cooldown');
+    assert.equal(secOut.accountAction, 'cooldown_90m_security_300013');
+    assert.equal(secOut.episodeQuarantined, false);
+    assert.equal(guard.getEpisodeState('ta:s07:ep01', 'traveling-anthropologist').state, 'eligible');
+    assert.equal(Date.parse(secOut.cooldownUntil) - baseMs, 90 * 60 * 1000);
+    assert.equal(guard.getAccountState('traveling-anthropologist', { nowMs: baseMs + 91 * 60 * 1000 }).dispatchAllowed, true);
+
     // 2. Original declaration cap -> auto-downgrades original for today, 0 episodes quarantined
     const origOut = guard.recordOutcome({
       accountId: 'traveling-anthropologist',

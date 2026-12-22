@@ -26,6 +26,14 @@ test('page classification uses the observed path and ignores redirect query text
   assert.throws(() => assertCreatorLocation('https://creator.xiaohongshu.com/website-login/captcha?redirect=/publish'),
     error => error.code === 'VERIFICATION_REQUIRED');
   assert.throws(() => assertCreatorLocation('https://example.invalid/?next=creator.xiaohongshu.com'), /left.*origin/);
+  assert.throws(
+    () => assertCreatorLocation('https://www.xiaohongshu.com/website-login/error?httpStatus=461&error_code=300013&error_msg=%E6%A3%80%E6%B5%8B%E5%88%B0%E5%BC%82%E5%B8%B8%E8%AE%BF%E9%97%AE'),
+    error => error.code === 'SECURITY_RATE_LIMIT_300013',
+  );
+  assert.throws(
+    () => assertCreatorLocation('https://creator.xiaohongshu.com/publish/update?error_code=300013'),
+    error => error.code === 'SECURITY_RATE_LIMIT_300013',
+  );
 });
 
 test('publish rejects mixed media and cover without video before browser use', async () => {
@@ -981,15 +989,72 @@ test('publishNote aborts before submit when custom cover reverts after settle', 
   assert.equal(driftFixture.events.includes('submit'), false);
 });
 
-test('submitEdit immediately classifies -14000 quota, verification, and deleted-manuscript / 原内容已删除 toasts', async () => {
+test('openEditor falls back to page.goto when router.push leaves location on /publish/publish', async () => {
+  const noteId = '000000000000000000000002';
+  let href = 'https://creator.xiaohongshu.com/publish/publish?source=official';
+  const gotos = [];
+  const title = { offsetParent: {} };
+  const document = {
+    querySelector: () => ({ __vue_app__: { config: { globalProperties: { $router: { push: async () => {}, replace: async () => {} } } } } }),
+    querySelectorAll: selector => selector.includes('placeholder') ? [title] : [],
+    body: { firstElementChild: null, innerText: '' },
+  };
+  const page = {
+    cdp: async () => ({}),
+    wait: async () => {},
+    goto: async url => {
+      gotos.push(url);
+      href = url;
+    },
+    evaluate: async source => {
+      const result = vm.runInNewContext(`(${source})`, { document, location: { href }, URL, URLSearchParams, String });
+      return typeof result === 'function' ? await result() : result;
+    },
+  };
+  await openEditor(page, noteId, 'normal');
+  assert.deepEqual(gotos, [`https://creator.xiaohongshu.com/publish/update?id=${noteId}&noteType=normal`]);
+});
+
+test('openEditor and waitForEditor fast-fail immediately on 300013 redirect or security text', async () => {
+  const noteId = '000000000000000000000003';
+  let waits = 0;
+  const redirectPage = {
+    goto: async () => {},
+    wait: async () => { waits++; },
+    evaluate: async source => evaluate(source, {
+      document: { querySelectorAll: () => [], body: { innerText: '' } },
+      location: { href: 'https://www.xiaohongshu.com/website-login/error?httpStatus=461&error_code=300013&error_msg=%E6%A3%80%E6%B5%8B%E5%88%B0%E5%BC%82%E5%B8%B8%E8%AE%BF%E9%97%AE' },
+      URL,
+    }),
+  };
+  await assert.rejects(openEditor(redirectPage, noteId, 'normal'), error => error.code === 'SECURITY_RATE_LIMIT_300013');
+  assert.equal(waits, 0);
+
+  const textPage = {
+    goto: async () => {},
+    wait: async () => { waits++; },
+    evaluate: async source => evaluate(source, {
+      document: { querySelectorAll: () => [], body: { innerText: '由于安全限制，检测到异常访问，请稍后再试' } },
+      location: { href: `https://creator.xiaohongshu.com/publish/update?id=${noteId}&noteType=normal` },
+      URL,
+    }),
+  };
+  await assert.rejects(openEditor(textPage, noteId, 'normal'), error => error.code === 'SECURITY_RATE_LIMIT_300013');
+  assert.equal(waits, 0);
+});
+
+test('submitEdit immediately classifies -14000 quota, 300013 security rate-limit, 100024 edit cap, verification, and deleted-manuscript / 原内容已删除 toasts', async () => {
   for (const [toastText, expectedCode] of [
     ['今日发布数达到上限 (-14000)', 'daily_quota_exceeded'],
+    ['检测到异常访问 (error_code=300013)', 'SECURITY_RATE_LIMIT_300013'],
+    ['修改次数已达上限，不可继续修改 (code=100024)', 'note_edit_cap_100024'],
     ['请先完成安全验证', 'verification_required'],
     ['此笔记原稿不存在，必须重新发布', 'deleted_manuscript_requires_republish'],
     ['原内容已删除', 'deleted_manuscript_requires_republish'],
     ['该笔记已删除', 'deleted_manuscript_requires_republish'],
   ]) {
     let call = 0;
+    let waits = 0;
     const host = { offsetParent: {}, getBoundingClientRect: () => ({ width: 100, height: 30 }), _onPublish() {} };
     const toast = {
       innerText: toastText,
@@ -997,7 +1062,7 @@ test('submitEdit immediately classifies -14000 quota, verification, and deleted-
       getBoundingClientRect: () => ({ width: 120, height: 32 }),
     };
     const page = {
-      wait: async () => {},
+      wait: async () => { waits++; },
       evaluate: async source => {
         call++;
         if (call === 1) {
@@ -1011,6 +1076,7 @@ test('submitEdit immediately classifies -14000 quota, verification, and deleted-
       },
     };
     await assert.rejects(submitEdit(page), error => error.code === expectedCode);
+    assert.equal(waits, 0);
   }
 });
 

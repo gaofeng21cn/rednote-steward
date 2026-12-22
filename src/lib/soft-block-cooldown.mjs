@@ -52,6 +52,23 @@ export function classifyPublishFailure(errorOrMessage) {
     };
   }
   if (
+    code === 'security_rate_limit_300013'
+    || low.includes('security_rate_limit_300013')
+    || low.includes('error_code=300013')
+    || low.includes('website-login/error')
+    || /(?<![0-9])300013(?![0-9])/.test(raw)
+    || raw.includes('检测到异常访问')
+    || raw.includes('由于安全限制')
+    || raw.includes('安全限制')
+  ) {
+    return {
+      kind: 'soft_block',
+      category: 'security_rate_limit_300013',
+      quarantineEpisode: false,
+      pauseAccountOnly: false,
+    };
+  }
+  if (
     code === 'original_declaration_cap'
     || low.includes('original declaration control is unsupported')
     || raw.includes('原创声明次数已达上限')
@@ -387,6 +404,24 @@ export class AccountSoftBlockStateMachine {
             ok: false,
             classification: cls,
             accountAction: 'cooldown_until_next_day_0005',
+            accountState: 'cooldown',
+            cooldownUntil: untilIso,
+            episodeQuarantined: false,
+            quarantinedCount: this._countQuarantined(db),
+          };
+        }
+
+        if (cls.category === 'security_rate_limit_300013') {
+          const untilIso = new Date(nowMs + 90 * 60 * 1000).toISOString();
+          db.prepare(`
+            UPDATE account_runtime_states
+            SET state = 'cooldown', epoch = ?, cooldown_until = ?, cooldown_reason = ?, updated_at = ?
+            WHERE account_id = ? AND epoch = ?
+          `).run(nextEpoch, untilIso, 'security_rate_limit_300013', nowIso, String(accountId), acct.epoch);
+          return {
+            ok: false,
+            classification: cls,
+            accountAction: 'cooldown_90m_security_300013',
             accountState: 'cooldown',
             cooldownUntil: untilIso,
             episodeQuarantined: false,

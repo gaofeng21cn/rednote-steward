@@ -26,6 +26,17 @@ test('classifyExecutionBreakpoint detects quota, captcha, auth and ignores unrel
   );
   assert.equal(quotaFromResponse.kind, 'daily_quota_exceeded');
 
+  const sec = classifyExecutionBreakpoint(
+    { code: 'SECURITY_RATE_LIMIT_300013', message: 'https://www.xiaohongshu.com/website-login/error?error_code=300013' },
+    null,
+    { now },
+  );
+  assert.equal(sec.kind, 'security_rate_limit_300013');
+  assert.equal(sec.platformCode, 300013);
+  assert.equal(sec.stopBatch, true);
+  assert.equal(sec.pauseQueue, true);
+  assert.equal(Date.parse(sec.retryAfter) - now.getTime(), 90 * 60 * 1000);
+
   const captcha = classifyExecutionBreakpoint(new Error('安全验证 required (captcha)'));
   assert.equal(captcha.kind, 'verification_required');
   assert.equal(captcha.stopBatch, true);

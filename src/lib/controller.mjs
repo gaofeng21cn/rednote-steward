@@ -1104,6 +1104,20 @@ export class Controller {
       if (mediaKindMismatchRejected && (!error.code || error.code === 'adapter_failed')) {
         error.code = 'media_kind_mismatch';
       }
+      const securityRateLimitRejected = !reachedPlatformAccepted
+        && (breakpoint?.kind === 'security_rate_limit_300013'
+          || String(error?.code || '').toLowerCase() === 'security_rate_limit_300013'
+          || /security_rate_limit_300013|error_code=300013|website-login\/error/i.test(errSignal));
+      if (securityRateLimitRejected && (!error.code || error.code === 'adapter_failed' || error.code === 'SECURITY_RATE_LIMIT_300013')) {
+        error.code = 'security_rate_limit_300013';
+      }
+      const noteEditCapRejected = task.kind === 'edit'
+        && !reachedPlatformAccepted
+        && (String(error?.code || '').toLowerCase() === 'note_edit_cap_100024'
+          || /note_edit_cap_100024|code=100024|修改次数已达上限|不可继续修改/i.test(errSignal));
+      if (noteEditCapRejected && (!error.code || error.code === 'adapter_failed')) {
+        error.code = 'note_edit_cap_100024';
+      }
       const detail = {
         ...(error.detail || error.details || {}),
         ...(breakpoint ? { breakpoint } : {}),
@@ -1115,8 +1129,16 @@ export class Controller {
           mediaKindMismatch: true,
           remediation: 'Target note media type differs from package media type; preserve existing note or supply matching media.',
         } : {}),
+        ...(securityRateLimitRejected ? {
+          securityRateLimit: true,
+          remediation: 'Pause this account for 90-minute security cooldown before retrying.',
+        } : {}),
+        ...(noteEditCapRejected ? {
+          noteEditCapReached: true,
+          remediation: 'Xiaohongshu reached per-note edit limit (code=100024); preserve current note or decide explicitly on fresh republish.',
+        } : {}),
       };
-      const cleanTerminalReject = !writeStarted || deletedManuscriptRejected || mediaKindMismatchRejected;
+      const cleanTerminalReject = !writeStarted || deletedManuscriptRejected || mediaKindMismatchRejected || securityRateLimitRejected || noteEditCapRejected;
       const state = cleanTerminalReject ? 'failed' : 'needs_review';
       const terminalPhase = !writeStarted
         ? 'preflight_failed'
@@ -1124,7 +1146,11 @@ export class Controller {
           ? 'deleted_manuscript_requires_republish'
           : mediaKindMismatchRejected
             ? 'media_kind_mismatch'
-            : null;
+            : securityRateLimitRejected
+              ? 'security_rate_limit_300013'
+              : noteEditCapRejected
+                ? 'note_edit_cap_100024'
+                : null;
       this.update(id, state, { last_error: error.message, last_error_code: error.code || null,
         last_error_detail_json: serialize(Object.keys(detail).length ? detail : null),
         ...(terminalPhase ? { phase: terminalPhase, phase_at: now() } : {}) }, state,
@@ -1537,10 +1563,12 @@ export class Controller {
         if (!res.ok && res.taskId) {
           const failedTask = this.show(res.taskId).task;
           const srcNid = failedTask?.source_note_id;
-          if (srcNid) {
+          const isSoftBlockAccountLimit = res.errorCode === 'security_rate_limit_300013'
+            || res.breakpoint?.kind === 'security_rate_limit_300013';
+          if (srcNid && !isSoftBlockAccountLimit) {
             const prev = noteFailureState.get(srcNid) || { failures: 0, cooldownUntil: 0, quarantined: false };
             const failures = prev.failures + 1;
-            const terminalCode = ['deleted_manuscript_requires_republish', 'media_kind_mismatch'].includes(res.errorCode);
+            const terminalCode = ['deleted_manuscript_requires_republish', 'media_kind_mismatch', 'note_edit_cap_100024'].includes(res.errorCode);
             const quarantined = terminalCode || failures >= Math.max(1, Number(maxNoteFailures) || 2);
             noteFailureState.set(srcNid, {
               failures,

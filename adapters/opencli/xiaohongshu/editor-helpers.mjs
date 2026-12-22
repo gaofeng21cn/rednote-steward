@@ -18,9 +18,10 @@ import {
 } from '../../../src/lib/resilience.mjs';
 import { hydrateOriginalStatementPermission } from './declarations.mjs';
 import { ensureLockFreePage, pumpCompositorFrame } from './lockfree.mjs';
-import { assertCreatorLocation } from './page-check.mjs';
+import { assertCreatorLocation, detectSecurityRateLimitUrl } from './page-check.mjs';
 import {
   ArgumentError,
+  CliError,
   CommandExecutionError,
   TimeoutError,
 } from '@jackwener/opencli/errors';
@@ -157,6 +158,21 @@ const DELETED_NOTE_TOAST_SOURCE =
   '此草稿原笔记不可用|草稿原笔记不可用|原笔记不可用|原笔记.{0,8}不可用.{0,12}重新创建|code=-9129|' +
   '原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|' +
   '笔记不存在(?:或已删除)?|(?:该|此)笔记不存在';
+const SECURITY_RATE_LIMIT_TEXT_SOURCE =
+  'error_code=300013|(?<![0-9])300013(?![0-9])|由于安全限制|安全限制|检测到异常访问|访问频次异常';
+const NOTE_EDIT_CAP_100024_SOURCE =
+  'code=100024|(?<![0-9])100024(?![0-9])|修改次数已达上限|不可继续修改';
+
+function throwIfSecurityRateLimitUrl(href) {
+  const rateLimit = detectSecurityRateLimitUrl(href);
+  if (!rateLimit) return;
+  throw new CliError(
+    'SECURITY_RATE_LIMIT_300013',
+    `security_rate_limit_300013: Xiaohongshu security rate-limit (code=${rateLimit.code}${rateLimit.errorMsg ? `, ${rateLimit.errorMsg}` : ''}) at ${new URL(rateLimit.url).origin}${new URL(rateLimit.url).pathname}`,
+    'Pause this account for security cooldown before retrying.',
+    78,
+  );
+}
 
 async function waitForEditor(page) {
   await ensureLockFreePage(page);
@@ -165,10 +181,15 @@ async function waitForEditor(page) {
       page,
       async () => {
         const probe = await page.evaluate(
-          `((titleSelector, deletedSource) => {
+          `((titleSelector, deletedSource, securitySource) => {
+            const curHref = typeof location !== 'undefined' ? String(location.href || '') : '';
+            if (/website-login\\/error/i.test(curHref) || /(?:[?&])error_code=300013(?:&|$)/i.test(curHref)) {
+              return { securityRateLimitUrl: curHref };
+            }
             const title = Array.from(document.querySelectorAll(titleSelector)).find((el) => el.offsetParent !== null);
             if (title) return title ? 'ready' : '';
             const deletedRe = new RegExp(deletedSource);
+            const securityRe = new RegExp(securitySource);
             const collectTexts = (root, out) => {
               if (!root || typeof root.querySelectorAll !== 'function') return;
               for (const el of Array.from(root.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], [class*="empty"], .d-message, .d-toast'))) {
@@ -181,11 +202,61 @@ async function waitForEditor(page) {
               }
             };
             const texts = [];
-            if (typeof document !== 'undefined') collectTexts(document, texts);
+            if (typeof document !== 'undefined') {
+              collectTexts(document, texts);
+              if (document.body && typeof document.body.innerText === 'string') {
+                const editorTexts = new Set(
+                  Array.from(typeof document.body.querySelectorAll === 'function' ? document.body.querySelectorAll('.tiptap, .ProseMirror, [contenteditable="true"]') : [])
+                    .flatMap((ed) => String(ed.innerText || ed.textContent || '').split(String.fromCharCode(10)))
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                );
+                for (const line of document.body.innerText.split(String.fromCharCode(10))) {
+                  const t = line.trim();
+                  if (t && t.length < 160 && !editorTexts.has(t)) texts.push(t);
+                }
+              }
+            }
+            const secHit = texts.find((t) => securityRe.test(t));
+            if (secHit) return { securityRateLimitText: secHit, url: curHref };
             const hit = texts.find((t) => deletedRe.test(t));
-            return hit ? { deletedToast: hit } : '';
-          })(${JSON.stringify(TITLE_SELECTOR)}, ${JSON.stringify(DELETED_NOTE_TOAST_SOURCE)})`,
+            if (hit) return { deletedToast: hit };
+            if (curHref) {
+              try {
+                const parsed = new URL(curHref);
+                if (/(?:^|\\/)(captcha|verify|verification|risk-control|security-check)(?:\\/|$)/i.test(parsed.pathname)) {
+                  return { verificationUrl: curHref };
+                }
+              } catch {}
+            }
+            return '';
+          })(${JSON.stringify(TITLE_SELECTOR)}, ${JSON.stringify(DELETED_NOTE_TOAST_SOURCE)}, ${JSON.stringify(SECURITY_RATE_LIMIT_TEXT_SOURCE)})`,
         );
+        if (probe && typeof probe === 'object' && probe.securityRateLimitUrl) {
+          throwIfSecurityRateLimitUrl(probe.securityRateLimitUrl);
+          throw new CliError(
+            'SECURITY_RATE_LIMIT_300013',
+            `security_rate_limit_300013: Xiaohongshu redirected to security rate-limit (${probe.securityRateLimitUrl})`,
+            'Pause this account for security cooldown before retrying.',
+            78,
+          );
+        }
+        if (probe && typeof probe === 'object' && probe.securityRateLimitText) {
+          throw new CliError(
+            'SECURITY_RATE_LIMIT_300013',
+            `security_rate_limit_300013: ${probe.securityRateLimitText}`,
+            'Pause this account for security cooldown before retrying.',
+            78,
+          );
+        }
+        if (probe && typeof probe === 'object' && probe.verificationUrl) {
+          throw new CliError(
+            'VERIFICATION_REQUIRED',
+            `Xiaohongshu requires account verification: ${probe.verificationUrl}`,
+            'Complete the visible platform verification, then inspect the current task before continuing.',
+            77,
+          );
+        }
         if (probe && typeof probe === 'object' && probe.deletedToast) {
           const err = new CommandExecutionError(
             `deleted_manuscript_requires_republish: ${probe.deletedToast} — Original note or backing manuscript was deleted on Xiaohongshu; publish a fresh replacement note (kind: "publish", replacesNoteId) and run catalog consolidate`,
@@ -200,7 +271,7 @@ async function waitForEditor(page) {
       'Xiaohongshu note editor',
     );
   } catch (error) {
-    if (error?.code !== 'deleted_manuscript_requires_republish') {
+    if (!['deleted_manuscript_requires_republish', 'SECURITY_RATE_LIMIT_300013', 'VERIFICATION_REQUIRED', 'AUTH_REQUIRED'].includes(error?.code)) {
       await captureDomDriftSnapshot(page, {
         workspaceDir: process.env.REDNOTE_STEWARD_WORKSPACE || null,
         reason: 'waitForEditor_timeout',
@@ -210,6 +281,10 @@ async function waitForEditor(page) {
   }
 }
 
+function readHrefSafe(page) {
+  return Promise.resolve().then(() => page.evaluate('String(location.href || "")')).then(String, () => '');
+}
+
 async function openEditor(page, noteId, noteType = 'normal') {
   const targetUrl = editUrl(noteId, noteType);
   let spaRouted = false;
@@ -217,17 +292,23 @@ async function openEditor(page, noteId, noteType = 'normal') {
     try {
       const origin = new URL(targetUrl).origin;
       const hasBoundPage = typeof page?.getActivePage !== 'function' || Boolean(page.getActivePage());
-      const curHref = hasBoundPage
-        ? String(await page.evaluate('String(location.href || "")').catch(() => ''))
-        : '';
+      const curHref = hasBoundPage ? await readHrefSafe(page) : '';
+      throwIfSecurityRateLimitUrl(curHref);
       if (!curHref.startsWith(origin)) {
         await page.goto(`${origin}/publish/publish?source=official`);
         await ensureLockFreePage(page);
         await page.wait({ time: 2.0 });
+        throwIfSecurityRateLimitUrl(await readHrefSafe(page));
       }
       await hydrateOriginalStatementPermission(page);
+      throwIfSecurityRateLimitUrl(await readHrefSafe(page));
       const sameTarget = Boolean(await page.evaluate(`((editPath, id) => {
-        return location.pathname === editPath && new URLSearchParams(location.search).get('id') === id;
+        try {
+          const u = new URL(String(location.href || ''));
+          return u.pathname === editPath && u.searchParams.get('id') === id;
+        } catch {
+          return false;
+        }
       })(${JSON.stringify(EDIT_PATH)}, ${JSON.stringify(noteId)})`).catch(() => false));
       if (sameTarget) {
         await page.evaluate(`(async () => {
@@ -240,19 +321,32 @@ async function openEditor(page, noteId, noteType = 'normal') {
         })()`).catch(() => {});
         await page.wait({ time: 0.25 });
       }
-      spaRouted = Boolean(await page.evaluate(`(async (editPath, id, nType) => {
+      const pushed = Boolean(await page.evaluate(`(async (editPath, id, nType) => {
         const appEl = document.querySelector('#app') || document.querySelector('#web') || document.body?.firstElementChild;
         const router = appEl?.__vue_app__?.config?.globalProperties?.$router;
         if (!router || typeof router.push !== 'function') return false;
         await router.push({ path: editPath, query: { id, noteType: nType } });
         return true;
       })(${JSON.stringify(EDIT_PATH)}, ${JSON.stringify(noteId)}, ${JSON.stringify(noteType)})`));
-    } catch {
+      if (pushed) {
+        await page.wait({ time: 0.25 });
+        const afterHref = await readHrefSafe(page);
+        throwIfSecurityRateLimitUrl(afterHref);
+        try {
+          const u = new URL(afterHref);
+          spaRouted = u.origin === origin && u.pathname === EDIT_PATH && u.searchParams.get('id') === noteId;
+        } catch {
+          spaRouted = false;
+        }
+      }
+    } catch (error) {
+      if (error?.code === 'SECURITY_RATE_LIMIT_300013') throw error;
       spaRouted = false;
     }
   }
   if (!spaRouted) {
     await page.goto(targetUrl);
+    throwIfSecurityRateLimitUrl(await readHrefSafe(page));
   }
   await ensureLockFreePage(page);
   await waitForEditor(page);
@@ -1400,9 +1494,9 @@ async function submitEdit(page) {
     await waitFor(
       page,
       async () => {
-        const res = await page.evaluate(`((deletedSource) => {
+        const res = await page.evaluate(`((deletedSource, securitySource, editCapSource) => {
           const url = String(location.href);
-          if (url.includes(${JSON.stringify(SUCCESS_PATH)})) return { url, quotaToast: '', verifyToast: '', missingManuscriptToast: '', onEditPage: false, uploadPending: false, btnIdle: false };
+          if (url.includes(${JSON.stringify(SUCCESS_PATH)})) return { url, quotaToast: '', verifyToast: '', missingManuscriptToast: '', securityRateLimitToast: '', noteEditCapToast: '', onEditPage: false, uploadPending: false, btnIdle: false };
           const isVis = el => {
             if (!el) return false;
             if (typeof getComputedStyle === 'function') {
@@ -1471,9 +1565,13 @@ async function submitEdit(page) {
           }
           const candidates = [...toasts, ...latchedToasts, ...apiErrors, ...nonEditorBodyLines];
           const deletedRe = new RegExp(deletedSource);
+          const securityRe = new RegExp(securitySource);
+          const editCapRe = new RegExp(editCapSource);
           const quotaToast = candidates.find(t => /今日发布数达到上限|发布数达到上限|发布次数已达上限|明天再试|-14000/.test(t)) || '';
           const verifyToast = candidates.find(t => /验证码|人机验证|安全验证|滑块验证/.test(t)) || '';
           const missingManuscriptToast = candidates.find(t => deletedRe.test(t)) || '';
+          const securityRateLimitToast = candidates.find(t => securityRe.test(t)) || '';
+          const noteEditCapToast = candidates.find(t => editCapRe.test(t)) || '';
           const progressEls = qsa('[class*="uploading"], [class*="upload"][class*="progress"], [class*="transcoding"], [class*="progress-bar"], [role="progressbar"]').filter(isVis);
           const net = typeof window !== 'undefined' ? window.__stewardReplaceNet : null;
           const netBusy = Boolean(net && net.epoch > 0 && (net.inFlight > 0 || (net.started > 0 && Date.now() - net.lastActivityAt < 1800)));
@@ -1494,13 +1592,28 @@ async function submitEdit(page) {
             quotaToast,
             verifyToast,
             missingManuscriptToast,
-            hasToastError: errorSignalPool.some(t => /失败|错误|异常|限制|频繁|原稿不存在|必须重新发布|已删除|不存在|不可编辑|无法/.test(t)),
+            securityRateLimitToast,
+            noteEditCapToast,
+            hasToastError: errorSignalPool.some(t => /失败|错误|异常|限制|频繁|原稿不存在|必须重新发布|已删除|不存在|不可编辑|无法|修改次数已达上限|不可继续修改|100024|300013/.test(t)),
             onEditPage: url.includes(${JSON.stringify(EDIT_PATH)}),
             uploadPending: progressEls.length > 0 || netBusy,
             btnIdle,
           };
-        })(${JSON.stringify(DELETED_NOTE_TOAST_SOURCE)})`);
+        })(${JSON.stringify(DELETED_NOTE_TOAST_SOURCE)}, ${JSON.stringify(SECURITY_RATE_LIMIT_TEXT_SOURCE)}, ${JSON.stringify(NOTE_EDIT_CAP_100024_SOURCE)})`);
         const url = typeof res === 'string' ? res : String(res?.url || '');
+        if (detectSecurityRateLimitUrl(url) || (typeof res === 'object' && res?.securityRateLimitToast)) {
+          throw new CliError(
+            'SECURITY_RATE_LIMIT_300013',
+            `security_rate_limit_300013: ${res?.securityRateLimitToast || url}`,
+            'Pause this account for security cooldown before retrying.',
+            78,
+          );
+        }
+        if (typeof res === 'object' && res?.noteEditCapToast) {
+          const err = new CommandExecutionError(`note_edit_cap_100024: ${res.noteEditCapToast}`);
+          err.code = 'note_edit_cap_100024';
+          throw err;
+        }
         if (typeof res === 'object' && res?.quotaToast) {
           const err = new CommandExecutionError(`daily_quota_exceeded (-14000): ${res.quotaToast}`);
           err.code = 'daily_quota_exceeded';
@@ -1537,7 +1650,7 @@ async function submitEdit(page) {
       'Xiaohongshu edit confirmation',
     );
   } catch (error) {
-    if (!['daily_quota_exceeded', 'verification_required', 'deleted_manuscript_requires_republish'].includes(error?.code)) {
+    if (!['daily_quota_exceeded', 'verification_required', 'deleted_manuscript_requires_republish', 'SECURITY_RATE_LIMIT_300013', 'note_edit_cap_100024'].includes(error?.code)) {
       try {
         const state = await page.evaluate(`(() => {
           const isVis = el => {

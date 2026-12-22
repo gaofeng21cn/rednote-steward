@@ -899,6 +899,34 @@ test('deleted_manuscript_requires_republish (including raw 原内容已删除 & 
   }
 });
 
+test('security_rate_limit_300013 and note_edit_cap_100024 fail edit cleanly and release account write lease', async t => {
+  for (const [mode, expectedCode, detailFlag] of [
+    ['security-rate-limit-300013', 'security_rate_limit_300013', 'securityRateLimit'],
+    ['note-edit-cap-100024', 'note_edit_cap_100024', 'noteEditCapReached'],
+  ]) {
+    const f = await videoEdit(t, { cover: true });
+    const rejected = await command(['run', f.id], { ...f.env, FAKE_MODE: mode });
+    assert.equal(rejected.code, 1);
+    assert.equal(rejected.json.state, 'failed');
+    assert.equal(rejected.json.errorCode, expectedCode);
+
+    const show = (await command(['show', f.id], f.env)).json;
+    assert.equal(show.task.state, 'failed');
+    assert.equal(show.task.phase, expectedCode);
+    assert.equal(show.task.last_error_detail[detailFlag], true);
+
+    if (mode === 'security-rate-limit-300013') {
+      assert.equal(rejected.json.queuePaused, true);
+      assert.equal(rejected.json.breakpoint.kind, 'security_rate_limit_300013');
+    } else {
+      const replacement = await f.queued('Follow-up publish');
+      const pubRes = await command(['run', replacement.id], f.env);
+      assert.equal(pubRes.code, 0, pubRes.stderr);
+      assert.equal(pubRes.json.state, 'verified');
+    }
+  }
+});
+
 test('single-session inline edit baseline + observedNote readback and identity TTL cache eliminate redundant readNote/account spawns', async t => {
   const f = await videoEdit(t, { cover: true });
   const readLog = path.join(f.root, 'inline-reads.log');
