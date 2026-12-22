@@ -149,9 +149,9 @@ const GRAPHIC_GORE_RE = /清醒锯腿|活生生锯断|活生生锯开|嘴咬血�
 const VIOLENT_MANIPULATION_RE = /(?:高速|猛力|大力)?暴力(?:旋颈)?(?:推拿|正骨|复位|按摩|扳脖子|掰脖子|扭脖子)|(?:猛|大力|使劲|乱|暴力)?(?:掰|扳)脖子|把脖子(?:掰|扳|扭)得咔哒响|盲目强行旋颈|\bhigh-velocity\s+(?:neck|cervical)\s+manipulation\b|\bforceful\s+(?:high-velocity\s+)?neck\s+(?:cracking|manipulation)\b|\bforce-crack(?:ing)?\s+(?:your\s+)?neck\b/gi;
 const STREET_IV_INFUSION_RE = /(?:输|打|挂|排队输)(?:点)?(?:活血|通血管|疏通血管|冲血管)(?:通血管)?(?:针|液|水)|挂水通血管|活血通血管针|通血管针|美白针|水光针|溶脂针|童颜针|少女针|\bvessel-flushing\s+iv\s+drips?\b|\bflushing\s+blood\s+vessels\s+with\s+iv\b/gi;
 const STAGE_INJECTION_VISUAL_RE = /\b(?:iv[_\s-]+hydration|iv[_\s-]+drip|iv[_\s-]+bag|infusion[_\s-]+bag|syringe|hypodermic|botox|hyaluronic[_\s-]+injection)\b|输液袋|吊瓶|注射器|针管/gi;
-const MED_UNCERTIFIED_DOCTOR_PERSONA_RE = /(?:^|[^A-Za-z])(Dr\.?\s*咩(?!Pro)|咩医生|本医生|作为(?:一名)?医生|医生亲授|医生级(?:指南|科普|解析)?)/gi;
-const MED_STRICT_EFFICACY_DRUG_RE = /立竿见影|神药|偏方|根本不碰大脑成瘾通路|绝不会产生|绝不成瘾|不会吃傻|肠癌接班人|离早癌只差临门一脚|争分夺秒抢救|立刻禁食禁水/g;
-const MED_SPECIFIC_RX_DEVICE_RE = /阿司匹林|他克莫司|特拉唑嗪|坦索罗辛|哌甲酯|依折麦布|阿托伐他汀|瑞舒伐他汀|辛伐他汀|非布司他|苯溴马隆|秋水仙碱|别嘌醇|依托考昔|氢氯噻嗪|氯沙坦|硝苯地平|二甲双胍|优甲乐|聚乙二醇|PEG\s*3350|西甲硅油|乳果糖|番泻叶|决明子|何首乌|水胶体敷料|医用硅酮凝胶|硅酮疤痕贴|钛夹止血|内镜下钛夹/gi;
+const MED_UNCERTIFIED_DOCTOR_PERSONA_RE = /(?:^|[^A-Za-z])(咩医生|本医生|作为(?:一名)?医生|医生亲授|医生级(?:指南|科普|解析)?)/gi;
+const MED_STRICT_EFFICACY_DRUG_RE = /立竿见影|神药|偏方|根本不碰大脑成瘾通路|绝不会产生|绝不成瘾|不会吃傻|肠癌接班人|离早癌只差临门一脚|争分夺秒抢救|立刻禁食禁水|绝不会平躺几十秒就自己满血清醒|致命心律失常|(?:首要|抢救|诊疗|急性期)铁律/g;
+const MED_SPECIFIC_RX_DEVICE_RE = /阿司匹林|他克莫司|特拉唑嗪|坦索罗辛|哌甲酯|依折麦布|阿托伐他汀|瑞舒伐他汀|辛伐他汀|非布司他|苯溴马隆|秋水仙碱|别嘌醇|依托考昔|氢氯噻嗪|氯沙坦|硝苯地平|二甲双胍|优甲乐|聚乙二醇|PEG\s*3350|西甲硅油|乳果糖|番泻叶|大黄(?!鱼|蜂|鸭|米|狗|猫)|决明子|何首乌|水胶体敷料|医用硅酮凝胶|硅酮疤痕贴|钛夹止血|内镜下钛夹/gi;
 const DRY_EYE_CONSENSUS_RE = /中国干眼临床诊疗专家共识/;
 const EYE_TOPIC_CONTEXT_RE = /干眼|人工泪液|睑板腺|泪膜|眼药水|滴眼液|结膜|角膜|视疲劳|眼痛看彩虹|青光眼|白内障/;
 

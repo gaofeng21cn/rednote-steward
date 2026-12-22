@@ -590,7 +590,7 @@ test('Pillar 8: humanities-editorial Rule #116 slide_texts guard & medical-scien
   assert.ok(humCodes.has('slide/02:rule116_third_party_platform_promo'));
   assert.ok(humCodes.has('slide/02:rule116_commercial_promo_hook'));
 
-  // 2) medical-science blocks Dr.咩 / 咩医生 / 医生级, 三品一械 specific Rx/device names, 立竿见影 / 神药 / 偏方, and mismatched dry-eye consensus on BPPV note
+  // 2) medical-science permits Dr.咩 / #Dr咩 brand signature while blocking 咩医生 / 医生级, 三品一械 specific Rx/device names, 立竿见影 / 神药 / 偏方, and mismatched dry-eye consensus
   const medBad = await preflightPackageCompliance({
     title: '白癜风千万别涂偏方！医生级指南',
     body: '耳石症复位往往立竿见影，咩医生劝别买神药或乱服特拉唑嗪。参考：中国干眼临床诊疗专家共识（2024年）。',
@@ -602,12 +602,39 @@ test('Pillar 8: humanities-editorial Rule #116 slide_texts guard & medical-scien
   assert.ok(medCodes.has('rule30_specific_rx_or_device_name'));
   assert.ok(medCodes.has('medical_efficacy_or_drug_absolute'));
   assert.ok(medCodes.has('mismatched_clinical_guideline_citation'));
+  assert.equal(medBad.violations.some(v => v.surface === 'post.topics'), false);
 
-  // 3) Actual dry-eye note citing dry-eye consensus passes cleanly
+  // 3) Certified Dr.咩 brand signature & actual dry-eye note citing dry-eye consensus pass cleanly, while 1040g0k0 fallback raw-frame cover is rejected
   const eyeOk = await preflightPackageCompliance({
     title: '干眼症人工泪液怎么选',
-    body: '睑板腺功能障碍需配合热敷与无防腐剂人工泪液。参考：中国干眼临床诊疗专家共识（2024年）。',
-    topics: ['医学科普', '眼科健康'],
+    body: 'Dr.咩循证科普：睑板腺功能障碍需配合热敷与无防腐剂人工泪液。参考：中国干眼临床诊疗专家共识（2024年）。',
+    topics: ['医学科普', 'Dr咩', '眼科健康'],
   }, { profile: 'medical-science' });
   assert.equal(eyeOk.ok, true, JSON.stringify(eyeOk.violations));
+
+  const fallbackCoverCheck = compareReadback(
+    {
+      kind: 'publish',
+      platform_note_id: '0000000000000000000000c9',
+      title: '测试封面回退检测',
+      body: '正文',
+      topics: ['科普'],
+      video: { path: '/tmp/v.mp4' },
+      cover: { path: '/tmp/c.jpg' },
+    },
+    {
+      noteId: '0000000000000000000000c9',
+      title: '测试封面回退检测',
+      body: '正文',
+      topics: [{ id: 't1', name: '科普' }],
+      mediaType: 'video',
+      videoPresent: true,
+      video: { src: `${exampleOrigin}/v.mp4`, duration: 40 },
+      cover: { url: `${exampleOrigin}/spectrum/1040g0k03292hog7lju1` },
+      verification: { title: true, body: true, nativeTopics: true },
+    },
+    { cover: { confirmationClicked: true } },
+  );
+  assert.equal(fallbackCoverCheck.checks.customCover, false);
+  assert.equal(fallbackCoverCheck.matched, false);
 });

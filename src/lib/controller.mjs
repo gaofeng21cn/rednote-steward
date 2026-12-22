@@ -59,6 +59,9 @@ function isCoverOnlyEdit(item) {
   const images = Array.isArray(item.images) ? item.images : [];
   return Boolean(sourceNoteId && item.cover && !item.video && images.length === 0);
 }
+export function isFallbackVideoFrameCoverUrl(url) {
+  return /\/spectrum\/1040g0k0/i.test(String(url ?? ''));
+}
 function isReconciledCoverMismatch(task) {
   if (!isCoverOnlyEdit(task)) return false;
   if (task.last_error_code === 'cover_preview_mismatch') return true;
@@ -153,6 +156,7 @@ export function compareReadback(task, row, publication = null, coverContentEvide
         && videoSourceIdentity(baseline.video.src) === videoSourceIdentity(row?.video?.src));
     }
     if (task.cover) {
+      const nonFallbackCover = Boolean(row?.cover?.url) && !isFallbackVideoFrameCoverUrl(row?.cover?.url);
       if (task.kind === 'edit') {
         const staged = publication?.cover || {};
         const preCoverSource = staged.preCoverSource;
@@ -165,10 +169,10 @@ export function compareReadback(task, row, publication = null, coverContentEvide
           && typeof staged.source === 'string' && /^(https?:|blob:)/.test(staged.source)
           && (staged.saveVerified === true || staged.identityVerifiedAfterSave === true || staged.submissionAttempted === true)
           && coverSourceChanged
-          && row?.cover?.url
+          && nonFallbackCover
         );
       } else {
-        checks.customCover = Boolean(publication?.cover?.confirmationClicked && row?.cover?.url);
+        checks.customCover = Boolean(publication?.cover?.confirmationClicked && nonFallbackCover);
       }
     }
   } else if (task.images.length) {
@@ -838,6 +842,60 @@ export class Controller {
       if (task.kind === 'publish') {
         const rows = resultData(await readInventory(100, account.profile, { window }), 'Pre-submit inventory');
         if (!Array.isArray(rows)) throw new Error('Pre-submit inventory is not an array');
+        if (!prepareOnly && process.env.XHS_OPS_PREVENT_DUPLICATE_TITLE !== '0' && normalizeText(task.title)) {
+          const existingSameTitle = rows.find(row =>
+            row?.id
+            && String(row.id) !== String(task.replaces_note_id || '')
+            && normalizeText(row.title) === normalizeText(task.title),
+          );
+          if (existingSameTitle) {
+            const existingNoteId = String(existingSameTitle.id);
+            const alreadyOwned = this.withReadDatabase(db =>
+              db.prepare("SELECT id FROM tasks WHERE account_user_id=? AND platform_note_id=? AND id<>? AND state='verified' LIMIT 1")
+                .get(account.userId, existingNoteId, id),
+              null,
+            );
+            if (!alreadyOwned) {
+              this.withDatabase(db => addEvent(db, id, 'pre_submit_existing_note_adopted', {
+                noteId: existingNoteId,
+                title: task.title,
+                reason: 'Found identical title in live creator inventory prior to upload (recovering unlinked post)',
+              }));
+              let adoptedOutcome = await this.completeReadback(
+                task,
+                existingNoteId,
+                { cover: { confirmationClicked: true } },
+                { window },
+              );
+              if (!adoptedOutcome.ok
+                && autoRepairCover
+                && !_inAutoCoverRepair
+                && task.cover
+                && adoptedOutcome.verification?.checks?.media === true
+                && adoptedOutcome.verification?.checks?.customCover === false) {
+                try {
+                  const repaired = await this.repairCover({ fromTask: id, noteId: existingNoteId, force: true, window, coverTimeout });
+                  if (repaired?.ok && repaired.state === 'verified') {
+                    this.withDatabase(db => addEvent(db, id, 'auto_cover_repair_succeeded', { repairTaskId: repaired.taskId }));
+                    adoptedOutcome = await this.completeReadback(
+                      task,
+                      existingNoteId,
+                      { cover: { confirmationClicked: true } },
+                      { window },
+                    );
+                  }
+                } catch (repErr) {
+                  this.withDatabase(db => addEvent(db, id, 'auto_cover_repair_failed', { error: repErr.message }));
+                }
+              }
+              return { ...adoptedOutcome, deduplicatedExistingPlatformNote: true };
+            }
+            const dupErr = new Error(`Duplicate publish blocked: account already has live note ${existingNoteId} with identical title "${task.title}" (owned by task ${alreadyOwned.id})`);
+            dupErr.code = 'duplicate_live_title_blocked';
+            dupErr.detail = { existingNoteId, existingOwnerTaskId: alreadyOwned.id, title: task.title };
+            throw dupErr;
+          }
+        }
         beforeIds = rows.map(row => String(row.id));
         markSubmissionStarted(beforeIds, null);
       } else if (!useInlineEditBaseline) {
@@ -904,19 +962,32 @@ export class Controller {
         ? publication.observedNote
         : null;
       let readbackOutcome = await this.completeReadback(task, noteId, publication, { observedNote: inlineObservedNote, window });
+      const mediaReadyForCoverRepair = task.kind === 'edit'
+        ? readbackOutcome.verification?.checks?.videoReplacement === true
+        : readbackOutcome.verification?.checks?.media === true;
       if (!readbackOutcome.ok
         && autoRepairCover
         && !_inAutoCoverRepair
-        && task.kind === 'edit'
+        && (task.kind === 'edit' || task.kind === 'publish')
         && task.video
         && task.cover
-        && readbackOutcome.verification?.checks?.videoReplacement === true
+        && mediaReadyForCoverRepair
         && readbackOutcome.verification?.checks?.customCover === false) {
         try {
-          const repaired = await this.repairCover({ fromTask: id, force: true, window, coverTimeout });
+          const repaired = await this.repairCover({ fromTask: id, noteId, force: true, window, coverTimeout });
           if (repaired?.ok && repaired.state === 'verified') {
             this.withDatabase(db => addEvent(db, id, 'auto_cover_repair_succeeded', { repairTaskId: repaired.taskId }));
-            readbackOutcome = { ...repaired, autoCoverRepairedFromTaskId: id };
+            if (task.kind === 'publish') {
+              readbackOutcome = await this.completeReadback(
+                task,
+                noteId,
+                { ...(publication || {}), cover: { ...(publication?.cover || {}), confirmationClicked: true } },
+                { window },
+              );
+              readbackOutcome = { ...readbackOutcome, autoCoverRepairedFromTaskId: id, repairTaskId: repaired.taskId };
+            } else {
+              readbackOutcome = { ...repaired, autoCoverRepairedFromTaskId: id };
+            }
           }
         } catch (repErr) {
           this.withDatabase(db => addEvent(db, id, 'auto_cover_repair_failed', { error: repErr.message }));
