@@ -18,12 +18,37 @@ async function readImage(file) {
   if (!bytes.length || bytes.length > MAX_BYTES) throw new Error('Cover evidence image size changed');
   return bytes;
 }
+export function inferImageExtension(buf) {
+  if (Buffer.isBuffer(buf)) {
+    if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';
+    if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png';
+    if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return '.webp';
+    if (buf.length >= 4 && buf.toString('ascii', 0, 4) === 'GIF8') return '.gif';
+  }
+  return '';
+}
+
+function buildMediaToolEnv(baseEnv = process.env) {
+  const extra = ['/usr/local/bin', '/opt/homebrew/bin', path.join(os.homedir(), '.local', 'bin')];
+  const cur = String(baseEnv.PATH || '/usr/bin:/bin:/usr/sbin:/sbin');
+  const parts = cur.split(':').filter(Boolean);
+  for (const dir of extra) {
+    if (!parts.includes(dir)) parts.unshift(dir);
+  }
+  return { ...baseEnv, PATH: parts.join(':') };
+}
+
+function defaultMediaRunner(bin, args, opts = {}) {
+  return exec(bin, args, { ...opts, env: buildMediaToolEnv(opts.env || process.env) });
+}
+
 // Compare immutable local snapshots. Unknown decoding or a low score never matches.
-export async function compareCoverImages(local, platform, { runner = exec } = {}) {
+export async function compareCoverImages(local, platform, { runner = defaultMediaRunner } = {}) {
   if (local.equals(platform)) return { method: 'sha256', threshold: null, score: 1, matched: true };
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'rednote-cover-'));
   try {
-    const left = path.join(dir, 'approved'), right = path.join(dir, 'readback');
+    const left = path.join(dir, `approved${inferImageExtension(local)}`);
+    const right = path.join(dir, `readback${inferImageExtension(platform)}`);
     await fs.writeFile(left, local, { mode: 0o600 }); await fs.writeFile(right, platform, { mode: 0o600 });
     const dimensions = async file => {
       const { stdout } = await runner('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', file], { timeout: 30_000, maxBuffer: 1024 * 1024 });

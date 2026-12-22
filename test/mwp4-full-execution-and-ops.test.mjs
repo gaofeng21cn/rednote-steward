@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 
 import { addAccount } from '../src/lib/config.mjs';
 import { Controller } from '../src/lib/controller.mjs';
+import { compareCoverImages, inferImageExtension } from '../src/lib/cover-evidence.mjs';
 import {
   extractAndSanitizeStagedCopy,
   resolveManagedAccountsMetadata,
@@ -1183,3 +1184,26 @@ test('M-WP4 production hardening: virtual cover.jpg stage tolerance, empty read-
   }
 });
 
+test('M-WP4 FFmpeg 7.1 cover SSIM magic-byte extension & PATH fallback', async () => {
+  assert.equal(inferImageExtension(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), '.jpg');
+  assert.equal(inferImageExtension(VALID_PNG_BYTES), '.png');
+  assert.equal(inferImageExtension(Buffer.from('RIFFxxxxWEBP0000', 'ascii')), '.webp');
+  assert.equal(inferImageExtension(Buffer.from('GIF89a', 'ascii')), '.gif');
+
+  const seenArgs = [];
+  const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+  const res = await compareCoverImages(fakeJpg, VALID_PNG_BYTES, {
+    runner: async (bin, args) => {
+      seenArgs.push({ bin, args });
+      if (bin === 'ffprobe') {
+        return { stdout: JSON.stringify({ streams: [{ width: 1440, height: 1080 }] }), stderr: '' };
+      }
+      return { stdout: '', stderr: '[Parsed_ssim_4 @ 0x1] SSIM Y:0.985 U:0.990 V:0.988 All:0.9841 (17.98)' };
+    },
+  });
+  assert.equal(res.matched, true);
+  assert.equal(res.score, 0.9841);
+  const probeFiles = seenArgs.filter((c) => c.bin === 'ffprobe').map((c) => c.args.at(-1));
+  assert.ok(probeFiles.some((f) => f.endsWith('approved.jpg')));
+  assert.ok(probeFiles.some((f) => f.endsWith('readback.png')));
+});
