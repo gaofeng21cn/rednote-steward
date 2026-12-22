@@ -24,6 +24,7 @@ function parseArgs(argv, command) {
     'keep-untitled','no-keep-active-tasks','pause-on-breakpoint','no-pause-on-breakpoint',
     'parallel','open','no-creator-tabs','no-auto-heal','auto-repair-cover','no-auto-repair-cover',
     'reconcile-quota','privatize-unlisted','delete-empty-unlisted','with-notes',
+    'once','shadow-reconcile','open-profiles',
   ]);
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index];
@@ -99,6 +100,7 @@ Usage:
   xhs-ops heal [--account ALIAS]
   xhs-ops run [TASK_ID] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint] [--parallel --accounts a,b]
   xhs-ops run-parallel [--accounts a,b] [--batch BATCH_ID] [--limit N] [--min-interval-sec 48] [--window background|foreground] [--cover-timeout SECONDS] [--no-auto-heal] [--no-pause-on-breakpoint]
+  xhs-ops daemon [--provider local-queue|matrix-http] [--queue-file FILE] [--shadow-reconcile] [--open-profiles] [--dry-run] [--once] [--interval-sec 30]
   xhs-ops prepare TASK_ID [--window background|foreground] [--cover-timeout SECONDS]
   xhs-ops run-batch BATCH_ID [--account ALIAS] [--limit N] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
   xhs-ops boards list|notes|ensure|assign|reorder --account ALIAS [--board ID_OR_TITLE] [--title TEXT] [--specs JSON] [--notes ID,...] [--order ID,...]
@@ -585,6 +587,9 @@ export async function main(argv = process.argv.slice(2)) {
     const created = [];
     for (const row of audit.candidates.slice(0, integer(options.limit, 4))) created.push(await createReviewWorkspace({ root, row, existingNoteId: row.id }));
     result = { ok: true, root, created };
+  } else if (command === 'daemon') {
+    const { runDaemon } = await import('./lib/daemon.mjs');
+    result = await runDaemon(options);
   } else throw new Error(`Unknown command: ${command}; run xhs-ops help`);
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   if (result?.ok === false) process.exitCode = 1;

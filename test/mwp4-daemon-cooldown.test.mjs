@@ -1,0 +1,268 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  auditTextCompliance,
+  healMidWordBrokenCommas,
+  loadCompliancePack,
+  sanitizeHumanitiesEditorialText,
+  sanitizeMedicalComplianceText,
+} from '../src/lib/compliance.mjs';
+import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError } from '../src/lib/flock.mjs';
+import { AccountSoftBlockStateMachine } from '../src/lib/soft-block-cooldown.mjs';
+import { LocalQueueTaskProvider, TransactionalOutbox } from '../src/lib/outbox.mjs';
+import { resolveWarmupStagePolicy } from '../src/lib/daemon.mjs';
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = path.resolve(new URL('../src/cli.mjs', import.meta.url).pathname);
+
+test('M-WP4: declarative compliance_packs/xiaohongshu_rule195.json single source parity', () => {
+  const pack = loadCompliancePack();
+  assert.equal(pack.schema, 'opl.compliance_pack.xiaohongshu.v1');
+  assert.equal(pack.pack_id, 'xiaohongshu_rule195');
+
+  assert.equal(healMidWordBrokenCommas('心，脏与阿，莫西林'), '心脏与阿莫西林');
+
+  const medClean = sanitizeMedicalComplianceText('咩医生亲授：买阿司匹林当防静脉血栓神药吃，立竿见影！');
+  assert.equal(auditTextCompliance(medClean, { profile: 'medical-science', surface: 'post.body' }).length, 0);
+
+  const humClean = sanitizeHumanitiesEditorialText('**封神之作**！打开携程App领早鸟优惠，直达历史天花板');
+  assert.equal(auditTextCompliance(humClean, { profile: 'humanities-editorial', surface: 'post.body' }).length, 0);
+});
+
+test('M-WP4: OS kernel flock() prevents concurrent contention and releases cleanly', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-flock-'));
+  try {
+    const lockPath = path.join(tmp, 'acct.flock');
+    const first = await acquireKernelFlock(lockPath, { nonBlocking: true, ownerTag: 'test-1' });
+    await assert.rejects(
+      () => acquireKernelFlock(lockPath, { nonBlocking: true, ownerTag: 'test-2' }),
+      (err) => err instanceof FlockBusyError && err.code === 'flock_busy',
+    );
+    await first.release();
+
+    const multi = await acquireCanonicalMultiFlock([
+      path.join(tmp, 'b.flock'),
+      path.join(tmp, 'a.flock'),
+    ]);
+    assert.equal(multi.locks.length, 2);
+    await multi.release();
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M-WP4 Chaos Scenario 4: account soft-block cooldown never quarantines innocent episodes & 2-strike selector breaker trips', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-guard-'));
+  try {
+    const guard = new AccountSoftBlockStateMachine({
+      dbPath: path.join(tmp, 'guard.sqlite'),
+      maxContentFailures: 3,
+      originalCapPolicy: 'downgrade',
+    });
+    const baseMs = Date.UTC(2026, 11, 22, 10, 30, 0); // 18:30 CST
+
+    // 1. Daily quota exceeded (-14000) -> account enters cooldown_until next day 00:05 CST, 0 episodes quarantined
+    const qOut = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: 'dr-mie:s01:ep01',
+      error: new Error('daily_quota_exceeded (-14000): platform daily ceiling'),
+      nowMs: baseMs,
+    });
+    assert.equal(qOut.accountState, 'cooldown');
+    assert.equal(qOut.episodeQuarantined, false);
+    assert.equal(qOut.quarantinedCount, 0);
+    assert.equal(guard.getEpisodeState('dr-mie:s01:ep01', 'dr-mie').state, 'eligible');
+    assert.equal(guard.getAccountState('dr-mie', { nowMs: baseMs + 60_000 }).dispatchAllowed, false);
+    // Automatically unfreezes after next day 00:05 CST
+    const nextMorningMs = Date.parse(qOut.cooldownUntil) + 1000;
+    assert.equal(guard.getAccountState('dr-mie', { nowMs: nextMorningMs }).dispatchAllowed, true);
+
+    // 2. Original declaration cap -> auto-downgrades original for today, 0 episodes quarantined
+    const origOut = guard.recordOutcome({
+      accountId: 'traveling-anthropologist',
+      episodeKey: 'ta:s07:ep02',
+      error: new Error('original declaration control is unsupported; remains unsubmitted'),
+      nowMs: baseMs,
+    });
+    assert.equal(origOut.episodeQuarantined, false);
+    assert.equal(origOut.quarantinedCount, 0);
+    assert.equal(guard.getAccountState('traveling-anthropologist', { nowMs: baseMs }).originalDowngradedToday, true);
+
+    // 3. auth_required pauses ONLY that single account while sibling accounts remain ready, 0 episodes quarantined
+    const authOut = guard.recordOutcome({
+      accountId: 'clinician-pro',
+      episodeKey: 'clin:s01:ep01',
+      error: new Error('Xiaohongshu login required'),
+      nowMs: baseMs,
+    });
+    assert.equal(authOut.accountState, 'paused_auth_required');
+    assert.equal(authOut.episodeQuarantined, false);
+    assert.equal(guard.getAccountState('clinician-pro', { nowMs: baseMs }).dispatchAllowed, false);
+    assert.equal(guard.getAccountState('traveling-anthropologist', { nowMs: baseMs }).dispatchAllowed, true);
+    assert.equal(guard.countQuarantinedEpisodes(), 0);
+
+    // 4. 2-strike selector failure circuit breaker
+    const s1 = guard.recordOutcome({
+      accountId: 'traveling-anthropologist',
+      episodeKey: 'ta:s07:ep03',
+      actionName: 'steward-publish',
+      error: new Error('Waiting for selector: xhs-publish-btn timed out'),
+      nowMs: baseMs,
+    });
+    assert.equal(s1.selectorBreaker.state, 'closed');
+    assert.equal(guard.isActionCircuitOpen('steward-publish').open, false);
+
+    const s2 = guard.recordOutcome({
+      accountId: 'traveling-anthropologist',
+      episodeKey: 'ta:s07:ep03',
+      actionName: 'steward-publish',
+      error: new Error('Waiting for selector: xhs-publish-btn timed out'),
+      nowMs: baseMs + 5000,
+    });
+    assert.equal(s2.selectorBreaker.state, 'open');
+    assert.equal(s2.selectorBreaker.tripped, true);
+    assert.equal(guard.isActionCircuitOpen('steward-publish').open, true);
+    assert.equal(guard.countQuarantinedEpisodes(), 0);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M-WP4 SM-R4 adversarial suite: concurrent CAS contention, interrupted resume/unquarantine & post-terminal rejection', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-smr4-'));
+  try {
+    // SM-R4(a): Concurrent contention & idempotency deduplication on TransactionalOutbox
+    const deliveredPayloads = [];
+    const mockClient = {
+      configured: true,
+      async requestJson(_method, _path, payload) {
+        deliveredPayloads.push(payload);
+        return { status: 200, body: { ok: true } };
+      },
+    };
+    const outbox = new TransactionalOutbox({ dbPath: path.join(tmp, 'outbox.sqlite'), client: mockClient });
+    const sampleAck = {
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:s01:ep01',
+      action_kind: 'publish_new',
+      note_id: '6b296693000000002903faa1',
+      live_video_sha256: 'aaaa1111bbbb2222cccc3333dddd4444',
+    };
+    const keys = await Promise.all(Array.from({ length: 6 }, () => Promise.resolve(outbox.enqueueAck(sampleAck))));
+    assert.equal(new Set(keys).size, 1);
+    assert.equal(outbox.pendingCount(), 1);
+    const flushRes = await outbox.flushPending({ ignoreRetrySchedule: true });
+    assert.equal(flushRes.delivered, 1);
+    assert.equal(outbox.pendingCount(), 0);
+
+    // SM-R4(b): Mid-flight content defect quarantine auto-resumes when input_digest changes
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite'), maxContentFailures: 2 });
+    guard.recordOutcome({ accountId: 'dr-mie', episodeKey: 'dr-mie:s01:bad', inputDigest: 'dig-v1', error: new Error('corrupt_mp4_moov') });
+    const q2 = guard.recordOutcome({ accountId: 'dr-mie', episodeKey: 'dr-mie:s01:bad', inputDigest: 'dig-v1', error: new Error('corrupt_mp4_moov') });
+    assert.equal(q2.episodeQuarantined, true);
+    assert.equal(guard.getEpisodeState('dr-mie:s01:bad', 'dr-mie', { inputDigest: 'dig-v1' }).eligible, false);
+    const healed = guard.getEpisodeState('dr-mie:s01:bad', 'dr-mie', { inputDigest: 'dig-v2-fixed' });
+    assert.equal(healed.eligible, true);
+    assert.equal(healed.failCount, 0);
+
+    // SM-R4(c): Post-terminal late out-of-order failure event leaves terminal published_verified intact
+    guard.sealEpisodeTerminal('dr-mie:s01:done', 'dr-mie', 'published_verified');
+    const late = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: 'dr-mie:s01:done',
+      inputDigest: 'dig-v1',
+      error: new Error('late_callback_timeout_after_verify'),
+    });
+    assert.equal(late.rejectedPostTerminal, true);
+    assert.equal(guard.getEpisodeState('dr-mie:s01:done', 'dr-mie').state, 'published_verified');
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M-WP4 Evidence 6.4: standalone xhs-ops daemon --provider local-queue dry-run without :18950', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-ev64-'));
+  try {
+    const homeDir = path.join(tmp, 'steward-home');
+    const pkgDir = path.join(tmp, 'pkg');
+    await fs.mkdir(pkgDir, { recursive: true });
+    // Tiny valid 1x1 PNG for standalone package inspection
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+      'base64',
+    );
+    await fs.writeFile(path.join(pkgDir, 'slide1.png'), png1x1);
+    await fs.writeFile(path.join(pkgDir, 'cover.png'), png1x1);
+    await fs.writeFile(
+      path.join(pkgDir, 'post.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        account: 'standalone_demo',
+        kind: 'publish',
+        title: '独立本地队列冒烟测试',
+        body: '完全脱离 18950 状态中枢与矩阵仓的独立干跑验证。',
+        topics: ['历史人类学'],
+        images: ['slide1.png'],
+      }, null, 2),
+    );
+    const queueFile = path.join(tmp, 'queue.json');
+    await fs.writeFile(
+      queueFile,
+      JSON.stringify({
+        items: [
+          {
+            episodeKey: 'standalone:demo:ep01',
+            accountId: 'standalone_demo',
+            alias: 'standalone_demo',
+            kind: 'publish_new',
+            complianceProfile: 'humanities-editorial',
+            packagePath: path.join(pkgDir, 'post.json'),
+            inputDigest: 'sha256-demo-001',
+          },
+        ],
+      }, null, 2),
+    );
+
+    const env = {
+      ...process.env,
+      XHS_OPS_HOME: homeDir,
+      XHS_OPS_OWNER_HOME: path.join(tmp, 'owners'),
+      OPL_STATE_API_URL: '',
+    };
+    await execFileAsync(process.execPath, [
+      CLI_PATH, 'account', 'add', 'standalone_demo', '--user-id', '5571d1e20bf90c2087ff3365', '--profile', 'demo-prof',
+    ], { env });
+
+    const { stdout } = await execFileAsync(process.execPath, [
+      CLI_PATH, 'daemon', '--provider', 'local-queue', '--queue-file', queueFile, '--dry-run', '--once',
+    ], { env });
+    const res = JSON.parse(stdout);
+    assert.equal(res.ok, true);
+    assert.equal(res.provider, 'local-queue');
+    assert.equal(res.dryRun, true);
+    assert.equal(res.processed, 1);
+    assert.equal(res.quarantinedEpisodes, 0);
+    assert.equal(res.results[0].ok, true);
+
+    const provider = new LocalQueueTaskProvider({ queueFile });
+    const remaining = await provider.pollEligibleTasks();
+    assert.equal(remaining.length, 0);
+
+    const pol = resolveWarmupStagePolicy({
+      warmup_policy: {
+        enabled: true,
+        started_at: '2026-12-20',
+        ramp_stages: [{ days: 'D1-D2', daily_cap: 0 }, { days: 'D3-D7', daily_cap: 5 }],
+      },
+    }, Date.UTC(2026, 11, 22, 4, 0, 0));
+    assert.equal(pol.days, 'D3-D7');
+    assert.equal(pol.dailyCap, 5);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
