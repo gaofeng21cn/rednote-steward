@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { Controller } from './lib/controller.mjs';
 import { addAccount, listAccounts, stateRoot, getAccount, transferAccountBinding } from './lib/config.mjs';
 import { inspectPackage } from './lib/package.mjs';
-import { readAccount, rowOf, runOpencli, verifiedIdentity } from './lib/opencli.mjs';
+import { readAccount, rowOf, runOpencli } from './lib/opencli.mjs';
 import { createReviewWorkspace } from './lib/workspace.mjs';
 import { diagnose, redactHealth } from './lib/health.mjs';
 import { inspectAccountOwner } from './lib/owner.mjs';
@@ -15,6 +15,8 @@ import { previewLegacyImport, applyLegacyImport } from './lib/migration.mjs';
 import { inspectMediaMetadata } from './lib/lineage.mjs';
 
 const REPEATABLE_OPTIONS = new Set(['keep-id', 'keep-title', 'topic']);
+const STATUS_FLAG_COMMANDS = new Set(['setup', 'collection-sync', 'collection_sync', 'board-sync', 'board_sync']);
+
 function parseArgs(argv, command) {
   const positionals = [], options = {};
   const flags = new Set([
@@ -24,7 +26,10 @@ function parseArgs(argv, command) {
     'keep-untitled','no-keep-active-tasks','pause-on-breakpoint','no-pause-on-breakpoint',
     'parallel','open','no-creator-tabs','no-auto-heal','auto-repair-cover','no-auto-repair-cover',
     'reconcile-quota','privatize-unlisted','delete-empty-unlisted','with-notes',
-    'once','shadow-reconcile','open-profiles',
+    'once','shadow-reconcile','open-profiles','skip-post-hooks',
+    'audit-only','include-older','180d-only','no-verify-live',
+    'ensure-collections','migrate-and-backfill','backfill','prune-empty-legacy','continuous','if-unassigned',
+    'ensure-boards','reorder-touch',
   ]);
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index];
@@ -40,7 +45,7 @@ function parseArgs(argv, command) {
       }
     };
     if (separator >= 0) { assign(token.slice(separator + 1)); continue; }
-    if (flags.has(key) && !(key === 'status' && command !== 'setup') && !(key === 'ffprobe' && command === 'media-compare')) { options[key] = true; continue; }
+    if (flags.has(key) && !(key === 'status' && !STATUS_FLAG_COMMANDS.has(command)) && !(key === 'ffprobe' && command === 'media-compare')) { options[key] = true; continue; }
     const next = argv[index + 1];
     if (!next || next.startsWith('--')) throw new Error(`--${key} requires a value`);
     assign(next); index++;
@@ -87,9 +92,9 @@ Usage:
   xhs-ops inventory --account ALIAS [--limit 100] [--window background|foreground]
   xhs-ops note NOTE_ID --account ALIAS [--note-type video] [--window background|foreground]
   xhs-ops inspect PACKAGE
-  xhs-ops preflight PACKAGE [--compliance general|medical-science|off]
-  xhs-ops ingest PACKAGE [--dry-run] [--allow-retry] [--compliance general|medical-science|off]
-  xhs-ops ingest-batch PACKAGE... [--batch BATCH_ID] [--dry-run] [--allow-retry] [--compliance general|medical-science|off]
+  xhs-ops preflight PACKAGE [--compliance general|medical-science|humanities-editorial|off]
+  xhs-ops ingest PACKAGE [--dry-run] [--allow-retry] [--compliance general|medical-science|humanities-editorial|off]
+  xhs-ops ingest-batch PACKAGE... [--batch BATCH_ID] [--dry-run] [--allow-retry] [--compliance general|medical-science|humanities-editorial|off]
   xhs-ops approve TASK_ID [--authorization TEXT] [--at ISO8601|--now] [--force]
   xhs-ops approve-batch BATCH_ID [--authorization TEXT] [--at ISO8601|--now] [--force]
   xhs-ops repair-cover [NOTE_ID] [--package PATH | --from-task TASK_ID | --account ALIAS --note-id NOTE_ID --cover FILE] [--force] [--no-retry] [--no-run] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS]
@@ -100,7 +105,12 @@ Usage:
   xhs-ops heal [--account ALIAS]
   xhs-ops run [TASK_ID] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint] [--parallel --accounts a,b]
   xhs-ops run-parallel [--accounts a,b] [--batch BATCH_ID] [--limit N] [--min-interval-sec 48] [--window background|foreground] [--cover-timeout SECONDS] [--no-auto-heal] [--no-pause-on-breakpoint]
-  xhs-ops daemon [--provider local-queue|matrix-http] [--queue-file FILE] [--shadow-reconcile] [--open-profiles] [--dry-run] [--once] [--interval-sec 30]
+  xhs-ops daemon [--provider local-queue|matrix-http] [--queue-file FILE] [--accounts-config FILE] [--account ID_OR_ALIAS] [--action-kinds swap_cover,swap_video] [--shadow-reconcile] [--open-profiles] [--dry-run] [--once] [--interval-sec 12]
+  xhs-ops patient-comments audit|diagnose-note|validate-plan|apply [--account ID_OR_ALIAS] [--pages 6] [--plan FILE] [--receipts FILE] [--out FILE] [--dry-run]
+  xhs-ops original-backfill [--accounts a,b,c] [--batch-size 4] [--audit-only] [--include-older|--180d-only] [--delay-ms 2200] [--dry-run] [--once]
+  xhs-ops collection-sync [--account ID_OR_ALIAS|all] [--status [--with-notes]] [--ensure-collections] [--migrate-and-backfill] [--prune-empty-legacy] [--assign-note NOTE_ID --series-id SERIES_ID] [--taxonomy FILE] [--continuous]
+  xhs-ops board-sync [--account ID_OR_ALIAS|all] [--status] [--ensure-boards] [--backfill] [--reorder-touch] [--assign-note NOTE_ID --series-id SERIES_ID] [--taxonomy FILE] [--continuous]
+  xhs-ops creator-metrics --account ID_OR_ALIAS [--limit 0] [--snapshot FILE] [--min-age-seconds 18000] [--window background|foreground]
   xhs-ops prepare TASK_ID [--window background|foreground] [--cover-timeout SECONDS]
   xhs-ops run-batch BATCH_ID [--account ALIAS] [--limit N] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint]
   xhs-ops boards list|notes|ensure|assign|reorder --account ALIAS [--board ID_OR_TITLE] [--title TEXT] [--specs JSON] [--notes ID,...] [--order ID,...]
@@ -565,7 +575,7 @@ export async function main(argv = process.argv.slice(2)) {
     const alias = requireValue(options.account, `profile ${subcommand} --account ALIAS`);
     if (subcommand === 'show' || subcommand === 'read') {
       result = await controller.profileShow(alias, { window: options.window || 'background' });
-    } else if (subcommand === 'update') {
+    } else if (command === 'profile' && subcommand === 'update') {
       result = await controller.profileUpdate(alias, {
         nickname: options.nickname || '',
         desc: options.desc ?? null,
@@ -587,10 +597,119 @@ export async function main(argv = process.argv.slice(2)) {
     const created = [];
     for (const row of audit.candidates.slice(0, integer(options.limit, 4))) created.push(await createReviewWorkspace({ root, row, existingNoteId: row.id }));
     result = { ok: true, root, created };
-  } else if (command === 'daemon') {
+  }
+  else if (command === 'daemon') {
     const { runDaemon } = await import('./lib/daemon.mjs');
     result = await runDaemon(options);
-  } else throw new Error(`Unknown command: ${command}; run xhs-ops help`);
+  }
+  else if (['patient-comments', 'patient_comment'].includes(command)) {
+    const [subcommand = 'audit'] = positionals;
+    const {
+      diagnoseEpisodeProsodyAndTypos,
+      runPatientCommentApply,
+      runPatientCommentAudit,
+      validateReplyPlan,
+    } = await import('./lib/patient_comment.mjs');
+    if (subcommand === 'audit') {
+      result = await runPatientCommentAudit(controller, {
+        account: options.account || 'dr-mie',
+        pages: options.pages != null ? Number(options.pages) : 6,
+        sinceHours: options['since-hours'] != null ? Number(options['since-hours']) : 0,
+        verifyLive: !options['no-verify-live'],
+        outFile: options.out || '',
+        window: options.window || 'background',
+      });
+    } else if (subcommand === 'diagnose-note') {
+      result = await diagnoseEpisodeProsodyAndTypos({
+        account: options.account || 'traveling-anthropologist',
+        noteId: options['note-id'] || '',
+        noteTitle: options['note-title'] || '',
+        bundleDir: options['bundle-dir'] || '',
+        srtPath: options.srt || '',
+        copyPath: options.copy || '',
+        narrationPath: options.narration || '',
+      });
+    } else if (subcommand === 'validate-plan') {
+      const planDoc = await jsonOption(requireValue(options.plan, 'patient-comments validate-plan --plan JSON_OR_FILE'), '--plan');
+      const validated = validateReplyPlan(planDoc, { account: options.account || '' });
+      result = { ok: true, kind: 'patient_comment', validated_count: validated.length };
+    } else if (subcommand === 'apply') {
+      result = await runPatientCommentApply(controller, {
+        account: options.account || 'dr-mie',
+        plan: requireValue(options.plan, 'patient-comments apply --plan JSON_OR_FILE'),
+        receiptsFile: options.receipts || '',
+        onlyLabel: options['only-label'] || '',
+        dryRun: Boolean(options['dry-run']),
+        window: options.window || 'foreground',
+      });
+    } else {
+      throw new Error(`Unknown patient-comments command: ${subcommand}`);
+    }
+  }
+  else if (['original-backfill', 'original_backfill'].includes(command)) {
+    const { runOriginalBackfill } = await import('./lib/original_backfill.mjs');
+    result = await runOriginalBackfill(controller, options);
+  }
+  else if (['collection-sync', 'collection_sync'].includes(command)) {
+    const { runCollectionSync } = await import('./lib/collection_sync.mjs');
+    result = await runCollectionSync(controller, {
+      account: options.account || 'all',
+      status: Boolean(options.status),
+      withNotes: Boolean(options['with-notes']),
+      ensureCollections: Boolean(options['ensure-collections']),
+      migrateAndBackfill: Boolean(options['migrate-and-backfill'] || options.backfill),
+      pruneEmptyLegacy: Boolean(options['prune-empty-legacy']),
+      continuous: Boolean(options.continuous),
+      ifUnassigned: Boolean(options['if-unassigned']),
+      assignNote: options['assign-note'] || '',
+      seriesId: options['series-id'] || '',
+      domainId: options['domain-id'] || '',
+      taxonomyPath: options.taxonomy || null,
+      ledgerPath: options.ledger || null,
+      stateFile: options['state-file'] || null,
+      batchSize: options['batch-size'] != null ? Number(options['batch-size']) : 20,
+      maxNotes: options['max-notes'] != null ? Number(options['max-notes']) : 5000,
+      delayMs: options['delay-ms'] != null ? Number(options['delay-ms']) : 550,
+      dryRun: Boolean(options['dry-run']),
+      window: options.window || 'background',
+    });
+  }
+  else if (['board-sync', 'board_sync'].includes(command)) {
+    const { runBoardSync } = await import('./lib/board_sync.mjs');
+    result = await runBoardSync(controller, {
+      account: options.account || 'all',
+      status: Boolean(options.status),
+      ensureBoards: Boolean(options['ensure-boards']),
+      backfill: Boolean(options.backfill),
+      reorderTouch: Boolean(options['reorder-touch']),
+      continuous: Boolean(options.continuous),
+      assignNote: options['assign-note'] || '',
+      seriesId: options['series-id'] || '',
+      domainId: options['domain-id'] || '',
+      taxonomyPath: options.taxonomy || null,
+      ledgerPath: options.ledger || null,
+      stateFile: options['state-file'] || null,
+      perBoardSeed: options['per-board-seed'] != null ? Number(options['per-board-seed']) : 0,
+      maxNotes: options['max-notes'] != null ? Number(options['max-notes']) : 200,
+      delayMs: options['delay-ms'] != null ? Number(options['delay-ms']) : 1100,
+      dryRun: Boolean(options['dry-run']),
+      window: options.window || 'background',
+    });
+  }
+  else if (['creator-metrics', 'creator_card_metrics'].includes(command)) {
+    const { runCreatorCardMetrics } = await import('./lib/creator_card_metrics.mjs');
+    result = await runCreatorCardMetrics(controller, {
+      account: requireValue(options.account, 'creator-metrics --account ID_OR_ALIAS'),
+      limit: options.limit != null ? Number(options.limit) : 0,
+      snapshotPath: options.snapshot || null,
+      ledgerPath: options.ledger || null,
+      minAgeSeconds: options['min-age-seconds'] != null ? Number(options['min-age-seconds']) : 0,
+      expectAccount: options['expect-account'] || '',
+      dryRun: Boolean(options['dry-run']),
+      window: options.window || 'background',
+    });
+  }
+  else throw new Error(`Unknown command: ${command}; run xhs-ops help`);
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   if (result?.ok === false) process.exitCode = 1;
   return result;
