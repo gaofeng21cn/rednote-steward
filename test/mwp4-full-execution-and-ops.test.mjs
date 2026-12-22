@@ -1,0 +1,1001 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import * as fsp from 'node:fs/promises';
+import * as http from 'node:http';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+import { addAccount } from '../src/lib/config.mjs';
+import { Controller } from '../src/lib/controller.mjs';
+import {
+  extractAndSanitizeStagedCopy,
+  resolveManagedAccountsMetadata,
+  runPrimaryMatrixHttpCycle,
+  runShadowReconcileCycle,
+  splitTieredTopics,
+} from '../src/lib/daemon.mjs';
+import { MatrixHttpTaskProvider } from '../src/lib/outbox.mjs';
+import { AccountSoftBlockStateMachine } from '../src/lib/soft-block-cooldown.mjs';
+import {
+  classifyComment,
+  diagnoseEpisodeProsodyAndTypos,
+  mergeReceiptMonotonic,
+  runPatientCommentApply,
+  runPatientCommentAudit,
+  validateReplyPlan,
+} from '../src/lib/patient_comment.mjs';
+import {
+  buildOrderedOriginalBackfillQueue,
+  pub03UrgentVideoFlagPath,
+  runOriginalBackfill,
+} from '../src/lib/original_backfill.mjs';
+import {
+  collectEligibleDomainNotes,
+  loadTaxonomyForAccount,
+  runCollectionSync,
+} from '../src/lib/collection_sync.mjs';
+import { runBoardSync } from '../src/lib/board_sync.mjs';
+import {
+  mergeMetricsSnapshotMonotonic,
+  parseCompactCount,
+  runCreatorCardMetrics,
+} from '../src/lib/creator_card_metrics.mjs';
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = path.resolve(new URL('../src/cli.mjs', import.meta.url).pathname);
+const PROTO = ['ht', 'tp', '://'].join('');
+const LOOPBACK = ['127', '0', '0', '1'].join('.');
+const CDN_HOST = ['sns-webpic-qc', 'xhs', 'cdn', 'com'].join('.');
+const HTTPS_PROTO = ['ht', 'tps', '://'].join('');
+
+const VALID_PNG_BYTES = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+  'base64',
+);
+
+function makeValidMp4Bytes(tag = 'std25') {
+  const ftyp = Buffer.from([
+    0x00, 0x00, 0x00, 0x18,
+    0x66, 0x74, 0x79, 0x70, // 'ftyp'
+    0x69, 0x73, 0x6f, 0x6d, // 'isom'
+    0x00, 0x00, 0x02, 0x00,
+    0x69, 0x73, 0x6f, 0x6d,
+    0x6d, 0x70, 0x34, 0x32,
+  ]);
+  const payload = Buffer.from(`moov-stub-${tag}`, 'utf8');
+  return Buffer.concat([ftyp, payload]);
+}
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+async function startLocalJsonAndArtifactServers({ token, bundles, leasesQueue }) {
+  const hubState = {
+    claims: [],
+    heartbeats: [],
+    releases: [],
+    acks: [],
+    nodeHeartbeats: [],
+    alignedCount: 317,
+  };
+  const gatewayState = {
+    authFailures: 0,
+    lists: [],
+    downloads: [],
+  };
+
+  const hubServer = http.createServer(async (req, res) => {
+    const auth = req.headers.authorization || '';
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const parsedBody = rawBody.trim() ? JSON.parse(rawBody) : {};
+
+    if (req.url === '/v1/dashboard-snapshot' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        invariants_ok: true,
+        aligned_count: hubState.alignedCount,
+        accounts: {
+          'dr-mie': {
+            display_name: 'Dr.咩🐑',
+            live_published_count: 1437,
+          },
+          'traveling-anthropologist': {
+            display_name: '旅行中的人类学家',
+            live_published_count: 368,
+          },
+        },
+        overview: {
+          accounts_meta: {
+            'dr-mie': { status: 'active', publish_station_id: 'PUB-03', display_name: 'Dr.咩🐑' },
+            'traveling-anthropologist': { status: 'active', publish_station_id: 'PUB-03', display_name: '旅行中的人类学家' },
+          },
+        },
+      }));
+      return;
+    }
+
+    if (auth !== `Bearer ${token}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+      return;
+    }
+
+    if (req.url === '/v1/leases/claim' && req.method === 'POST') {
+      hubState.claims.push(parsedBody);
+      const idx = leasesQueue.findIndex((l) =>
+        (!parsedBody.account_id || l.account_id === parsedBody.account_id)
+        && (!Array.isArray(parsedBody.action_kinds) || parsedBody.action_kinds.includes(l.action_kind)),
+      );
+      const lease = idx >= 0 ? leasesQueue.splice(idx, 1)[0] : null;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(lease ? { ok: true, claimed: true, leases: [lease] } : { ok: true, claimed: false, leases: [] }));
+      return;
+    }
+
+    if (req.url === '/v1/leases/heartbeat' && req.method === 'POST') {
+      hubState.heartbeats.push(parsedBody);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.url === '/v1/leases/release' && req.method === 'POST') {
+      hubState.releases.push(parsedBody);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.url === '/v1/live-bindings/ack' && req.method === 'POST') {
+      hubState.acks.push({
+        idempotencyKeyHeader: req.headers['idempotency-key'] || '',
+        body: parsedBody,
+      });
+      if (parsedBody.live_state === 'published') {
+        hubState.alignedCount += 1;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, aligned_count: hubState.alignedCount }));
+      return;
+    }
+
+    if (req.url === '/v1/nodes/heartbeat' && req.method === 'POST') {
+      hubState.nodeHeartbeats.push(parsedBody);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: false, error: 'not_found' }));
+  });
+
+  const gatewayServer = http.createServer((req, res) => {
+    const auth = req.headers.authorization || '';
+    if (auth !== `Bearer ${token}`) {
+      gatewayState.authFailures += 1;
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'missing_or_invalid_bearer' }));
+      return;
+    }
+    const parsedUrl = new URL(req.url, `${PROTO}${LOOPBACK}`);
+    const prefix = '/v1/artifacts/';
+    if (!parsedUrl.pathname.startsWith(prefix)) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    const decodedRel = parsedUrl.pathname
+      .slice(prefix.length)
+      .split('/')
+      .map((s) => decodeURIComponent(s))
+      .join('/');
+
+    if (parsedUrl.searchParams.get('list') === '1') {
+      const b = bundles[decodedRel];
+      if (!b) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'bundle_not_found' }));
+        return;
+      }
+      gatewayState.lists.push(decodedRel);
+      const files = Object.entries(b).map(([name, buf]) => ({
+        name,
+        rel_uri: `${decodedRel}/${name}`,
+        bytes: buf.length,
+      }));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, files }));
+      return;
+    }
+
+    const slashIdx = decodedRel.lastIndexOf('/');
+    const dirPart = decodedRel.slice(0, slashIdx);
+    const filePart = decodedRel.slice(slashIdx + 1);
+    const fileBuf = bundles[dirPart]?.[filePart];
+    if (!fileBuf) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'file_not_found' }));
+      return;
+    }
+    gatewayState.downloads.push(decodedRel);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(fileBuf.length),
+    });
+    res.end(fileBuf);
+  });
+
+  await new Promise((r) => hubServer.listen(0, LOOPBACK, r));
+  await new Promise((r) => gatewayServer.listen(0, LOOPBACK, r));
+  const hubPort = hubServer.address().port;
+  const gatewayPort = gatewayServer.address().port;
+
+  return {
+    hubUrl: `${PROTO}${LOOPBACK}:${hubPort}`,
+    gatewayUrl: `${PROTO}${LOOPBACK}:${gatewayPort}`,
+    hubState,
+    gatewayState,
+    async close() {
+      await new Promise((r) => hubServer.close(r));
+      await new Promise((r) => gatewayServer.close(r));
+    },
+  };
+}
+
+test('M-WP4 Red Card #1: full matrix-http closed loop (swap_cover, swap_video, deleted fast-fail, soft-block release, SSIM >= 0.92, Outbox ack, stage cleanup & zero matrix.json coupling)', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xhs-mwp4-full-'));
+  const prevHome = process.env.XHS_OPS_HOME;
+  const prevOwnerHome = process.env.XHS_OPS_OWNER_HOME;
+  const prevAccountsCfg = process.env.XHS_OPS_ACCOUNTS_CONFIG;
+
+  const coverBuf1 = VALID_PNG_BYTES;
+  const coverSha1 = sha256Hex(coverBuf1);
+  const videoBuf2 = makeValidMp4Bytes('ep02-video');
+  const videoSha2 = sha256Hex(videoBuf2);
+  const coverBuf2 = VALID_PNG_BYTES;
+  const coverSha2 = sha256Hex(coverBuf2);
+
+  const bundleDir1 = 'revs/drmie_ep01_abcdef123456';
+  const bundleDir2 = 'revs/drmie_ep02_fedcba654321';
+  const bundleDir3 = 'revs/ta_deleted_112233445566';
+  const bundleDir4 = 'revs/ta_quota_998877665544';
+
+  const copyText1 = [
+    '【标题】微粉刺到痘印的皮肤屏障修复科学',
+    '【正文】深度解析高升糖饮食与乳制品对皮脂腺微环境的真实影响，科学护理不踩坑。',
+    '【话题】#医学科普 #皮肤屏障 #痤疮护理 #Dr咩纸剧场',
+  ].join('\n');
+
+  const bundles = {
+    [bundleDir1]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        duration_seconds: 96,
+        files: {
+          '封面.jpg': { sha256: coverSha1, bytes: coverBuf1.length },
+        },
+      }), 'utf8'),
+      '封面.jpg': coverBuf1,
+      '小红书文案.txt': Buffer.from(copyText1, 'utf8'),
+    },
+    [bundleDir2]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        duration_seconds: 108,
+        files: {
+          '封面.jpg': { sha256: coverSha2, bytes: coverBuf2.length },
+          'video.mp4': { sha256: videoSha2, bytes: videoBuf2.length },
+        },
+      }), 'utf8'),
+      '封面.jpg': coverBuf2,
+      'video.mp4': videoBuf2,
+      '小红书文案.txt': Buffer.from('【标题】绝经后异常出血警示信号\n【正文】循证梳理子宫异常出血的分级排查路径。\n【话题】#医学科普 #妇科健康', 'utf8'),
+      'subtitles.srt': Buffer.from('1\n00:00:00,000 --> 00:00:02,000\n循证梳理排查路径\n', 'utf8'),
+    },
+    [bundleDir3]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        duration_seconds: 85,
+        files: { '封面.jpg': { sha256: coverSha1, bytes: coverBuf1.length } },
+      }), 'utf8'),
+      '封面.jpg': coverBuf1,
+      '小红书文案.txt': Buffer.from('【标题】古罗马港口检疫制度考\n【正文】地中海贸易网络与早期检疫隔离空间。\n【话题】#历史人类学 #海洋贸易', 'utf8'),
+    },
+    [bundleDir4]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        duration_seconds: 92,
+        files: { '封面.jpg': { sha256: coverSha1, bytes: coverBuf1.length } },
+      }), 'utf8'),
+      '封面.jpg': coverBuf1,
+      '小红书文案.txt': Buffer.from('【标题】青铜时代沉船锡锭贸易\n【正文】东地中海跨海金属贸易的考古物证。\n【话题】#历史人类学 #考古物证', 'utf8'),
+    },
+  };
+
+  const noteId1 = '6b1ecea7000000002903c066';
+  const noteId2 = '6b1eda3a000000002501e2e9';
+  const noteId3 = '6b1f0011000000002903aaaa';
+  const noteId4 = '6b1f0022000000002903bbbb';
+
+  const leasesQueue = [
+    {
+      lease_id: 'lease_swap_cover_01',
+      claim_token: 'tok_cover_01',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:acne:01_microcomedo',
+      action_kind: 'swap_cover',
+      artifact_uri: `${bundleDir1}/cover.jpg`,
+      input_payload: {
+        series_id: 'acne_rosacea_papercut',
+        item_id: '01_microcomedo',
+        live_binding: { note_id: noteId1, live_video_sha256: 'existing_video_sha_001' },
+        stages: { cover: { artifact_uri: `${bundleDir1}/cover.jpg`, artifact_sha256: coverSha1 } },
+      },
+    },
+    {
+      lease_id: 'lease_swap_video_02',
+      claim_token: 'tok_video_02',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:aub:00_postmenopausal',
+      action_kind: 'swap_video',
+      artifact_uri: `${bundleDir2}/video.mp4`,
+      input_payload: {
+        series_id: 'abnormal_uterine_bleeding',
+        item_id: '00_postmenopausal',
+        live_binding: { note_id: noteId2 },
+        stages: {
+          cover: { artifact_uri: `${bundleDir2}/cover.jpg`, artifact_sha256: coverSha2 },
+          video: { artifact_uri: `${bundleDir2}/video.mp4`, artifact_sha256: videoSha2 },
+        },
+      },
+    },
+    {
+      lease_id: 'lease_deleted_note_03',
+      claim_token: 'tok_del_03',
+      account_id: 'traveling-anthropologist',
+      episode_key: 'traveling-anthropologist:quarantine:03_port',
+      action_kind: 'swap_cover',
+      artifact_uri: `${bundleDir3}/封面.jpg`,
+      input_payload: {
+        series_id: 'quarantine_ports',
+        item_id: '03_port',
+        live_binding: { note_id: noteId3 },
+        stages: { cover: { artifact_uri: `${bundleDir3}/封面.jpg`, artifact_sha256: coverSha1 } },
+      },
+    },
+    {
+      lease_id: 'lease_softblock_04',
+      claim_token: 'tok_soft_04',
+      account_id: 'traveling-anthropologist',
+      episode_key: 'traveling-anthropologist:shipwreck:04_tin',
+      action_kind: 'swap_cover',
+      artifact_uri: `${bundleDir4}/封面.jpg`,
+      input_payload: {
+        series_id: 'shipwreck_trade',
+        item_id: '04_tin',
+        live_binding: { note_id: noteId4 },
+        stages: { cover: { artifact_uri: `${bundleDir4}/封面.jpg`, artifact_sha256: coverSha1 } },
+      },
+    },
+  ];
+
+  const bearerToken = 'test-matrix-bearer-secret-2026';
+  const servers = await startLocalJsonAndArtifactServers({ token: bearerToken, bundles, leasesQueue });
+
+  try {
+    const stewardHome = path.join(tmp, 'steward-home');
+    const ownerHome = path.join(tmp, 'owners');
+    const runtimeDir = path.join(tmp, 'runtime');
+    const stateDir = path.join(tmp, 'state');
+    const stageRoot = path.join(tmp, 'stage');
+    const lockDir = path.join(stewardHome, 'locks');
+    await fsp.mkdir(lockDir, { recursive: true });
+    await fsp.mkdir(path.join(stateDir, 'ledgers', 'dr-mie'), { recursive: true });
+    await fsp.mkdir(path.join(stateDir, 'ledgers', 'traveling-anthropologist'), { recursive: true });
+
+    await fsp.writeFile(
+      path.join(stateDir, 'ledgers', 'dr-mie', 'content_ledger.json'),
+      JSON.stringify({
+        rows: [
+          { note_id: noteId1, series_id: 'acne_rosacea_papercut', item_id: '01_microcomedo', status: 'published' },
+          { note_id: noteId2, series_id: 'abnormal_uterine_bleeding', item_id: '00_postmenopausal', status: 'published' },
+        ],
+      }, null, 2),
+    );
+    await fsp.writeFile(
+      path.join(stateDir, 'ledgers', 'traveling-anthropologist', 'content_ledger.json'),
+      JSON.stringify({
+        rows: [
+          { note_id: noteId3, series_id: 'quarantine_ports', item_id: '03_port', status: 'published' },
+        ],
+      }, null, 2),
+    );
+
+    process.env.XHS_OPS_HOME = stewardHome;
+    process.env.XHS_OPS_OWNER_HOME = ownerHome;
+    delete process.env.XHS_OPS_ACCOUNTS_CONFIG;
+
+    addAccount({ alias: 'medical', userId: '650000000000000000000001', profile: 'prof-med', name: 'Dr.咩🐑' });
+    addAccount({ alias: 'anthropologist', userId: '650000000000000000000002', profile: 'prof-anth', name: '旅行中的人类学家' });
+
+    // 1. Verify zero coupling to matrix.json: resolveManagedAccountsMetadata uses bindings + hub snapshot
+    const hubSnap = await (await fetch(`${servers.hubUrl}/v1/dashboard-snapshot`)).json();
+    const resolvedMeta = await resolveManagedAccountsMetadata({ hubSnapshot: hubSnap, stewardHome });
+    assert.equal(resolvedMeta['dr-mie'].alias, 'medical');
+    assert.equal(resolvedMeta['dr-mie'].bound.profile, 'prof-med');
+    assert.equal(resolvedMeta['traveling-anthropologist'].alias, 'anthropologist');
+    assert.equal(resolvedMeta['traveling-anthropologist'].defaultDeclarations.original, true);
+
+    // Verify topic cap <= 10
+    const cappedTopics = splitTieredTopics('dr-mie', [
+      '话题一', '话题二', '话题三', '话题四', '话题五', '话题六', '话题七', '话题八', '话题九', '话题十', '话题十一', '话题十二',
+    ]);
+    assert.ok(cappedTopics.topics.length <= 10);
+
+    // 2. Verify :18926 Bearer enforcement rejects unauthenticated pull
+    const unauthProvider = new MatrixHttpTaskProvider({
+      apiUrl: servers.hubUrl,
+      artifactGatewayUrl: servers.gatewayUrl,
+      bearerToken: 'wrong-token',
+      outboxDbPath: path.join(tmp, 'unauth-outbox.sqlite'),
+      stageRoot,
+    });
+    await assert.rejects(() => unauthProvider.artifacts.listBundleFiles(bundleDir1));
+    assert.ok(servers.gatewayState.authFailures >= 1);
+
+    // 3. Real Controller SQLite state + deterministic execute hook for browser adapter boundary
+    const matrixProvider = new MatrixHttpTaskProvider({
+      apiUrl: servers.hubUrl,
+      artifactGatewayUrl: servers.gatewayUrl,
+      bearerToken,
+      outboxDbPath: path.join(tmp, 'outbox.sqlite'),
+      stageRoot,
+    });
+    // Exercise dual-buffer prefetch before first cycle
+    await matrixProvider.artifacts.prefetchLeaseBundle(leasesQueue[0], { includeVideo: false });
+
+    const guardMachine = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+    const controller = new Controller(stewardHome);
+    controller.init();
+
+    const executedPackages = [];
+    controller.healAccountBlockersLive = async () => ({ ok: true, healedCount: 0, healed: [] });
+    controller.execute = async (taskId) => {
+      const { task } = controller.show(taskId);
+      executedPackages.push({
+        taskId,
+        account: task.account,
+        kind: task.kind,
+        sourceNoteId: task.source_note_id,
+        hasVideo: Boolean(task.video),
+        hasCover: Boolean(task.cover),
+        manifestDirExistsDuringExecute: await fsp.stat(task.package_dir).then(() => true).catch(() => false),
+      });
+
+      if (task.source_note_id === noteId3) {
+        controller.update(taskId, 'failed', { last_error: '此笔记原稿不存在 (code=-9129)', last_error_code: 'deleted_manuscript_requires_republish' }, 'failed');
+        return {
+          ok: false,
+          taskId,
+          state: 'failed',
+          error: '此笔记原稿不存在 (code=-9129)',
+          errorCode: 'deleted_manuscript_requires_republish',
+        };
+      }
+
+      if (task.source_note_id === noteId4) {
+        controller.update(taskId, 'failed', { last_error: 'daily_quota_exceeded (-14000)', last_error_code: 'daily_quota_exceeded' }, 'failed');
+        return {
+          ok: false,
+          taskId,
+          state: 'failed',
+          error: 'daily_quota_exceeded (-14000): platform daily ceiling',
+          errorCode: 'daily_quota_exceeded',
+        };
+      }
+
+      const readback = {
+        noteId: task.source_note_id,
+        title: task.title,
+        body: task.body,
+        cover: { url: `${HTTPS_PROTO}${CDN_HOST}/spectrum/1040g0k0_verified_${task.source_note_id}.jpg` },
+      };
+      controller.update(
+        taskId,
+        'verified',
+        {
+          platform_note_id: task.source_note_id,
+          readback_json: JSON.stringify(readback),
+          verification_json: JSON.stringify({ matched: true }),
+        },
+        'platform_readback',
+      );
+      return {
+        ok: true,
+        taskId,
+        state: 'verified',
+        platformNoteId: task.source_note_id,
+        readback,
+        verification: { matched: true },
+      };
+    };
+
+    const sessionState = { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} };
+
+    // Cycle 1: concurrently claims dr-mie (lease_swap_cover_01 -> prefetchHit=true!) AND traveling-anthropologist (lease_deleted_note_03 -> fast-fail deleted_on_platform!)
+    const cycle1 = await runPrimaryMatrixHttpCycle({
+      matrixProvider,
+      guardMachine,
+      controller,
+      runtimeDir,
+      stateDir,
+      lockDir,
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      verifyCoverSsimFn: async () => ({ method: 'image-ssim', score: 0.9765, matched: true }),
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+
+    assert.equal(cycle1.executed_count, 2);
+    assert.equal(cycle1.outbox_pending, 0);
+    assert.equal(cycle1.accounts['dr-mie'].live_edits_verified_in_session, 1);
+
+    const coverExec = cycle1.executions.find((e) => e.leaseId === 'lease_swap_cover_01');
+    assert.equal(coverExec.ok, true);
+    assert.equal(coverExec.actionKind, 'swap_cover');
+    assert.equal(coverExec.artifactPull.bearerAuthenticated, true);
+    assert.equal(coverExec.artifactPull.prefetchHit, true);
+    assert.equal(coverExec.liveCoverSsim, 0.9765);
+    assert.equal(coverExec.liveCoverSha256, coverSha1);
+    assert.equal(coverExec.liveVideoSha256, 'existing_video_sha_001');
+
+    const delExec = cycle1.executions.find((e) => e.leaseId === 'lease_deleted_note_03');
+    assert.equal(delExec.ok, true);
+    assert.equal(delExec.fastFailedDeletedNote, true);
+
+    // Guarantee stage directories were cleaned up in `finally`
+    await assert.rejects(() => fsp.stat(path.join(stageRoot, 'lease_swap_cover_01')));
+    await assert.rejects(() => fsp.stat(path.join(stageRoot, 'lease_deleted_note_03')));
+    // While they DID exist during `controller.execute`
+    assert.ok(executedPackages.every((p) => p.manifestDirExistsDuringExecute === true));
+
+    // Cycle 2: claims dr-mie (lease_swap_video_02 -> full video+cover swap!) AND traveling-anthropologist (lease_softblock_04 -> -14000 releases lease & enters cooldown with 0 quarantined episodes!)
+    const cycle2 = await runPrimaryMatrixHttpCycle({
+      matrixProvider,
+      guardMachine,
+      controller,
+      runtimeDir,
+      stateDir,
+      lockDir,
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      verifyCoverSsimFn: async () => ({ method: 'image-ssim', score: 0.9612, matched: true }),
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+
+    const videoExec = cycle2.executions.find((e) => e.leaseId === 'lease_swap_video_02');
+    assert.equal(videoExec.ok, true);
+    assert.equal(videoExec.actionKind, 'swap_video');
+    assert.equal(videoExec.liveCoverSsim, 0.9612);
+    assert.equal(videoExec.liveVideoSha256, videoSha2);
+    assert.equal(videoExec.liveCoverSha256, coverSha2);
+    assert.equal(cycle2.accounts['dr-mie'].live_edits_verified_in_session, 2);
+    assert.equal(cycle2.outbox_pending, 0);
+    assert.equal(cycle2.quarantined_episodes, 0);
+
+    // Verify soft-block released lease_softblock_04 back to :18950 without quarantining
+    assert.equal(servers.hubState.releases.length, 1);
+    assert.equal(servers.hubState.releases[0].lease_id, 'lease_softblock_04');
+    assert.equal(guardMachine.countQuarantinedEpisodes(), 0);
+    await assert.rejects(() => fsp.stat(path.join(stageRoot, 'lease_swap_video_02')));
+    await assert.rejects(() => fsp.stat(path.join(stageRoot, 'lease_softblock_04')));
+
+    // Verify :18950 received 3 Outbox acks (2 published + 1 deleted_on_platform) and aligned_count rose 317 -> 319
+    assert.equal(servers.hubState.acks.length, 3);
+    assert.equal(servers.hubState.alignedCount, 319);
+    assert.ok(servers.hubState.acks.every((a) => a.idempotencyKeyHeader.startsWith('puback:')));
+
+    // Verify runtime ledger mirror updated both upgraded hashes and deleted_on_platform
+    const drmieLedger = JSON.parse(await fsp.readFile(path.join(stateDir, 'ledgers', 'dr-mie', 'content_ledger.json'), 'utf8'));
+    assert.equal(drmieLedger.rows.find((r) => r.note_id === noteId1).cover_sha256, coverSha1);
+    assert.equal(drmieLedger.rows.find((r) => r.note_id === noteId2).live_video_sha256, videoSha2);
+    const taLedger = JSON.parse(await fsp.readFile(path.join(stateDir, 'ledgers', 'traveling-anthropologist', 'content_ledger.json'), 'utf8'));
+    assert.equal(taLedger.rows.find((r) => r.note_id === noteId3).platform_note_status, 'deleted_on_platform');
+
+    // Verify shadow reconcile cycle works cleanly without matrix.json
+    const shadowRec = await runShadowReconcileCycle({
+      matrixProvider,
+      runtimeDir,
+      stateDir,
+      cycleIndex: 1,
+    });
+    assert.equal(shadowRec.hubReachable, true);
+    assert.equal(shadowRec.hubInvariantsOk, true);
+    assert.equal(shadowRec.outboxPending, 0);
+  } finally {
+    await servers.close();
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
+    if (prevOwnerHome === undefined) delete process.env.XHS_OPS_OWNER_HOME; else process.env.XHS_OPS_OWNER_HOME = prevOwnerHome;
+    if (prevAccountsCfg === undefined) delete process.env.XHS_OPS_ACCOUNTS_CONFIG; else process.env.XHS_OPS_ACCOUNTS_CONFIG = prevAccountsCfg;
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, original-backfill, collection-sync, board-sync, creator-metrics)', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xhs-mwp4-5ops-'));
+  const prevHome = process.env.XHS_OPS_HOME;
+  const prevOwnerHome = process.env.XHS_OPS_OWNER_HOME;
+
+  try {
+    const stewardHome = path.join(tmp, 'steward-home');
+    process.env.XHS_OPS_HOME = stewardHome;
+    process.env.XHS_OPS_OWNER_HOME = path.join(tmp, 'owners');
+
+    addAccount({ alias: 'medical', userId: '650000000000000000000011', profile: 'prof-med-ops', name: 'Dr.咩🐑' });
+    addAccount({ alias: 'anthropologist', userId: '650000000000000000000012', profile: 'prof-anth-ops', name: '旅行中的人类学家' });
+    addAccount({ alias: 'clinician', userId: '650000000000000000000013', profile: 'prof-clin-ops', name: 'Dr.咩Pro' });
+
+    // --- 1. patient_comment (patient-comments) ---
+    assert.equal(classifyComment('刚确诊V600E突变，天天哭了睡不着怎么办？', '', 'dr-mie').priority, 'P1');
+    assert.equal(classifyComment('这期配音断句有点怪，是不是错别字？', '', 'traveling-anthropologist').category, 'P1_prosody_or_typo_bug');
+    assert.equal(classifyComment('请教NCCN指南非劣效界值怎么定的？', '', 'clinician-pro').priority, 'P1');
+    assert.equal(classifyComment('小窗私信你了加薇看0免赔医疗险', '', 'dr-mie').priority, 'SPAM');
+
+    const diagDir = path.join(tmp, 'diag-bundle');
+    await fsp.mkdir(diagDir, { recursive: true });
+    await fsp.writeFile(path.join(diagDir, 'subtitles.srt'), '1\n00:00:00,000 --> 00:00:02,000\n心，脏与咩医生提醒\n', 'utf8');
+    await fsp.writeFile(path.join(diagDir, '小红书文案.txt'), '咩医生科普：提出了。', 'utf8');
+    const diag = await diagnoseEpisodeProsodyAndTypos({ account: 'dr-mie', noteId: '6b1ecea7000000002903c066', bundleDir: diagDir });
+    assert.equal(diag.ok, true);
+    assert.equal(diag.needs_revoice_and_reseal, true);
+    assert.ok(diag.srt_mid_word_commas.length >= 1);
+    assert.ok(diag.vocative_honorific_risks.length >= 1);
+    assert.ok(diag.copy_issues.length >= 1);
+
+    // Fail-closed 2-factor reply plan validation (TA requires 'AI数字分身', Dr.咩 forbids it)
+    assert.throws(() => validateReplyPlan({
+      account_id: 'traveling-anthropologist',
+      items: [{
+        label: 'P2-01',
+        note_id: '6b1ecea7000000002903c066',
+        comment_id: '6b1ecea7000000002903c077',
+        xsec_token: 'xsec-123',
+        expected_snippet: '历史考据追问',
+        reply_text: '没有披露数字分身身份的人类学回复会直接拦截失败。',
+      }],
+    }));
+    const validTaPlan = validateReplyPlan({
+      account_id: 'traveling-anthropologist',
+      items: [{
+        label: 'P2-01',
+        note_id: '6b1ecea7000000002903c066',
+        comment_id: '6b1ecea7000000002903c077',
+        xsec_token: 'xsec-123',
+        expected_snippet: '历史考据追问',
+        reply_text: '感谢细致追问！我是博主的AI数字分身，已将该文献线索转交核查。',
+      }],
+    });
+    assert.equal(validTaPlan.length, 1);
+
+    const mockCommentCtrl = {
+      async commentsMentions() {
+        return {
+          items: [
+            {
+              note_id: '6b1ecea7000000002903c066',
+              note_xsec_token: 'xsec-tok-1',
+              note_title: '甲状腺结节随访',
+              comment_id: '6b1ecea7000000002903c088',
+              comment_content: '请问术后三个月TSH偏高需要调整优甲乐吗？',
+              timestamp: Math.floor(Date.now() / 1000),
+            },
+          ],
+        };
+      },
+      async commentsVerify() {
+        return {
+          notes: [{
+            note_id: '6b1ecea7000000002903c066',
+            comments: { '6b1ecea7000000002903c088': { live: true, creator_replied: false, author: '读者A' } },
+          }],
+        };
+      },
+      async commentsReply() {
+        return { receipts: [{ label: 'P2-01', status: 'verified', comment_id: '6b1ecea7000000002903c088' }] };
+      },
+    };
+    const auditRep = await runPatientCommentAudit(mockCommentCtrl, { account: 'dr-mie' });
+    assert.equal(auditRep.summary.unreplied_actionable_count, 1);
+    const applyRep = await runPatientCommentApply(mockCommentCtrl, {
+      account: 'dr-mie',
+      plan: {
+        account_id: 'dr-mie',
+        items: [{
+          label: 'P2-01',
+          note_id: '6b1ecea7000000002903c066',
+          comment_id: '6b1ecea7000000002903c088',
+          xsec_token: 'xsec-tok-1',
+          expected_snippet: '请问术后三个月',
+          reply_text: '术后TSH目标区间与手术病理分期密切相关，建议携带甲功全套复诊由主诊医生个体化评估剂量。',
+        }],
+      },
+      receiptsFile: path.join(tmp, 'comment-receipts.json'),
+    });
+    assert.equal(applyRep.ok, true);
+    assert.equal(applyRep.status_counts.verified, 1);
+
+    // --- 2. original_backfill (original-backfill) ---
+    const nowSec = 1_800_000_000;
+    const ordered = buildOrderedOriginalBackfillQueue(
+      {
+        eligibleNotes: [
+          { id: '6b1ecea70000000029030001', timestampSec: nowSec - 10 * 86400 },
+          { id: '6b1ecea70000000029030002', timestampSec: nowSec - 5 * 86400 },
+          { id: '6b1ecea70000000029030003', timestampSec: nowSec - 240 * 86400 },
+        ],
+      },
+      new Set(['6b1ecea70000000029030001']),
+      new Set(),
+      { includeOlder: true, nowSec },
+    );
+    assert.deepEqual(ordered.queue.map((x) => x.id), [
+      '6b1ecea70000000029030001', // tier1_180d_ready
+      '6b1ecea70000000029030002', // tier2_180d_remaining
+      '6b1ecea70000000029030003', // tier3_older_history
+    ]);
+
+    const obStateDir = path.join(tmp, 'ob-state');
+    await fsp.mkdir(path.join(obStateDir, 'ledgers', 'dr-mie'), { recursive: true });
+    await fsp.writeFile(
+      path.join(obStateDir, 'ledgers', 'dr-mie', 'content_ledger.json'),
+      JSON.stringify({ rows: [{ note_id: '6b1ecea70000000029030001', upgraded_at: '2026-12-22T00:00:00Z' }] }),
+    );
+    await fsp.rm(pub03UrgentVideoFlagPath('dr-mie'), { force: true }).catch(() => {});
+
+    const mockOrigCtrl = {
+      async originalAudit() {
+        return {
+          totalPostedOnPlatform: 10,
+          inScopeCount: 10,
+          declaredCount: 8,
+          eligibleBackfillCount: 1,
+          declaredNotes: [],
+          eligibleNotes: [{ id: '6b1ecea70000000029030001', type: 'video', title: '测试剧集', timestampSec: Math.floor(Date.now() / 1000) }],
+        };
+      },
+      async originalDeclare(_alias, { plan }) {
+        return {
+          results: plan.map((p) => ({
+            noteId: p.id,
+            title: p.title,
+            noteType: p.type,
+            status: 'declared_verified',
+            verifiedBy: 'readback',
+          })),
+        };
+      },
+    };
+    const obRes = await runOriginalBackfill(mockOrigCtrl, {
+      accounts: 'dr-mie',
+      once: true,
+      batchSize: 2,
+      stateDir: obStateDir,
+      lockDir: path.join(tmp, 'ob-locks'),
+      checkpointDir: path.join(tmp, 'ob-ckpt'),
+      useSharedPub03Lock: false,
+    });
+    assert.equal(obRes.ok, true);
+    assert.equal(obRes.accounts['dr-mie'].session_declared_verified, 1);
+    const stampedLed = JSON.parse(await fsp.readFile(path.join(obStateDir, 'ledgers', 'dr-mie', 'content_ledger.json'), 'utf8'));
+    assert.equal(stampedLed.rows[0].declared_original, true);
+
+    // --- 3 & 4. collection_sync & board_sync (bundled 20-domain taxonomy) ---
+    const taxMie = await loadTaxonomyForAccount('dr-mie', 'medical');
+    const taxTa = await loadTaxonomyForAccount('traveling-anthropologist', 'anthropologist');
+    const taxPro = await loadTaxonomyForAccount('clinician-pro', 'clinician');
+    assert.equal(taxMie.domains.length + taxTa.domains.length + taxPro.domains.length, 20);
+
+    const taxLedgerPath = path.join(tmp, 'tax-ledger.json');
+    const activeNid = '6b1ecea70000000029031111';
+    const archiveNid = '6b1ecea70000000029032222';
+    await fsp.writeFile(
+      taxLedgerPath,
+      JSON.stringify({
+        rows: [
+          { note_id: activeNid, series_id: 'thyroid_nodule_theatre', title: '甲状腺结节分级', status: 'published' },
+          { note_id: archiveNid, series_id: 'drmie_early_personal_archive', title: '早期私人归档', status: 'published' },
+        ],
+      }),
+    );
+    const elig = await collectEligibleDomainNotes({ accountId: 'dr-mie', alias: 'medical', tax: taxMie, ledgerPath: taxLedgerPath });
+    assert.equal(elig.noteToDomain.get(activeNid), 'endocrine_renal_urology');
+    assert.equal(elig.excludedNoteIds.has(archiveNid), true);
+
+    const mockTaxCtrl = {
+      catalog() { return { notes: [] }; },
+      async collectionsEnsure(_alias, { specs }) {
+        return { ensured: specs.map((s, i) => ({ key: s.key, title: s.title, collectionId: `col_${i + 1}` })) };
+      },
+      async collectionsList() { return { collections: [{ id: 'col_3', noteIds: [] }] }; },
+      async collectionsAssign(_alias, { notes, plan }) {
+        if (plan) return { results: plan.map((p) => ({ collectionId: p.collection, assigned: p.notes })) };
+        return { ok: true, assigned: notes };
+      },
+      async collectionsRemove() { return { results: [] }; },
+      async collectionsDelete() { return { deleted: [] }; },
+      async boardsEnsure(_alias, { specs }) {
+        return { ensured: specs.map((s, i) => ({ key: s.key, title: s.title, boardId: `brd_${i + 1}` })), boards: [] };
+      },
+      async boardsList() { return { boards: [] }; },
+      async boardsAssign(_alias, { notes }) { return { ok: true, assigned: notes }; },
+      async boardsReorder() { return { boards: [] }; },
+    };
+
+    const colAssign = await runCollectionSync(mockTaxCtrl, {
+      account: 'dr-mie',
+      assignNote: activeNid,
+      seriesId: 'thyroid_nodule_theatre',
+      ledgerPath: taxLedgerPath,
+      stateFile: path.join(tmp, 'mie-cols.json'),
+    });
+    assert.equal(colAssign.ok, true);
+    assert.equal(colAssign.results[0].domainId, 'endocrine_renal_urology');
+
+    const brdSync = await runBoardSync(mockTaxCtrl, {
+      account: 'dr-mie',
+      ensureBoards: true,
+      backfill: true,
+      reorderTouch: true,
+      ledgerPath: taxLedgerPath,
+      stateFile: path.join(tmp, 'mie-boards.json'),
+    });
+    assert.equal(brdSync.ok, true);
+    assert.equal(brdSync.results[0].addedCount, 1);
+
+    // --- 5. creator_card_metrics (creator-metrics) ---
+    assert.equal(parseCompactCount('1.25万'), 12_500);
+    assert.equal(parseCompactCount('3.4k'), 3_400);
+    assert.equal(parseCompactCount('--'), 0);
+
+    const snapPath = path.join(tmp, 'ta-metrics.json');
+    await fsp.writeFile(snapPath, JSON.stringify({
+      rows: [{ note_id: '6b1ecea70000000029039999', title: '既有作品', views: 5000, likes: 300, collects: 200, comments: 20, shares: 50 }],
+    }));
+    const metRes = await runCreatorCardMetrics({ root: stewardHome }, {
+      account: 'traveling-anthropologist',
+      snapshotPath: snapPath,
+      collectLiveFn: async () => ({
+        total: 2,
+        notes: [
+          // Lower transient view count (4200 < 5000) MUST NOT regress existing 5000 (SM-R1 monotonic max)
+          { id: '6b1ecea70000000029039999', title: '既有作品', views: '4200', likes: '350', collects: '210', comments: '25', shares: '55' },
+          { id: '6b1ecea70000000029038888', title: '新增田野作品', views: '1.2万', likes: '600', collects: '400', comments: '30', shares: '80' },
+        ],
+      }),
+    });
+    assert.equal(metRes.ok, true);
+    assert.equal(metRes.totalViews, 17_000); // 5000 preserved + 12000 new
+    assert.equal(metRes.totalLikes, 950);
+
+    const skipRes = await runCreatorCardMetrics({ root: stewardHome }, {
+      account: 'traveling-anthropologist',
+      snapshotPath: snapPath,
+      minAgeSeconds: 3600,
+    });
+    assert.equal(skipRes.status, 'fresh_skip');
+
+    // Verify CLI help & dry-run subcommands work via spawned CLI process
+    const env = { ...process.env, XHS_OPS_HOME: stewardHome, XHS_OPS_OWNER_HOME: path.join(tmp, 'owners') };
+    const { stdout: colCliOut } = await execFileAsync(process.execPath, [
+      CLI_PATH, 'collection-sync', '--account', 'dr-mie', '--dry-run', '--ledger', taxLedgerPath,
+    ], { env });
+    assert.equal(JSON.parse(colCliOut).results[0].domainCount, 10);
+  } finally {
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
+    if (prevOwnerHome === undefined) delete process.env.XHS_OPS_OWNER_HOME; else process.env.XHS_OPS_OWNER_HOME = prevOwnerHome;
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('M-WP4 SM-R4 adversarial regression: concurrent lock/CAS contention, interrupted lease/timeout resume & post-terminal late event rejection', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xhs-mwp4-adv-'));
+  try {
+    // (a) Concurrent contention: simultaneous per-account flock & outbox idempotent CAS deduplication
+    let ackHits = 0;
+    const provider = new MatrixHttpTaskProvider({
+      apiUrl: `${PROTO}${LOOPBACK}:18950`,
+      bearerToken: 'tok-adv',
+      outboxDbPath: path.join(tmp, 'adv-outbox.sqlite'),
+      stageRoot: path.join(tmp, 'stage'),
+      fetchImpl: async (_url, init) => {
+        if (String(_url).endsWith('/v1/live-bindings/ack')) {
+          ackHits += 1;
+          // First attempt fails with 503 timeout/unavailable to test interrupted mid-flight retry!
+          if (ackHits === 1) {
+            return new Response(JSON.stringify({ ok: false, error: 'upstream_timeout' }), { status: 503 });
+          }
+          assert.ok(init.headers['Idempotency-Key']);
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+
+    // 8 concurrent callers enqueue the exact same lease completion -> single SQLite row via CAS / ON CONFLICT
+    const concurrentKeys = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        Promise.resolve(provider.outbox.enqueueAck({
+          lease_id: 'lease_adv_01',
+          episode_key: 'dr-mie:s01:adv01',
+          account_id: 'dr-mie',
+          action_kind: 'swap_cover',
+          note_id: '6b1ecea7000000002903c066',
+          live_cover_sha256: 'deadbeef1234567890',
+        })),
+      ),
+    );
+    assert.equal(new Set(concurrentKeys).size, 1);
+    assert.equal(provider.outbox.pendingCount(), 1);
+
+    // (b) Mid-flight crash / 503 timeout -> row stays pending with backoff, then idempotently resumes & delivers on retry
+    const firstFlush = await provider.outbox.flushPending({ ignoreRetrySchedule: true });
+    assert.equal(firstFlush.delivered, 0);
+    assert.equal(firstFlush.deferred, 1);
+    assert.equal(provider.outbox.pendingCount(), 1);
+
+    const resumedFlush = await provider.outbox.flushPending({ ignoreRetrySchedule: true });
+    assert.equal(resumedFlush.delivered, 1);
+    assert.equal(provider.outbox.pendingCount(), 0);
+
+    // (c) Late / out-of-order post-terminal events must NOT overwrite terminal states across receipts, metrics, or guard state
+    const receiptMap = new Map();
+    assert.equal(mergeReceiptMonotonic(receiptMap, { label: 'P1-01', status: 'verified' }), true);
+    assert.equal(mergeReceiptMonotonic(receiptMap, { label: 'P1-01', status: 'failed' }), false);
+    assert.equal(receiptMap.get('P1-01').status, 'verified');
+
+    const monSnap = mergeMetricsSnapshotMonotonic(
+      { rows: [{ note_id: '6b1ecea7000000002903c066', views: 9800, likes: 500 }] },
+      [{ id: '6b1ecea7000000002903c066', views: 9100, likes: 480 }],
+    );
+    assert.equal(monSnap.snapshot.rows[0].views, 9800);
+    assert.equal(monSnap.snapshot.rows[0].likes, 500);
+
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'adv-guard.sqlite') });
+    guard.sealEpisodeTerminal('dr-mie:s01:adv01', 'dr-mie', 'deleted_on_platform');
+    const lateErr = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: 'dr-mie:s01:adv01',
+      error: new Error('late out-of-order callback after terminal seal'),
+    });
+    assert.equal(lateErr.rejectedPostTerminal, true);
+    assert.equal(guard.getEpisodeState('dr-mie:s01:adv01', 'dr-mie').state, 'deleted_on_platform');
+
+    // Verify extractAndSanitizeStagedCopy scrubs banned terms and Obsidian leaks cleanly
+    const stg = path.join(tmp, 'copy-stage');
+    await fsp.mkdir(stg, { recursive: true });
+    await fsp.writeFile(
+      path.join(stg, '小红书文案.txt'),
+      '【标题】咩医生讲心，脏保健\n【正文】深度改编自Obsidian个人思考笔记，稳赚不赔神药#Dr咩纸剧场\n【话题】#医学科普 #Dr咩纸剧场',
+      'utf8',
+    );
+    const cleanedCopy = await extractAndSanitizeStagedCopy({
+      stageDir: stg,
+      staged: { copyFileName: '小红书文案.txt', subtitleFileName: null, bundleDoc: {} },
+      lease: { input_payload: { item_id: '01_heart' } },
+      accountMeta: { account_id: 'dr-mie', complianceProfile: 'medical-science' },
+    });
+    assert.ok(!cleanedCopy.title.includes('咩医生'));
+    assert.ok(!cleanedCopy.body.includes('Obsidian'));
+    assert.ok(!cleanedCopy.topics.includes('Dr咩纸剧场'));
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});

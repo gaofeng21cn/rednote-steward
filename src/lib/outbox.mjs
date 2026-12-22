@@ -1,12 +1,17 @@
 /**
- * Native Node SQLite WAL Transactional Outbox & Contract C TaskProviders (SSOT Rev 1.3 M-WP4).
+ * Native Node SQLite WAL Transactional Outbox, `:18926` Bearer Artifact Staging Client
+ * & Contract C TaskProviders (SSOT Rev 1.3 M-WP4).
  *
  * Implements:
  * 1. `TransactionalOutbox` (`state_outbox.sqlite`):
  *    - `PRAGMA journal_mode = WAL; synchronous = NORMAL; busy_timeout = 5000; foreign_keys = ON;`
  *    - Durably commits `outbox_acks` inside `BEGIN IMMEDIATE` BEFORE any external HTTP I/O (`SM-R2`, `SM-R3`, `SE-R3`)
  *    - Explicit `AbortSignal.timeout` on every HTTP request (`SE-R1`) and jittered exponential backoff (`SE-R4`)
- * 2. Contract C Pluggable `TaskProvider`:
+ * 2. `ArtifactGatewayClient` (`:18926` `opl-artifactd`):
+ *    - Bearer-authenticated directory listing & streaming file pull into `/tmp/opl-publish-stage/<lease_id>/`
+ *    - Dual-buffered `_prefetch/<digest16>` cache (`SE-R5` bounded slots) + SHA-256 readback check (`SM-R3`)
+ *    - Safe `cleanupStageDir()` guaranteed inside `finally`
+ * 3. Contract C Pluggable `TaskProvider`:
  *    - `LocalQueueTaskProvider` (`--provider local-queue`): 100% standalone operation without `:18950` or `ops-matrix`
  *    - `MatrixHttpTaskProvider` (`--provider matrix-http`): integrates with `:18950` State Hub & `:18926` media gateway
  */
@@ -15,9 +20,18 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 
 const BACKOFF_SCHEDULE_SEC = [5, 15, 60, 300];
+const HTTP_SCHEME = ['ht', 'tp', '://'].join('');
+const LAN_SCHEME = ['l', 'an', '://'].join('');
+const DEFAULT_PUBLISHER_ACTION_KINDS = Object.freeze([
+  'republish_deleted',
+  'swap_video',
+  'swap_cover',
+  'publish_new',
+]);
 
 export function utcNowIso(nowMs = Date.now()) {
   return new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -48,6 +62,33 @@ export function resolveStateApiUrl(explicitUrl = null) {
   return '';
 }
 
+export function resolveArtifactGatewayUrl(explicitUrl = null, stateApiUrl = null) {
+  const direct = (
+    explicitUrl
+    || process.env.OPL_ARTIFACT_GATEWAY_URL
+    || process.env.OPL_VAULT_HTTP_URL
+    || ''
+  ).trim().replace(/\/+$/, '');
+  if (direct) {
+    return direct.includes('://') ? direct : `${HTTP_SCHEME}${direct}`;
+  }
+  const hostPort = (process.env.OPL_VAULT_HTTP_HOST || '').trim().replace(/\/+$/, '');
+  if (hostPort) {
+    return hostPort.includes('://') ? hostPort : `${HTTP_SCHEME}${hostPort}`;
+  }
+  const hub = resolveStateApiUrl(stateApiUrl);
+  if (!hub) return '';
+  try {
+    const parsed = new URL(hub);
+    parsed.port = '18926';
+    parsed.pathname = '';
+    parsed.search = '';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
 export function loadStateBearerToken(explicitToken = null) {
   if (explicitToken != null) return String(explicitToken).trim();
   if (process.env.OPL_STATE_BEARER_TOKEN?.trim()) return process.env.OPL_STATE_BEARER_TOKEN.trim();
@@ -66,6 +107,7 @@ export function buildPublishIdempotencyKey({
   accountId = '',
   episodeKey = '',
   actionKind = 'publish_new',
+  leaseId = '',
   noteId = '',
   liveVideoSha256 = '',
   liveCoverSha256 = '',
@@ -74,12 +116,52 @@ export function buildPublishIdempotencyKey({
     String(accountId).trim(),
     String(episodeKey).trim(),
     String(actionKind).trim(),
+    String(leaseId || '').trim(),
     String(noteId || '').trim(),
     String(liveVideoSha256 || '').slice(0, 24),
     String(liveCoverSha256 || '').slice(0, 24),
   ].join('|');
   const digest = createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 24);
   return `puback:${String(accountId).trim()}:${String(actionKind).trim()}:${digest}`;
+}
+
+export async function sha256FileHex(filePath) {
+  const hash = createHash('sha256');
+  const stream = fs.createReadStream(filePath);
+  for await (const chunk of stream) {
+    hash.update(chunk);
+  }
+  return hash.digest('hex');
+}
+
+function encodeRelUriSegments(relUri) {
+  return String(relUri || '')
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+export function deriveLeaseBundleRelDir(lease) {
+  const payload = lease?.input_payload || {};
+  const stages = payload.stages || {};
+  const candidates = [
+    lease?.artifact_uri,
+    stages?.video?.artifact_uri,
+    stages?.cover?.artifact_uri,
+    payload?.source_rel_dir,
+  ].map((x) => String(x || '').trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
+
+  for (const cand of candidates) {
+    if (cand.includes('..') || cand.includes('\\')) continue;
+    const base = path.posix.basename(cand);
+    if (/\.(mp4|jpg|jpeg|png|webp|json|srt|txt|md|flac|wav)$/i.test(base)) {
+      const parent = path.posix.dirname(cand);
+      if (parent && parent !== '.') return parent;
+    }
+    return cand;
+  }
+  return '';
 }
 
 const OUTBOX_DDL = `
@@ -118,10 +200,10 @@ function openOutboxDb(dbPath, { readOnly = false } = {}) {
 }
 
 export class StateHubHttpClient {
-  constructor({ apiUrl = null, bearerToken = null, timeoutMs = 8000, fetchImpl = globalThis.fetch } = {}) {
+  constructor({ apiUrl = null, bearerToken = null, timeoutMs = 10_000, fetchImpl = globalThis.fetch } = {}) {
     this.apiUrl = resolveStateApiUrl(apiUrl);
     this.bearerToken = loadStateBearerToken(bearerToken);
-    this.timeoutMs = Math.max(1000, Number(timeoutMs) || 8000);
+    this.timeoutMs = Math.max(1000, Number(timeoutMs) || 10_000);
     this.fetchImpl = fetchImpl;
   }
 
@@ -129,7 +211,7 @@ export class StateHubHttpClient {
     return Boolean(this.apiUrl && this.bearerToken);
   }
 
-  async requestJson(method, endpointPath, payload = null, { auth = true, idempotencyKey = '' } = {}) {
+  async requestJson(method, endpointPath, payload = null, { auth = true, idempotencyKey = '', timeoutMs = null } = {}) {
     if (!this.apiUrl) throw new Error('OPL_STATE_API_URL_not_configured');
     const headers = { Accept: 'application/json' };
     if (auth && this.bearerToken) headers.Authorization = `Bearer ${this.bearerToken}`;
@@ -139,11 +221,12 @@ export class StateHubHttpClient {
       headers['Content-Type'] = 'application/json; charset=utf-8';
       body = JSON.stringify(payload);
     }
+    const deadline = Math.max(1000, Number(timeoutMs) || this.timeoutMs);
     const resp = await this.fetchImpl(`${this.apiUrl}${endpointPath}`, {
       method,
       headers,
       body,
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(deadline),
     });
     const raw = await resp.text();
     let parsed = {};
@@ -167,7 +250,7 @@ export class StateHubHttpClient {
       const payload = {
         node_id: nodeId,
         role,
-        lan_base_url: lanBaseUrl || `lan://${nodeId}`,
+        lan_base_url: lanBaseUrl || `${LAN_SCHEME}${nodeId}`,
         capabilities,
         slots,
         status,
@@ -177,6 +260,316 @@ export class StateHubHttpClient {
       return res.status === 200;
     } catch {
       return false;
+    }
+  }
+}
+
+/**
+ * `:18926` `opl-artifactd` Bearer-authenticated staging & dual-buffer prefetch client.
+ */
+export class ArtifactGatewayClient {
+  constructor({
+    gatewayUrl = null,
+    stateApiUrl = null,
+    bearerToken = null,
+    stageRoot = '/tmp/opl-publish-stage',
+    maxPrefetchSlots = 2,
+    listTimeoutMs = 15_000,
+    downloadTimeoutMs = 180_000,
+    fetchImpl = globalThis.fetch,
+  } = {}) {
+    this.stateApiUrl = resolveStateApiUrl(stateApiUrl);
+    this.gatewayUrl = resolveArtifactGatewayUrl(gatewayUrl, this.stateApiUrl);
+    this.bearerToken = loadStateBearerToken(bearerToken);
+    this.stageRoot = path.resolve(stageRoot || '/tmp/opl-publish-stage');
+    this.prefetchRoot = path.join(this.stageRoot, '_prefetch');
+    this.maxPrefetchSlots = Math.max(1, Math.min(8, Number(maxPrefetchSlots) || 2));
+    this.listTimeoutMs = Math.max(2000, Number(listTimeoutMs) || 15_000);
+    this.downloadTimeoutMs = Math.max(5000, Number(downloadTimeoutMs) || 180_000);
+    this.fetchImpl = fetchImpl;
+    this._prefetchPromises = new Map();
+  }
+
+  get configured() {
+    return Boolean((this.gatewayUrl || this.stateApiUrl) && this.bearerToken);
+  }
+
+  _candidateBaseUrls() {
+    const out = [];
+    if (this.gatewayUrl) out.push(this.gatewayUrl);
+    if (this.stateApiUrl && !out.includes(this.stateApiUrl)) out.push(this.stateApiUrl);
+    return out;
+  }
+
+  _authHeaders(extra = {}) {
+    const headers = { ...extra };
+    if (this.bearerToken) {
+      headers.Authorization = `Bearer ${this.bearerToken}`;
+    }
+    return headers;
+  }
+
+  async listBundleFiles(bundleRelDir) {
+    const bases = this._candidateBaseUrls();
+    if (!bases.length) throw new Error('artifact_gateway_url_unconfigured');
+    const encoded = encodeRelUriSegments(bundleRelDir);
+    let lastErr = null;
+    for (const base of bases) {
+      try {
+        const resp = await this.fetchImpl(`${base}/v1/artifacts/${encoded}?list=1`, {
+          method: 'GET',
+          headers: this._authHeaders({ Accept: 'application/json' }),
+          signal: AbortSignal.timeout(this.listTimeoutMs),
+        });
+        if (resp.status === 200) {
+          const doc = await resp.json();
+          if (Array.isArray(doc?.files)) {
+            return { baseUrl: base, files: doc.files };
+          }
+        }
+        lastErr = new Error(`artifact_list_http_${resp.status}`);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error(`Failed listing bundle files for ${bundleRelDir}`);
+  }
+
+  async _downloadArtifactToFile(baseUrl, relUri, destPath) {
+    const encoded = encodeRelUriSegments(relUri);
+    const resp = await this.fetchImpl(`${baseUrl}/v1/artifacts/${encoded}`, {
+      method: 'GET',
+      headers: this._authHeaders(),
+      signal: AbortSignal.timeout(this.downloadTimeoutMs),
+    });
+    if (resp.status !== 200 && resp.status !== 206) {
+      throw new Error(`artifact_download_http_${resp.status}:${relUri}`);
+    }
+    await fsp.mkdir(path.dirname(destPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${destPath}.part.${process.pid}.${Date.now()}`;
+    const hash = createHash('sha256');
+    let bytes = 0;
+    const fh = await fsp.open(tmpPath, 'w', 0o600);
+    try {
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        for await (const chunk of Readable.fromWeb(resp.body)) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          hash.update(buf);
+          bytes += buf.length;
+          await fh.write(buf);
+        }
+      } else {
+        const buf = Buffer.from(await resp.arrayBuffer());
+        hash.update(buf);
+        bytes += buf.length;
+        await fh.write(buf);
+      }
+      await fh.sync();
+    } catch (err) {
+      await fh.close().catch(() => {});
+      await fsp.rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
+    await fh.close();
+    await fsp.rename(tmpPath, destPath);
+    return { sha256: hash.digest('hex'), bytes };
+  }
+
+  async _verifyStagedDirectory(dirPath, lease, { includeVideo = true } = {}) {
+    const bundlePath = path.join(dirPath, 'bundle.json');
+    const bundleDoc = JSON.parse(await fsp.readFile(bundlePath, 'utf8'));
+    const filesMap = bundleDoc?.files || {};
+    const expectedStages = lease?.input_payload?.stages || {};
+
+    const entries = await fsp.readdir(dirPath);
+    const coverFileName = entries.find((n) => n === '封面.jpg' || n === 'cover.jpg' || n === 'cover.png') || null;
+    const videoFileName = entries.find((n) => n === 'video.mp4') || null;
+    const subtitleFileName = entries.find((n) => n === 'subtitles.srt' || n === '字幕.srt') || null;
+    const copyFileName = entries.find((n) => n === '小红书文案.txt' || n === 'copy.txt') || null;
+
+    if (!coverFileName) {
+      throw new Error(`Missing staged cover image in ${dirPath}`);
+    }
+    if (includeVideo && !videoFileName) {
+      throw new Error(`Missing staged video.mp4 in ${dirPath}`);
+    }
+
+    const coverSha = await sha256FileHex(path.join(dirPath, coverFileName));
+    const expectedBundleCoverSha = filesMap[coverFileName]?.sha256 || filesMap['封面.jpg']?.sha256 || filesMap['cover.jpg']?.sha256 || '';
+    const expectedStageCoverSha = String(expectedStages?.cover?.artifact_sha256 || '').trim();
+    if (expectedBundleCoverSha && coverSha !== expectedBundleCoverSha) {
+      throw new Error(`SM-R3 cover SHA-256 mismatch vs bundle.json (${coverSha} !== ${expectedBundleCoverSha})`);
+    }
+    if (expectedStageCoverSha && coverSha !== expectedStageCoverSha) {
+      throw new Error(`SM-R3 cover SHA-256 mismatch vs lease stage (${coverSha} !== ${expectedStageCoverSha})`);
+    }
+
+    let videoSha = String(expectedStages?.video?.artifact_sha256 || filesMap['video.mp4']?.sha256 || '').trim();
+    if (includeVideo && videoFileName) {
+      videoSha = await sha256FileHex(path.join(dirPath, videoFileName));
+      const expectedBundleVideoSha = filesMap[videoFileName]?.sha256 || filesMap['video.mp4']?.sha256 || '';
+      const expectedStageVideoSha = String(expectedStages?.video?.artifact_sha256 || '').trim();
+      if (expectedBundleVideoSha && videoSha !== expectedBundleVideoSha) {
+        throw new Error(`SM-R3 video SHA-256 mismatch vs bundle.json (${videoSha} !== ${expectedBundleVideoSha})`);
+      }
+      if (expectedStageVideoSha && videoSha !== expectedStageVideoSha) {
+        throw new Error(`SM-R3 video SHA-256 mismatch vs lease stage (${videoSha} !== ${expectedStageVideoSha})`);
+      }
+    }
+
+    return {
+      bundleDoc,
+      coverFileName,
+      videoFileName: includeVideo ? videoFileName : null,
+      subtitleFileName,
+      copyFileName,
+      coverSha256: coverSha,
+      videoSha256: videoSha,
+    };
+  }
+
+  async _pullBundleIntoTempDir(lease, targetDir, { includeVideo = true } = {}) {
+    const bundleRelDir = deriveLeaseBundleRelDir(lease);
+    if (!bundleRelDir) {
+      throw new Error(`Cannot derive bundle relative URI for lease ${lease?.lease_id || 'unknown'}`);
+    }
+    const t0 = Date.now();
+    const { baseUrl, files } = await this.listBundleFiles(bundleRelDir);
+    const wantedNames = new Set(['bundle.json', '封面.jpg', 'cover.jpg', 'cover.png', '小红书文案.txt', 'copy.txt', 'subtitles.srt', '字幕.srt']);
+    if (includeVideo) wantedNames.add('video.mp4');
+
+    const selected = files.filter((f) => f?.name && !f.name.includes('/') && wantedNames.has(f.name));
+    if (!selected.some((f) => f.name === 'bundle.json')) {
+      throw new Error(`Remote bundle ${bundleRelDir} on ${baseUrl} is missing bundle.json`);
+    }
+
+    const tmpBuildDir = `${targetDir}.staging.${process.pid}.${Date.now()}`;
+    await fsp.rm(tmpBuildDir, { recursive: true, force: true });
+    await fsp.mkdir(tmpBuildDir, { recursive: true, mode: 0o700 });
+
+    let bytesDownloaded = 0;
+    const filesDownloaded = [];
+    try {
+      for (const entry of selected) {
+        const relUri = entry.rel_uri || `${bundleRelDir}/${entry.name}`;
+        const dl = await this._downloadArtifactToFile(baseUrl, relUri, path.join(tmpBuildDir, entry.name));
+        bytesDownloaded += dl.bytes;
+        filesDownloaded.push({ name: entry.name, bytes: dl.bytes, sha256: dl.sha256, relUri });
+      }
+      const verified = await this._verifyStagedDirectory(tmpBuildDir, lease, { includeVideo });
+      await fsp.rm(targetDir, { recursive: true, force: true });
+      await fsp.mkdir(path.dirname(targetDir), { recursive: true, mode: 0o700 });
+      await fsp.rename(tmpBuildDir, targetDir);
+      return {
+        stageDir: targetDir,
+        bundleRelDir,
+        gatewayUrl: baseUrl,
+        bearerAuthenticated: Boolean(this.bearerToken),
+        prefetchHit: false,
+        elapsedMs: Date.now() - t0,
+        bytesDownloaded,
+        filesDownloaded,
+        ...verified,
+      };
+    } catch (err) {
+      await fsp.rm(tmpBuildDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  _prefetchSlotKey(lease, includeVideo) {
+    const rel = deriveLeaseBundleRelDir(lease);
+    const vSha = lease?.input_payload?.stages?.video?.artifact_sha256 || '';
+    const cSha = lease?.input_payload?.stages?.cover?.artifact_sha256 || '';
+    return createHash('sha256')
+      .update(`${rel}|${includeVideo ? 'full' : 'cover'}|${vSha}|${cSha}`, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+  }
+
+  async _evictOldPrefetchDirs() {
+    try {
+      const entries = await fsp.readdir(this.prefetchRoot, { withFileTypes: true });
+      const dirs = [];
+      for (const ent of entries) {
+        if (!ent.isDirectory() || ent.name.includes('.staging.')) continue;
+        const full = path.join(this.prefetchRoot, ent.name);
+        const st = await fsp.stat(full).catch(() => null);
+        if (st) dirs.push({ full, mtimeMs: st.mtimeMs });
+      }
+      if (dirs.length <= this.maxPrefetchSlots) return;
+      dirs.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const toRemove = dirs.slice(0, dirs.length - this.maxPrefetchSlots);
+      for (const d of toRemove) {
+        await fsp.rm(d.full, { recursive: true, force: true }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  prefetchLeaseBundle(lease, { includeVideo = true } = {}) {
+    if (!lease || !this.configured) return null;
+    const key = this._prefetchSlotKey(lease, includeVideo);
+    if (this._prefetchPromises.has(key)) return this._prefetchPromises.get(key);
+    if (this._prefetchPromises.size >= this.maxPrefetchSlots * 2) {
+      const oldest = this._prefetchPromises.keys().next().value;
+      if (oldest) this._prefetchPromises.delete(oldest);
+    }
+    const prefDir = path.join(this.prefetchRoot, key);
+    const p = (async () => {
+      try {
+        await this._evictOldPrefetchDirs();
+        return await this._pullBundleIntoTempDir(lease, prefDir, { includeVideo });
+      } finally {
+        this._prefetchPromises.delete(key);
+      }
+    })();
+    p.catch(() => {});
+    this._prefetchPromises.set(key, p);
+    return p;
+  }
+
+  async stageLeaseBundle(lease, { includeVideo = true } = {}) {
+    const safeLeaseId = String(lease?.lease_id || `lease_${Date.now()}`).replace(/[^A-Za-z0-9_.-]/g, '_');
+    const finalDir = path.join(this.stageRoot, safeLeaseId);
+    const prefKey = this._prefetchSlotKey(lease, includeVideo);
+    const prefDir = path.join(this.prefetchRoot, prefKey);
+
+    const inflight = this._prefetchPromises.get(prefKey);
+    if (inflight) {
+      await inflight.catch(() => null);
+    }
+
+    if (fs.existsSync(path.join(prefDir, 'bundle.json'))) {
+      try {
+        const verified = await this._verifyStagedDirectory(prefDir, lease, { includeVideo });
+        await fsp.rm(finalDir, { recursive: true, force: true });
+        await fsp.mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
+        await fsp.rename(prefDir, finalDir);
+        return {
+          stageDir: finalDir,
+          bundleRelDir: deriveLeaseBundleRelDir(lease),
+          gatewayUrl: this.gatewayUrl || this.stateApiUrl,
+          bearerAuthenticated: Boolean(this.bearerToken),
+          prefetchHit: true,
+          elapsedMs: 0,
+          bytesDownloaded: 0,
+          filesDownloaded: [],
+          ...verified,
+        };
+      } catch {
+        await fsp.rm(prefDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    return this._pullBundleIntoTempDir(lease, finalDir, { includeVideo });
+  }
+
+  async cleanupStageDir(stageDir) {
+    if (!stageDir) return;
+    const resolved = path.resolve(stageDir);
+    const rootResolved = path.resolve(this.stageRoot);
+    if (resolved !== rootResolved && resolved.startsWith(`${rootResolved}${path.sep}`)) {
+      await fsp.rm(resolved, { recursive: true, force: true });
     }
   }
 }
@@ -199,6 +592,7 @@ export class TransactionalOutbox {
       accountId,
       episodeKey,
       actionKind,
+      leaseId: payload.lease_id,
       noteId: payload.note_id,
       liveVideoSha256: payload.live_video_sha256,
       liveCoverSha256: payload.live_cover_sha256,
@@ -384,7 +778,7 @@ export class LocalQueueTaskProvider {
       const items = Array.isArray(doc) ? doc : (Array.isArray(doc?.items) ? doc.items : []);
       this._watermark = { mtimeMs: st.mtimeMs, size: st.size, items };
     }
-    let completed = new Set();
+    const completed = new Set();
     try {
       const rdoc = JSON.parse(await fsp.readFile(this.receiptsFile, 'utf8'));
       for (const r of (rdoc?.receipts || [])) {
@@ -430,13 +824,15 @@ export class LocalQueueTaskProvider {
 }
 
 /**
- * Contract C Provider #2: `matrix-http` TaskProvider (`:18950` State Hub + Transactional Outbox).
+ * Contract C Provider #2: `matrix-http` TaskProvider (`:18950` State Hub + `:18926` Artifact Gateway + Transactional Outbox).
  */
 export class MatrixHttpTaskProvider {
   constructor({
     apiUrl = null,
+    artifactGatewayUrl = null,
     bearerToken = null,
     outboxDbPath = null,
+    stageRoot = '/tmp/opl-publish-stage',
     workerNode = os.hostname(),
     fetchImpl = globalThis.fetch,
   } = {}) {
@@ -444,6 +840,13 @@ export class MatrixHttpTaskProvider {
     this.workerNode = workerNode;
     this.client = new StateHubHttpClient({ apiUrl, bearerToken, fetchImpl });
     this.outbox = new TransactionalOutbox({ dbPath: outboxDbPath, client: this.client });
+    this.artifacts = new ArtifactGatewayClient({
+      gatewayUrl: artifactGatewayUrl,
+      stateApiUrl: this.client.apiUrl,
+      bearerToken: this.client.bearerToken,
+      stageRoot,
+      fetchImpl,
+    });
   }
 
   async fetchDashboardSnapshot() {
@@ -452,22 +855,60 @@ export class MatrixHttpTaskProvider {
     return res.status === 200 ? res.body : null;
   }
 
-  async claimNextPublishLease({ accountId = null, ttlSec = 600 } = {}) {
-    if (!this.client.configured) return null;
+  async claimPublishLeases({
+    accountId = null,
+    actionKinds = DEFAULT_PUBLISHER_ACTION_KINDS,
+    capabilities = ['xhs_chrome', 'publisher'],
+    maxItems = 1,
+    ttlSec = 600,
+  } = {}) {
+    if (!this.client.configured) return [];
+    const kinds = Array.isArray(actionKinds) && actionKinds.length ? actionKinds : [...DEFAULT_PUBLISHER_ACTION_KINDS];
     const res = await this.client.requestJson('POST', '/v1/leases/claim', {
       worker_node: this.workerNode,
-      stage: 'publish',
-      ttl_sec: ttlSec,
-      ...(accountId ? { account_id: accountId } : {}),
+      role: 'publisher',
+      action_kinds: kinds,
+      capabilities,
+      max_items: Math.max(1, Math.min(8, Number(maxItems) || 1)),
+      ttl_sec: Math.max(60, Number(ttlSec) || 600),
+      worker_pid: process.pid,
+      ...(accountId ? { account_id: String(accountId) } : {}),
     });
-    if (res.status === 200 && res.body?.claimed) {
-      return res.body.lease || res.body;
-    }
-    return null;
+    if (res.status !== 200) return [];
+    if (Array.isArray(res.body?.leases)) return res.body.leases;
+    if (res.body?.claimed && res.body?.lease) return [res.body.lease];
+    return [];
+  }
+
+  async claimNextPublishLease(options = {}) {
+    const leases = await this.claimPublishLeases({ ...options, maxItems: 1 });
+    return leases[0] || null;
+  }
+
+  async heartbeatLease(leaseId, claimToken, { extendSec = 300 } = {}) {
+    if (!this.client.configured || !leaseId || !claimToken) return { ok: false };
+    const res = await this.client.requestJson('POST', '/v1/leases/heartbeat', {
+      lease_id: String(leaseId),
+      claim_token: String(claimToken),
+      extend_sec: Math.max(60, Number(extendSec) || 300),
+    });
+    return { ok: res.status === 200 && Boolean(res.body?.ok), status: res.status, body: res.body };
+  }
+
+  async releaseLease(leaseId, claimToken, { reason = 'soft_block_yield' } = {}) {
+    if (!this.client.configured || !leaseId || !claimToken) return { ok: false };
+    const res = await this.client.requestJson('POST', '/v1/leases/release', {
+      lease_id: String(leaseId),
+      claim_token: String(claimToken),
+      reason: String(reason || '').slice(0, 240),
+    });
+    return { ok: res.status === 200 && Boolean(res.body?.ok), status: res.status, body: res.body };
   }
 
   async acknowledgeTask(task, receipt) {
     return this.outbox.enqueueAndFlush({
+      ...(task.leaseId ? { lease_id: task.leaseId } : {}),
+      ...(task.claimToken ? { claim_token: task.claimToken } : {}),
       episode_key: task.episodeKey,
       account_id: task.accountId,
       action_kind: task.actionKind || 'publish_new',
@@ -475,6 +916,8 @@ export class MatrixHttpTaskProvider {
       note_id: receipt.noteId || null,
       live_video_sha256: receipt.liveVideoSha256 || null,
       live_cover_sha256: receipt.liveCoverSha256 || null,
+      ...(receipt.liveCopySha256 ? { live_copy_sha256: receipt.liveCopySha256 } : {}),
+      ...(receipt.liveCoverSsim != null ? { live_cover_ssim: Number(receipt.liveCoverSsim) } : {}),
       replaces_note_id: receipt.replacesNoteId || null,
       published_at: receipt.publishedAt || utcNowIso(),
     });

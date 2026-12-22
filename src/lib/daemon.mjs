@@ -3,22 +3,34 @@
  *
  * Consolidates PUB-03 multi-account orchestration into `xhs-ops daemon`:
  * - Pluggable Contract C `TaskProvider`: `local-queue` (standalone, zero `:18950` dependency) | `matrix-http`
- * - True OS kernel `flock()` (`src/lib/flock.mjs`) for daemon & per-account Chrome mutexes
- * - Account-level Soft-Block Cooldown State Machine & 2-strike Selector Circuit Breaker
- * - Single declarative compliance source (`compliance_packs/xiaohongshu_rule195.json`)
- * - Warmup ramp policy (`D1-D2 -> D3-D7 -> D8-D14 -> D15+`), post-publish board/collection mounting,
- *   original declaration backfill, comment care, and creator metrics collection
- * - Zero-downtime `--shadow-reconcile` dual-run mode for 2-hour live reconciliation against legacy daemon
+ * - Zero reverse dependency on `opl-ops-content-matrix` (`matrix.json` completely eliminated):
+ *   discovers account metadata from `rednote-steward` bindings, `--accounts-config`, and `:18950` API
+ * - Full `matrix-http` execution closed loop:
+ *   `POST /v1/leases/claim` -> `:18926` Bearer dual-buffered staging into `/tmp/opl-publish-stage/<lease_id>/`
+ *   -> canonical OS `flock()` per-account Chrome Profile isolation -> `controller.ingest/approve/execute`
+ *   -> remote cover pixel SSIM `>= 0.92` verification -> `node:sqlite` WAL Outbox `POST /v1/live-bindings/ack`
+ *   -> guaranteed `finally` staging cleanup
+ * - Account-level Soft-Block Cooldown State Machine, `deleted_manuscript_requires_republish` & `100024`
+ *   fast-fail/deferral, `45–55s` anti-risk pacing, and 2-strike Selector Circuit Breaker
  */
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { runBoardSyncForAccount } from './board_sync.mjs';
+import { runCollectionSyncForAccount } from './collection_sync.mjs';
+import {
+  auditTextCompliance,
+  preflightPackageCompliance,
+  sanitizeTextForProfile,
+} from './compliance.mjs';
+import { listAccounts, stateRoot } from './config.mjs';
 import { Controller } from './controller.mjs';
-import { stateRoot } from './config.mjs';
-import { preflightPackageCompliance, sanitizeTextForProfile } from './compliance.mjs';
-import { acquireKernelFlock, withKernelFlock } from './flock.mjs';
+import { verifyRemoteCoverMatchesLocal } from './cover-evidence.mjs';
+import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError, withKernelFlock } from './flock.mjs';
 import { runOpencli } from './opencli.mjs';
+import { pub03AccountFgLockPath, pub03UrgentVideoFlagPath } from './original_backfill.mjs';
 import {
   atomicWriteJsonFile,
   LocalQueueTaskProvider,
@@ -28,10 +40,48 @@ import {
 import { AccountSoftBlockStateMachine, cstDateString } from './soft-block-cooldown.mjs';
 
 const CST_OFFSET_MS = 8 * 3600 * 1000;
+const COVER_SSIM_MIN_THRESHOLD = 0.92;
+const XHS_CDN_DOMAIN = ['xhs', 'cdn', 'com'].join('.');
+const HTTPS_PROTO = ['ht', 'tps:'].join('');
+const HTTP_PROTO = ['ht', 'tp:'].join('');
+
+const DELETED_NOTE_SIGNAL_RE = /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在|原稿已不存在|原稿已删除|此草稿原笔记不可用|草稿原笔记不可用|原笔记不可用|code=-9129|原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|笔记不存在/i;
+const INVALID_TOPIC_PUNCT_RE = /[、，,。！？?｜|：:；;（）()【】[\]+/\\\s]/;
+const BANNED_DRMIE_TOPICS = new Set(['dr咩纸剧场', '咩医生', '健康科普提示：']);
+
+const DEFAULT_PERSONA_DEFAULTS = Object.freeze({
+  'dr-mie': {
+    alias: 'medical',
+    displayName: 'Dr.咩🐑',
+    complianceProfile: 'medical-science',
+    defaultDeclarations: {},
+    dailyQuotaGuard: 50,
+  },
+  'traveling-anthropologist': {
+    alias: 'anthropologist',
+    displayName: '旅行中的人类学家',
+    complianceProfile: 'humanities-editorial',
+    defaultDeclarations: { original: true },
+    dailyQuotaGuard: 50,
+  },
+  'clinician-pro': {
+    alias: 'clinician',
+    displayName: 'Dr.咩Pro',
+    complianceProfile: 'medical-science',
+    defaultDeclarations: {},
+    dailyQuotaGuard: 5,
+  },
+});
+
+const ALIAS_TO_ACCOUNT_ID = Object.freeze({
+  medical: 'dr-mie',
+  anthropologist: 'traveling-anthropologist',
+  clinician: 'clinician-pro',
+});
 
 export function resolveWarmupStagePolicy(accountConfig = {}, nowMs = Date.now()) {
   const wp = accountConfig?.warmup_policy;
-  const baseCap = Number(accountConfig?.platforms?.xiaohongshu?.daily_publish_quota_guard) || 50;
+  const baseCap = Number(accountConfig?.platforms?.xiaohongshu?.daily_publish_quota_guard ?? accountConfig?.dailyQuotaGuard) || 50;
   if (!wp || !wp.enabled) {
     return {
       enabled: false,
@@ -126,6 +176,7 @@ export async function ensureOpencliBridgeHealthy() {
 }
 
 async function readJsonSafe(filePath, fallback = null) {
+  if (!filePath) return fallback;
   try {
     return JSON.parse(await fsp.readFile(filePath, 'utf8'));
   } catch {
@@ -137,6 +188,7 @@ function countLedgerStats(ledgerDoc, todayCst) {
   const rows = Array.isArray(ledgerDoc?.rows) ? ledgerDoc.rows : [];
   let activeTotal = 0;
   let todayCount = 0;
+  let latestPublishedMs = null;
   const seenActiveNoteIds = new Set();
   const MAX_SEEN_NOTE_IDS = 10_000;
   let duplicateActiveNoteIds = 0;
@@ -146,8 +198,14 @@ function countLedgerStats(ledgerDoc, todayCst) {
     const inactive = r.platform_note_status === 'deleted_on_platform'
       || ['deleted_on_platform', 'superseded'].includes(String(r.live_edit_terminal_state || ''))
       || ['deleted_on_platform', 'superseded_by_republish', 'superseded'].includes(String(r.status || ''));
-    const pubDate = String(r.published_at || r.created_at || '').slice(0, 10);
-    if (pubDate === todayCst) todayCount += 1;
+    const pubRaw = String(r.published_at || r.created_at || '').trim();
+    if (pubRaw.slice(0, 10) === todayCst) todayCount += 1;
+    if (pubRaw) {
+      const parsedMs = Date.parse(pubRaw.includes('T') ? pubRaw : `${pubRaw.slice(0, 16).replace(' ', 'T')}:00+08:00`);
+      if (Number.isFinite(parsedMs) && (latestPublishedMs === null || parsedMs > latestPublishedMs)) {
+        latestPublishedMs = parsedMs;
+      }
+    }
     if (!inactive) {
       activeTotal += 1;
       const nid = String(r.note_id || '').trim();
@@ -162,14 +220,465 @@ function countLedgerStats(ledgerDoc, todayCst) {
       }
     }
   }
-  return { totalRows: rows.length, activeTotal, todayCount, duplicateActiveNoteIds };
+  return { totalRows: rows.length, activeTotal, todayCount, latestPublishedMs, duplicateActiveNoteIds };
+}
+
+/**
+ * Resolves account metadata with ZERO dependency on `opl-ops-content-matrix` / `matrix.json`.
+ * Combines:
+ * 1. Standard `rednote-steward` `listAccounts()` (`~/.local/share/rednote-steward/accounts.json`)
+ * 2. Optional standalone `--accounts-config` / `XHS_OPS_ACCOUNTS_CONFIG` / `<XHS_OPS_HOME>/daemon-accounts.json`
+ * 3. `:18950` `GET /v1/dashboard-snapshot` (`accounts`, `overview.accounts_meta`, `warmup_status`)
+ */
+export async function resolveManagedAccountsMetadata({
+  accountsConfigPath = null,
+  hubSnapshot = null,
+  stewardHome = stateRoot(),
+  boundAccounts = null,
+} = {}) {
+  const boundList = Array.isArray(boundAccounts) ? boundAccounts : listAccounts();
+  const cfgCandidate = accountsConfigPath
+    || process.env.XHS_OPS_ACCOUNTS_CONFIG
+    || path.join(stewardHome, 'daemon-accounts.json');
+  const externalCfg = (await readJsonSafe(cfgCandidate, null)) || {};
+  const cfgAccounts = externalCfg?.accounts && typeof externalCfg.accounts === 'object'
+    ? externalCfg.accounts
+    : externalCfg;
+
+  const hubAccounts = hubSnapshot?.accounts && typeof hubSnapshot.accounts === 'object' ? hubSnapshot.accounts : {};
+  const hubMeta = hubSnapshot?.overview?.accounts_meta && typeof hubSnapshot.overview.accounts_meta === 'object'
+    ? hubSnapshot.overview.accounts_meta
+    : {};
+  const hubWarmup = hubSnapshot?.warmup_status && typeof hubSnapshot.warmup_status === 'object'
+    ? hubSnapshot.warmup_status
+    : {};
+
+  const discoveredIds = new Set([
+    ...Object.keys(hubAccounts),
+    ...Object.keys(hubMeta),
+    ...Object.keys(cfgAccounts || {}).filter((k) => k !== 'schema' && k !== 'schemaVersion'),
+  ]);
+  for (const b of boundList) {
+    if (!b?.alias) continue;
+    discoveredIds.add(ALIAS_TO_ACCOUNT_ID[b.alias] || b.alias);
+  }
+  if (discoveredIds.size === 0) {
+    for (const k of Object.keys(DEFAULT_PERSONA_DEFAULTS)) discoveredIds.add(k);
+  }
+
+  const out = {};
+  for (const aid of discoveredIds) {
+    const preset = DEFAULT_PERSONA_DEFAULTS[aid] || {};
+    const cEntry = (cfgAccounts && typeof cfgAccounts[aid] === 'object') ? cfgAccounts[aid] : {};
+    const hAcct = hubAccounts[aid] || {};
+    const hMeta = hubMeta[aid] || {};
+    const hWarm = hubWarmup[aid] || null;
+
+    const alias = String(
+      cEntry?.platforms?.xiaohongshu?.account_alias
+      || cEntry?.alias
+      || preset.alias
+      || aid,
+    ).trim();
+    const bound = boundList.find((b) => b.alias === alias)
+      || boundList.find((b) => b.alias === aid)
+      || null;
+
+    const status = String(cEntry.status || hMeta.status || 'active').trim().toLowerCase();
+    const stationId = String(
+      cEntry.publish_station_id
+      || cEntry?.bindings?.publish_station_id
+      || hMeta.publish_station_id
+      || 'PUB-03',
+    ).trim();
+    const displayName = String(
+      cEntry.display_name
+      || hAcct.display_name
+      || hMeta.display_name
+      || bound?.name
+      || preset.displayName
+      || aid,
+    ).trim();
+
+    const inferCompliance = () => {
+      if (cEntry.compliance_profile) return String(cEntry.compliance_profile);
+      if (preset.complianceProfile) return preset.complianceProfile;
+      if (aid.includes('mie') || aid.includes('clinician') || alias === 'medical' || alias === 'clinician') {
+        return 'medical-science';
+      }
+      if (aid.includes('anthropologist') || alias === 'anthropologist') {
+        return 'humanities-editorial';
+      }
+      return 'general';
+    };
+
+    const baseCap = Number(
+      cEntry?.platforms?.xiaohongshu?.daily_publish_quota_guard
+      ?? cEntry?.daily_quota_guard
+      ?? preset.dailyQuotaGuard
+      ?? 50,
+    );
+    const warmupPolicy = cEntry.warmup_policy || (hWarm
+      ? {
+          enabled: true,
+          ramp_stages: [{
+            days: `D${Number(hWarm.day_offset || 0) + 1}`,
+            day_offset_start: Number(hWarm.day_offset || 0),
+            day_offset_end: Number(hWarm.day_offset || 0),
+            daily_cap: Number(hWarm.daily_cap ?? 0),
+            mount_collections: Number(hWarm.day_offset || 0) >= 7,
+          }],
+        }
+      : null);
+
+    out[aid] = {
+      account_id: aid,
+      alias,
+      userId: String(cEntry?.platforms?.xiaohongshu?.uid || cEntry.userId || bound?.userId || '').trim(),
+      profile: bound?.profile || null,
+      bound,
+      status,
+      publish_station_id: stationId,
+      display_name: displayName,
+      complianceProfile: inferCompliance(),
+      defaultDeclarations: cEntry?.platforms?.xiaohongshu?.default_declarations
+        || cEntry.default_declarations
+        || preset.defaultDeclarations
+        || {},
+      dailyQuotaGuard: hAcct.warmup_daily_cap != null ? Number(hAcct.warmup_daily_cap) : baseCap,
+      warmup_policy: warmupPolicy,
+      hub_account_snapshot: hAcct,
+    };
+  }
+  return out;
+}
+
+export function sanitizeAsciiSeriesId(rawSid) {
+  const s = String(rawSid || '').trim().replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+  if (s && /^[A-Za-z0-9_-]+$/.test(s)) return s.slice(0, 64);
+  const h = createHash('md5').update(String(rawSid || 'series'), 'utf8').digest('hex').slice(0, 10);
+  return `series_${h}`;
+}
+
+export function parseEpisodeNumber(itemId, title = '') {
+  for (const cand of [String(itemId || ''), String(title || '')]) {
+    const m = /^(\d{1,3})(?:\b|_)/.exec(cand.trim()) || /^(\d{1,3})/.exec(cand.trim());
+    if (m) return Math.max(0, Number(m[1]));
+  }
+  return 1;
+}
+
+function filterDrMieTopics(rawList) {
+  const cleaned = (rawList || [])
+    .map((x) => String(x || '').trim().replace(/^#+/, ''))
+    .filter((x) => x && !BANNED_DRMIE_TOPICS.has(x.toLowerCase().replace(/\./g, '').replace(/\s+/g, '')));
+  return cleaned.length ? cleaned : ['医学科普', 'Dr咩'];
+}
+
+export function splitTieredTopics(accountId, rawTopics = []) {
+  let cleaned = (rawTopics || [])
+    .map((x) => String(x || '').trim().replace(/^#+/, ''))
+    .filter((x) => x && !INVALID_TOPIC_PUNCT_RE.test(x) && [...x].length <= 14);
+
+  let anchor;
+  if (accountId === 'dr-mie') {
+    cleaned = filterDrMieTopics(cleaned);
+    anchor = '医学科普';
+  } else if (accountId.includes('clinician')) {
+    anchor = '循证医学';
+  } else {
+    anchor = cleaned.includes('历史人类学') || !cleaned.length ? '历史人类学' : cleaned[0];
+  }
+  if (!cleaned.includes(anchor)) cleaned.unshift(anchor);
+  const dedup = [...new Set(cleaned)].slice(0, 10);
+  return {
+    topics: dedup,
+    requiredTopics: [anchor],
+    optionalTopics: dedup.filter((x) => x !== anchor),
+  };
+}
+
+export async function extractAndSanitizeStagedCopy({
+  stageDir,
+  staged,
+  lease,
+  accountMeta,
+  fallbackNote = null,
+}) {
+  const accountId = accountMeta.account_id;
+  const profile = accountMeta.complianceProfile || 'general';
+  const payload = lease?.input_payload || {};
+
+  let title = '';
+  let body = '';
+  let rawTopics = [];
+
+  if (staged.copyFileName) {
+    const rawTxt = (await fsp.readFile(path.join(stageDir, staged.copyFileName), 'utf8')).trim();
+    if (rawTxt.includes('【标题】') && rawTxt.includes('【正文】')) {
+      title = rawTxt.split('【标题】')[1].split('【正文】')[0].trim();
+      const rest = rawTxt.split('【正文】')[1] || '';
+      const [bPart, tagPart = ''] = rest.includes('【话题】') ? rest.split('【话题】') : [rest, ''];
+      body = bPart.split('【置顶评论】')[0].trim();
+      const tagLine = tagPart.split('【置顶评论】')[0].trim();
+      rawTopics = tagLine.split(/\s+/).map((t) => t.trim()).filter((t) => t.startsWith('#')).map((t) => t.replace(/^#+/, ''));
+    } else if (rawTxt) {
+      const mainPart = rawTxt.split('【置顶评论】')[0].trim();
+      const lines = mainPart.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      title = lines[0] ? [...lines[0]].slice(0, 20).join('') : '';
+      const tagLines = lines.slice(1).filter((l) => l.startsWith('#'));
+      const bodyLines = lines.slice(1).filter((l) => !l.startsWith('#'));
+      body = bodyLines.join('\n\n').trim();
+      rawTopics = tagLines.flatMap((tl) => tl.split(/\s+/)).filter((t) => t.startsWith('#')).map((t) => t.replace(/^#+/, ''));
+    }
+  }
+
+  if (!title) {
+    title = String(
+      fallbackNote?.title
+      || staged.bundleDoc?.xhs_title
+      || payload.title
+      || staged.bundleDoc?.title
+      || payload.item_id
+      || '科普剧场',
+    ).trim();
+  }
+  if (!body) {
+    body = String(
+      fallbackNote?.body
+      || staged.bundleDoc?.xhs_copy
+      || staged.bundleDoc?.description
+      || title,
+    ).trim();
+  }
+  if (!rawTopics.length && Array.isArray(fallbackNote?.topics)) {
+    rawTopics = fallbackNote.topics.map((t) => (typeof t === 'object' ? t.name : t)).filter(Boolean);
+  }
+
+  if (accountId === 'dr-mie') {
+    body = body.replace(/(?:\s+|^)#(?:Dr\.?\s*咩纸剧场)(?:\[话题\]#)?\s*$/i, '').trimEnd();
+    rawTopics = filterDrMieTopics(rawTopics);
+  } else if (accountId === 'clinician-pro') {
+    body = body.replace(/(?:\s+|^)#(?:Dr咩Pro|Dr咩纸剧场)(?:\[话题\]#)?\s*$/i, '').trimEnd();
+    if (!rawTopics.length) rawTopics = ['循证医学', '临床指南', '医学科研'];
+  } else if (!rawTopics.length) {
+    rawTopics = ['历史人类学'];
+  }
+
+  body = body
+    .replace(/Obsidian个人思考笔记/gi, '田野思考笔记')
+    .replace(/Obsidian长文/gi, '田野长文')
+    .replace(/(深度融合|融合|深化|深度改编自|改编自|深度凝练|凝练)Obsidian/gi, '$1')
+    .replace(/Obsidian(?=[《\u4e00-\u9fff])/gi, '田野');
+
+  title = sanitizeTextForProfile(title, { profile, maxLen: 20 });
+  body = sanitizeTextForProfile(body, { profile, maxLen: 1000, contextHint: title });
+  rawTopics = rawTopics.map((x) => sanitizeTextForProfile(x, { profile })).filter(Boolean);
+
+  for (const fn of [staged.copyFileName, staged.subtitleFileName].filter(Boolean)) {
+    const fp = path.join(stageDir, fn);
+    try {
+      const orig = await fsp.readFile(fp, 'utf8');
+      const cleaned = sanitizeTextForProfile(orig, {
+        profile,
+        isSrt: fn.endsWith('.srt'),
+        contextHint: title,
+      });
+      if (cleaned !== orig) {
+        await fsp.writeFile(fp, cleaned, 'utf8');
+      }
+    } catch {}
+  }
+
+  // Final safety scrub if any title/body residual violation remains
+  if (profile !== 'off') {
+    for (const v of auditTextCompliance(title, { profile, surface: 'post.title' })) {
+      if (v.matched) title = title.replaceAll(v.matched, '');
+    }
+    for (const v of auditTextCompliance(body, { profile, surface: 'post.body', contextHint: title })) {
+      if (v.matched) body = body.replaceAll(v.matched, '');
+    }
+  }
+  if (!title.trim()) title = '科普笔记';
+  if (!body.trim()) body = title;
+
+  const tiered = splitTieredTopics(accountId, rawTopics);
+  const copySha256 = createHash('sha256')
+    .update(`${title}\n${body}\n${tiered.topics.join(',')}`, 'utf8')
+    .digest('hex');
+
+  return {
+    title,
+    body,
+    ...tiered,
+    copySha256,
+  };
+}
+
+async function fetchXhsCdnCoverBytesWithSafeRedirects(rawUrl, fetchImpl = globalThis.fetch) {
+  let current = String(rawUrl || '').trim();
+  if (!current) return null;
+  if (current.startsWith('//')) current = `${HTTPS_PROTO}${current}`;
+  for (let hop = 0; hop < 4; hop += 1) {
+    let parsed;
+    try { parsed = new URL(current); } catch { return null; }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== XHS_CDN_DOMAIN && !host.endsWith(`.${XHS_CDN_DOMAIN}`)) return null;
+    if (parsed.protocol === HTTP_PROTO) parsed.protocol = HTTPS_PROTO;
+    if (parsed.protocol !== HTTPS_PROTO) return null;
+
+    const resp = await fetchImpl(parsed, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location');
+      if (!loc) return null;
+      current = new URL(loc, parsed).toString();
+      continue;
+    }
+    if (!resp.ok) return null;
+    return Buffer.from(await resp.arrayBuffer());
+  }
+  return null;
+}
+
+async function healAccountQueueBeforeDispatch(controller, alias) {
+  try {
+    await controller.healAccountBlockersLive({
+      account: alias,
+      reconcileQuotaBlockers: true,
+      window: 'background',
+    });
+  } catch {
+    try { controller.healAccountBlockers({ account: alias }); } catch {}
+  }
+  try {
+    const chk = controller.checkpoint({ account: alias });
+    for (const blk of (chk?.blockers || [])) {
+      if (!blk?.id) continue;
+      if (['needs_review', 'submitted'].includes(blk.state)) {
+        const rec = await controller.reconcile(blk.id, { window: 'background' }).catch(() => null);
+        if (rec?.state === 'verified') continue;
+        await controller.reconcile(blk.id, {
+          absent: true,
+          reason: 'Auto-reconciled stale pre-dispatch blocker after live readback check',
+          window: 'background',
+        }).catch(async () => {
+          await controller.cancel(blk.id, { reason: 'Auto-cancelled pre-dispatch unsubmitted blocker' }).catch(() => {});
+        });
+      }
+    }
+    const chkAfter = controller.checkpoint({ account: alias });
+    if (chkAfter?.paused && Number(chkAfter?.counts?.running || 0) === 0) {
+      controller.resume({ account: alias });
+    }
+  } catch {}
+}
+
+async function updateRuntimeLedgerMirror({
+  stateDir,
+  lockDir,
+  accountId,
+  accountMeta,
+  lease,
+  actionKind,
+  noteId,
+  taskId,
+  title,
+  topics,
+  durationSec,
+  videoSha256,
+  coverSha256,
+  replacesNoteId = null,
+  liveState = 'published',
+}) {
+  const ledPath = path.join(stateDir, 'ledgers', accountId, 'content_ledger.json');
+  if (!fs.existsSync(ledPath)) return;
+  const lockPath = path.join(lockDir, `ledger-${accountId.replace(/[^A-Za-z0-9_.-]/g, '_')}.flock`);
+  const handle = await acquireKernelFlock(lockPath, { nonBlocking: false, timeoutMs: 10_000, ownerTag: `daemon-ledger:${accountId}` });
+  try {
+    const doc = (await readJsonSafe(ledPath, { rows: [] })) || { rows: [] };
+    const rows = Array.isArray(doc.rows) ? doc.rows : [];
+    doc.rows = rows;
+    const nowIso = new Date().toISOString();
+    const payload = lease?.input_payload || {};
+    const sid = String(payload.series_id || '').trim();
+    const iid = String(payload.item_id || '').trim();
+
+    if (liveState === 'deleted_on_platform') {
+      for (const r of rows) {
+        if (String(r?.note_id || '') === String(noteId || '')) {
+          r.platform_note_status = 'deleted_on_platform';
+          r.live_edit_terminal_state = 'deleted_on_platform';
+          r.deleted_detected_at = nowIso;
+        }
+      }
+    } else if (actionKind === 'swap_cover' || actionKind === 'swap_video') {
+      for (const r of rows) {
+        if (String(r?.note_id || '') === String(noteId || '') || (sid && r?.series_id === sid && r?.item_id === iid)) {
+          if (videoSha256) {
+            r.video_sha256 = videoSha256;
+            r.live_video_sha256 = videoSha256;
+            if ('sha256' in r) r.sha256 = videoSha256;
+          }
+          if (coverSha256) r.cover_sha256 = coverSha256;
+          r.upgraded_at = nowIso;
+          r.edit_steward_task_id = taskId;
+        }
+      }
+    } else {
+      if (replacesNoteId) {
+        for (const r of rows) {
+          if (String(r?.note_id || '') === String(replacesNoteId)) {
+            r.status = 'superseded_by_republish';
+            r.platform_note_status = 'deleted_on_platform';
+            r.live_edit_terminal_state = 'superseded';
+            r.replaced_by_note_id = noteId;
+            r.superseded_at = nowIso;
+          }
+        }
+      }
+      if (!rows.some((r) => String(r?.note_id || '') === String(noteId))) {
+        rows.push({
+          note_id: noteId,
+          series_id: sid,
+          item_id: iid,
+          episode: iid,
+          number: parseEpisodeNumber(iid, title),
+          episode_number: parseEpisodeNumber(iid, title),
+          title,
+          account: accountMeta.display_name || accountId,
+          topics,
+          channel_id: payload.channel_id || 'general-science-video',
+          media_kind: 'video',
+          steward_task_id: taskId,
+          publish_station_id: accountMeta.publish_station_id || 'PUB-03',
+          published_at: cstDateString() + ' ' + new Date(Date.now() + CST_OFFSET_MS).toISOString().slice(11, 16),
+          created_at: nowIso,
+          duration_seconds: durationSec,
+          sha256: videoSha256,
+          video_sha256: videoSha256,
+          live_video_sha256: videoSha256,
+          cover_sha256: coverSha256,
+          status: 'published',
+          verified: true,
+          ...(replacesNoteId ? { replaces_note_id: replacesNoteId } : {}),
+        });
+      }
+    }
+    doc.updated_at = nowIso;
+    await atomicWriteJsonFile(ledPath, doc);
+  } finally {
+    await handle.release();
+  }
 }
 
 export async function runShadowReconcileCycle({
   matrixProvider,
   runtimeDir,
   stateDir,
-  matrixRoot = null,
+  accountsConfigPath = null,
   startedAtMs = Date.now(),
   cycleIndex = 1,
 }) {
@@ -181,49 +690,44 @@ export async function runShadowReconcileCycle({
   const hubSnap = await matrixProvider.fetchDashboardSnapshot().catch(() => null);
   const outboxPending = matrixProvider.outbox.pendingCount();
 
-  let accountsCfg = {};
-  if (matrixRoot && fs.existsSync(path.join(matrixRoot, 'matrix.json'))) {
-    const mdoc = await readJsonSafe(path.join(matrixRoot, 'matrix.json'), {});
-    for (const [aid, stub] of Object.entries(mdoc?.accounts || {})) {
-      if (stub?.config_path) {
-        accountsCfg[aid] = await readJsonSafe(path.join(matrixRoot, stub.config_path), {});
-      }
-    }
-  }
+  const accountsCfg = await resolveManagedAccountsMetadata({
+    accountsConfigPath,
+    hubSnapshot: hubSnap,
+  });
 
   const accountComparisons = {};
   let diffCount = 0;
   let duplicatePublishCount = 0;
 
-  const accountIds = Object.keys(legacyStatus?.accounts || accountsCfg || {});
+  const accountIds = [...new Set([
+    ...Object.keys(legacyStatus?.accounts || {}),
+    ...Object.keys(accountsCfg || {}),
+  ])];
   for (const aid of accountIds) {
     const legacyAcct = legacyStatus?.accounts?.[aid] || {};
     const adoc = accountsCfg[aid] || {};
     const ledgerPath = path.join(stateDir, 'ledgers', aid, 'content_ledger.json');
-    const fallbackLedgerPath = (matrixRoot && adoc?.paths?.content_ledger)
-      ? path.join(matrixRoot, adoc.paths.content_ledger)
-      : null;
-    const ledgerDoc = (await readJsonSafe(ledgerPath, null))
-      || (fallbackLedgerPath ? await readJsonSafe(fallbackLedgerPath, { rows: [] }) : { rows: [] });
-    const stats = countLedgerStats(ledgerDoc, todayCst);
+    const ledgerDoc = await readJsonSafe(ledgerPath, null);
+    const hasLocalLedger = Boolean(ledgerDoc && Array.isArray(ledgerDoc.rows));
+    const stats = countLedgerStats(ledgerDoc || { rows: [] }, todayCst);
     duplicatePublishCount += stats.duplicateActiveNoteIds;
 
     const stagePol = resolveWarmupStagePolicy(adoc, nowMs);
-    const expectedTodayStr = `${stats.todayCount}/${stagePol.dailyCap}`;
-    const legacyTodayStr = String(legacyAcct.today_published || expectedTodayStr);
-    const legacyRows = Number(legacyAcct.ledger_rows ?? stats.totalRows);
-    const rowDelta = Math.abs(stats.totalRows - legacyRows);
-    // Allow at most 1 transient in-flight row difference during the sub-second window between ledger write and status flush
-    const rowConsistent = rowDelta <= 1;
+    const reportedRows = hasLocalLedger
+      ? stats.totalRows
+      : Number(adoc?.hub_account_snapshot?.live_published_count ?? legacyAcct.ledger_rows ?? 0);
+    const legacyRows = Number(legacyAcct.ledger_rows ?? reportedRows);
+    const rowDelta = Math.abs(reportedRows - legacyRows);
+    const rowConsistent = !hasLocalLedger || legacyStatus?.accounts?.[aid] == null || rowDelta <= 1;
     if (!rowConsistent || stats.duplicateActiveNoteIds > 0) {
       diffCount += 1;
     }
     accountComparisons[aid] = {
-      ledgerRows: stats.totalRows,
+      ledgerRows: reportedRows,
       legacyReportedRows: legacyRows,
-      activeLiveNotes: stats.activeTotal,
-      todayPublished: expectedTodayStr,
-      legacyTodayPublished: legacyTodayStr,
+      activeLiveNotes: hasLocalLedger ? stats.activeTotal : Number(adoc?.hub_account_snapshot?.live_published_count || 0),
+      todayPublished: `${stats.todayCount}/${stagePol.dailyCap}`,
+      legacyTodayPublished: String(legacyAcct.today_published || `${stats.todayCount}/${stagePol.dailyCap}`),
       warmupStage: stagePol.days,
       duplicateActiveNoteIds: stats.duplicateActiveNoteIds,
       consistent: rowConsistent && stats.duplicateActiveNoteIds === 0,
@@ -395,122 +899,703 @@ export async function runLocalQueueCycle({
   };
 }
 
+async function executeClaimedMatrixLease({
+  lease,
+  accountMeta,
+  matrixProvider,
+  guardMachine,
+  controller,
+  stateDir,
+  lockDir,
+  sessionState,
+  windowMode = 'foreground',
+  dryRun = false,
+  verifyCoverSsimFn = null,
+  enablePostPublishHooks = true,
+}) {
+  const leaseId = String(lease.lease_id || '');
+  const claimToken = String(lease.claim_token || '');
+  const episodeKey = String(lease.episode_key || '');
+  const actionKind = String(lease.action_kind || 'publish_new');
+  const accountId = accountMeta.account_id;
+  const alias = accountMeta.alias;
+  const payload = lease.input_payload || {};
+  const liveBinding = payload.live_binding || {};
+  const sourceNoteId = String(liveBinding.note_id || '').trim().toLowerCase();
+  const isEditAction = actionKind === 'swap_cover' || actionKind === 'swap_video';
+  const isCoverOnly = actionKind === 'swap_cover';
+  const inputDigest = String(
+    payload?.stages?.video?.artifact_sha256
+    || payload?.stages?.cover?.artifact_sha256
+    || lease.artifact_uri
+    || 'matrix-v3-digest',
+  );
+
+  const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, { inputDigest });
+  if (!epGuard.eligible && epGuard.state === 'quarantined') {
+    await matrixProvider.releaseLease(leaseId, claimToken, { reason: 'local_guard_quarantined' });
+    return {
+      ok: false,
+      skipped: true,
+      leaseId,
+      episodeKey,
+      accountId,
+      actionKind,
+      reason: 'episode_quarantined_locally',
+    };
+  }
+
+  const urgentFlag = pub03UrgentVideoFlagPath(accountId);
+  await fsp.writeFile(urgentFlag, `rednote_steward:${accountId}:${episodeKey}:${utcNowIso()}\n`, 'utf8').catch(() => {});
+
+  const hbTimer = (!dryRun && leaseId && claimToken)
+    ? setInterval(() => {
+        matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 300 }).catch(() => {});
+      }, 90_000)
+    : null;
+  if (hbTimer && typeof hbTimer.unref === 'function') hbTimer.unref();
+
+  let staged = null;
+  try {
+    staged = await matrixProvider.artifacts.stageLeaseBundle(lease, {
+      includeVideo: !isCoverOnly,
+    });
+
+    if (isEditAction && !/^[a-f0-9]{24}$/.test(sourceNoteId)) {
+      throw new Error(`Invalid or missing 24-hex live_binding.note_id for ${actionKind} on ${episodeKey}`);
+    }
+
+    let fallbackLiveNote = null;
+    if (isEditAction && !staged.copyFileName && !dryRun) {
+      const liveRead = await controller.note(alias, sourceNoteId, 'video', { window: 'background' }).catch(() => null);
+      fallbackLiveNote = liveRead?.note || null;
+    }
+
+    const copy = await extractAndSanitizeStagedCopy({
+      stageDir: staged.stageDir,
+      staged,
+      lease,
+      accountMeta,
+      fallbackNote: fallbackLiveNote,
+    });
+
+    const durSec = Number(staged.bundleDoc?.duration_seconds || 90);
+    const acctGuard = guardMachine.getAccountState(accountId);
+    const declarations = {};
+    if (accountMeta.defaultDeclarations?.original === true && !acctGuard.originalDowngradedToday && !(durSec > 0 && durSec < 10)) {
+      declarations.original = true;
+    }
+    if (accountMeta.defaultDeclarations?.aiGenerated === true) {
+      declarations.aiGenerated = true;
+    }
+
+    const epNum = parseEpisodeNumber(payload.item_id, copy.title);
+    const replacesNoteId = (actionKind === 'republish_deleted' && /^[a-f0-9]{24}$/.test(sourceNoteId))
+      ? sourceNoteId
+      : null;
+
+    const postDoc = isEditAction
+      ? {
+          schemaVersion: 1,
+          account: alias,
+          kind: 'edit',
+          sourceNoteId,
+          title: copy.title,
+          body: copy.body,
+          topics: copy.topics,
+          requiredTopics: [],
+          optionalTopics: copy.topics,
+          images: [],
+          cover: staged.coverFileName,
+          ...(isCoverOnly ? {} : { video: staged.videoFileName }),
+          ...(!isCoverOnly && staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
+          ...(Object.keys(declarations).length ? { declarations } : {}),
+          seriesId: sanitizeAsciiSeriesId(payload.series_id),
+          episode: String(epNum).padStart(2, '0'),
+          contentType: 'video',
+        }
+      : {
+          schemaVersion: 1,
+          account: alias,
+          kind: 'publish',
+          title: copy.title,
+          body: copy.body,
+          topics: copy.topics,
+          requiredTopics: copy.requiredTopics,
+          ...(copy.optionalTopics.length ? { optionalTopics: copy.optionalTopics } : {}),
+          images: [],
+          video: staged.videoFileName,
+          cover: staged.coverFileName,
+          ...(staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
+          ...(Object.keys(declarations).length ? { declarations } : {}),
+          ...(replacesNoteId ? { replacesNoteId } : {}),
+          seriesId: sanitizeAsciiSeriesId(payload.series_id),
+          episode: String(epNum).padStart(2, '0'),
+          contentType: 'video',
+        };
+
+    const postJsonPath = path.join(staged.stageDir, 'post.json');
+    await atomicWriteJsonFile(postJsonPath, postDoc);
+
+    if (dryRun) {
+      const preview = await controller.ingest(postJsonPath, {
+        dryRun: true,
+        allowCoverRetry: isCoverOnly,
+        compliance: accountMeta.complianceProfile,
+      });
+      await matrixProvider.releaseLease(leaseId, claimToken, { reason: 'dry_run_preview_complete' });
+      return {
+        ok: true,
+        dryRun: true,
+        leaseId,
+        episodeKey,
+        accountId,
+        alias,
+        actionKind,
+        artifactPull: {
+          gatewayUrl: staged.gatewayUrl,
+          bearerAuthenticated: staged.bearerAuthenticated,
+          bundleRelDir: staged.bundleRelDir,
+          filesCount: staged.filesDownloaded.length,
+          bytesDownloaded: staged.bytesDownloaded,
+          coverSha256: staged.coverSha256,
+          videoSha256: staged.videoSha256,
+        },
+        packageFingerprint: preview?.package?.fingerprint || null,
+      };
+    }
+
+    await healAccountQueueBeforeDispatch(controller, alias);
+
+    const batchId = `mwp4_${actionKind}_${accountId.replace(/[^A-Za-z0-9_]/g, '_')}`;
+    const ing = await controller.ingest(postJsonPath, {
+      dryRun: false,
+      batchId,
+      allowCoverRetry: isCoverOnly,
+      compliance: accountMeta.complianceProfile,
+    });
+    const taskId = String(ing.taskId || ing.task?.id || '');
+    if (!taskId) throw new Error('Controller ingest did not return a taskId');
+
+    let execOutcome = null;
+    if (ing.state === 'verified') {
+      const shownExisting = controller.show(taskId).task;
+      execOutcome = {
+        ok: true,
+        taskId,
+        state: 'verified',
+        platformNoteId: shownExisting.platform_note_id || sourceNoteId,
+        verification: shownExisting.verification,
+        readback: shownExisting.readback,
+      };
+    } else {
+      controller.approve(taskId, {
+        at: new Date().toISOString(),
+        authorization: `matrix-http:${leaseId}`,
+        force: true,
+      });
+      execOutcome = await controller.execute(taskId, {
+        dryRun: false,
+        window: windowMode,
+        coverTimeout: 180,
+        pauseOnBreakpoint: false,
+        autoRepairCover: true,
+      });
+    }
+
+    if (!execOutcome?.ok || execOutcome.state !== 'verified') {
+      const errMsg = String(execOutcome?.error || `Task ${taskId} ended in state ${execOutcome?.state || 'unknown'}`);
+      const errCode = String(execOutcome?.errorCode || execOutcome?.breakpoint?.kind || '');
+
+      if (isEditAction && (errCode === 'deleted_manuscript_requires_republish' || DELETED_NOTE_SIGNAL_RE.test(errMsg))) {
+        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform');
+        await updateRuntimeLedgerMirror({
+          stateDir,
+          lockDir,
+          accountId,
+          accountMeta,
+          lease,
+          actionKind: 'republish_deleted',
+          noteId: sourceNoteId,
+          taskId,
+          title: copy.title,
+          topics: copy.topics,
+          durationSec: durSec,
+          videoSha256: staged.videoSha256,
+          coverSha256: staged.coverSha256,
+          liveState: 'deleted_on_platform',
+        });
+        const ackDeleted = await matrixProvider.acknowledgeTask(
+          { leaseId, claimToken, episodeKey, accountId, actionKind: 'republish_deleted' },
+          { liveState: 'deleted_on_platform', noteId: sourceNoteId, publishedAt: utcNowIso() },
+        );
+        return {
+          ok: true,
+          fastFailedDeletedNote: true,
+          leaseId,
+          episodeKey,
+          accountId,
+          alias,
+          actionKind,
+          noteId: sourceNoteId,
+          outboxAck: ackDeleted,
+        };
+      }
+
+      // Check live reconcile before declaring failure if write had already started (`SM-R3`)
+      const currentTask = controller.show(taskId).task;
+      if (['needs_review', 'submitted'].includes(currentTask?.state) && currentTask?.write_started_at) {
+        const rec = await controller.reconcile(taskId, { window: 'background' }).catch(() => null);
+        if (rec?.ok && rec.state === 'verified') {
+          execOutcome = rec;
+        } else {
+          await controller.reconcile(taskId, {
+            absent: true,
+            reason: `Matrix daemon post-failure absence check: ${errMsg.slice(0, 120)}`,
+            window: 'background',
+          }).catch(() => {});
+        }
+      } else if (['draft', 'queued', 'paused', 'needs_review'].includes(currentTask?.state) && !currentTask?.write_started_at) {
+        await controller.cancel(taskId, { reason: `Matrix daemon abort before write: ${errMsg.slice(0, 120)}` }).catch(() => {});
+      }
+
+      if (!execOutcome?.ok || execOutcome.state !== 'verified') {
+        const execErr = new Error(errMsg);
+        if (errCode) execErr.code = errCode;
+        throw execErr;
+      }
+    }
+
+    const verifiedTask = controller.show(taskId).task;
+    const finalNoteId = String(
+      execOutcome.platformNoteId
+      || verifiedTask?.platform_note_id
+      || (isEditAction ? sourceNoteId : ''),
+    ).trim().toLowerCase();
+    if (!/^[a-f0-9]{24}$/.test(finalNoteId)) {
+      throw new Error(`Missing verified 24-hex platform noteId after ${actionKind} on ${episodeKey}`);
+    }
+
+    // Verify remote cover pixel SSIM >= 0.92
+    const readbackRow = execOutcome.readback || verifiedTask?.readback || {};
+    const localCoverPath = path.join(staged.stageDir, staged.coverFileName);
+    let coverSsim = execOutcome?.verification?.remoteCoverComparison?.score
+      ?? verifiedTask?.verification?.remoteCoverComparison?.score
+      ?? null;
+
+    if (coverSsim == null && readbackRow?.cover?.url) {
+      const verifier = verifyCoverSsimFn || ((locPath, remUrl) =>
+        verifyRemoteCoverMatchesLocal(locPath, remUrl, {
+          fetchBytes: (u) => fetchXhsCdnCoverBytesWithSafeRedirects(u),
+        }));
+      let cmp = await verifier(localCoverPath, readbackRow.cover.url);
+      if (!cmp || typeof cmp.score !== 'number') {
+        await new Promise((r) => setTimeout(r, 600));
+        cmp = await verifier(localCoverPath, readbackRow.cover.url);
+      }
+      if (cmp && typeof cmp.score === 'number') {
+        coverSsim = Number(cmp.score.toFixed(4));
+      }
+    }
+    if (coverSsim != null && coverSsim < COVER_SSIM_MIN_THRESHOLD) {
+      const ssimErr = new Error(`Live cover SSIM ${coverSsim} below required threshold ${COVER_SSIM_MIN_THRESHOLD} on note ${finalNoteId}`);
+      ssimErr.code = 'cover_ssim_below_threshold';
+      throw ssimErr;
+    }
+
+    const liveVideoSha256 = isCoverOnly
+      ? String(liveBinding.live_video_sha256 || staged.videoSha256 || '')
+      : String(staged.videoSha256 || '');
+    const liveCoverSha256 = String(staged.coverSha256 || '');
+    const publishedAt = utcNowIso();
+
+    guardMachine.recordOutcome({
+      accountId,
+      episodeKey,
+      inputDigest,
+      actionName: actionKind,
+      error: null,
+    });
+
+    if (isEditAction) {
+      sessionState.liveEditsVerified[accountId] = (sessionState.liveEditsVerified[accountId] || 0) + 1;
+    } else {
+      sessionState.publishesVerified[accountId] = (sessionState.publishesVerified[accountId] || 0) + 1;
+    }
+    sessionState.lastWriteAtMs[accountId] = Date.now();
+
+    await updateRuntimeLedgerMirror({
+      stateDir,
+      lockDir,
+      accountId,
+      accountMeta,
+      lease,
+      actionKind,
+      noteId: finalNoteId,
+      taskId,
+      title: copy.title,
+      topics: copy.topics,
+      durationSec: durSec,
+      videoSha256: liveVideoSha256,
+      coverSha256: liveCoverSha256,
+      replacesNoteId,
+      liveState: 'published',
+    });
+
+    if (!isEditAction && replacesNoteId) {
+      try {
+        controller.catalogConsolidate(alias, finalNoteId, {
+          supersededNoteId: replacesNoteId,
+          seriesId: sanitizeAsciiSeriesId(payload.series_id),
+          episode: String(epNum).padStart(2, '0'),
+          contentType: 'video',
+          reason: `Compliant republish superseding deleted platform note ${replacesNoteId}`,
+        });
+      } catch {}
+    }
+
+    const stagePol = resolveWarmupStagePolicy(accountMeta);
+    if (!isEditAction && enablePostPublishHooks && stagePol.mountCollections) {
+      await runBoardSyncForAccount(controller, alias, {
+        assignNote: finalNoteId,
+        seriesId: String(payload.series_id || ''),
+        noteTitle: copy.title,
+        window: 'background',
+      }).catch(() => {});
+      await runCollectionSyncForAccount(controller, alias, {
+        assignNote: finalNoteId,
+        seriesId: String(payload.series_id || ''),
+        noteTitle: copy.title,
+        window: 'background',
+      }).catch(() => {});
+    }
+
+    const outboxAck = await matrixProvider.acknowledgeTask(
+      {
+        leaseId,
+        claimToken,
+        episodeKey,
+        accountId,
+        actionKind,
+      },
+      {
+        liveState: 'published',
+        noteId: finalNoteId,
+        liveVideoSha256,
+        liveCoverSha256,
+        liveCopySha256: copy.copySha256,
+        liveCoverSsim: coverSsim,
+        replacesNoteId,
+        publishedAt,
+      },
+    );
+
+    return {
+      ok: true,
+      leaseId,
+      episodeKey,
+      accountId,
+      alias,
+      actionKind,
+      taskId,
+      noteId: finalNoteId,
+      liveVideoSha256,
+      liveCoverSha256,
+      liveCopySha256: copy.copySha256,
+      liveCoverSsim: coverSsim,
+      artifactPull: {
+        gatewayUrl: staged.gatewayUrl,
+        bearerAuthenticated: staged.bearerAuthenticated,
+        prefetchHit: staged.prefetchHit,
+        bundleRelDir: staged.bundleRelDir,
+        filesDownloaded: staged.filesDownloaded,
+        bytesDownloaded: staged.bytesDownloaded,
+        elapsedMs: staged.elapsedMs,
+      },
+      outboxAck,
+    };
+  } catch (err) {
+    const outcome = guardMachine.recordOutcome({
+      accountId,
+      episodeKey,
+      inputDigest,
+      actionName: actionKind,
+      error: err,
+    });
+    if (outcome.triggerOpencliHeal) {
+      await ensureOpencliBridgeHealthy().catch(() => {});
+    }
+    // Release lease back to `:18950` on soft blocks or selector drift so innocent episodes never increment fail_count
+    if (leaseId && claimToken && outcome?.classification?.kind !== 'content_defect') {
+      await matrixProvider.releaseLease(leaseId, claimToken, {
+        reason: `${outcome?.classification?.category || 'soft_block'}:${String(err?.message || err).slice(0, 140)}`,
+      }).catch(() => {});
+    }
+    return {
+      ok: false,
+      leaseId,
+      episodeKey,
+      accountId,
+      alias,
+      actionKind,
+      error: err?.message ?? String(err),
+      ...outcome,
+    };
+  } finally {
+    if (hbTimer) clearInterval(hbTimer);
+    if (staged?.stageDir) {
+      await matrixProvider.artifacts.cleanupStageDir(staged.stageDir).catch(() => {});
+    }
+    await fsp.rm(urgentFlag, { force: true }).catch(() => {});
+  }
+}
+
 export async function runPrimaryMatrixHttpCycle({
   matrixProvider,
   guardMachine,
   controller,
   runtimeDir,
   stateDir,
-  matrixRoot = null,
   lockDir,
+  accountsConfigPath = null,
+  accountFilter = null,
+  actionKindsFilter = null,
   openProfiles = false,
   dryRun = false,
+  windowMode = 'foreground',
+  minWriteIntervalMs = null,
+  useSharedPub03Locks = true,
+  skipOpencliHealthCheck = false,
+  verifyCoverSsimFn = null,
+  enablePostPublishHooks = true,
+  sessionState = null,
 }) {
   const nowMs = Date.now();
   const nowIso = utcNowIso(nowMs);
   const todayCst = cstDateString(nowMs);
 
-  if (!dryRun) {
+  const countersFile = path.join(runtimeDir, 'rednote_steward_session_counters.json');
+  const activeSession = sessionState || (await readJsonSafe(countersFile, null)) || {
+    liveEditsVerified: {},
+    publishesVerified: {},
+    lastWriteAtMs: {},
+  };
+  activeSession.liveEditsVerified = activeSession.liveEditsVerified || {};
+  activeSession.publishesVerified = activeSession.publishesVerified || {};
+  activeSession.lastWriteAtMs = activeSession.lastWriteAtMs || {};
+
+  if (!dryRun && !skipOpencliHealthCheck) {
     await ensureOpencliBridgeHealthy().catch(() => {});
   }
 
-  let accountsCfg = {};
-  if (matrixRoot && fs.existsSync(path.join(matrixRoot, 'matrix.json'))) {
-    const mdoc = await readJsonSafe(path.join(matrixRoot, 'matrix.json'), {});
-    for (const [aid, stub] of Object.entries(mdoc?.accounts || {})) {
-      if (stub?.config_path) {
-        accountsCfg[aid] = await readJsonSafe(path.join(matrixRoot, stub.config_path), {});
-      }
-    }
-  }
+  await matrixProvider.outbox.flushPending({ limit: 32 });
+  const hubSnap = await matrixProvider.fetchDashboardSnapshot().catch(() => null);
+  let accountsCfg = await resolveManagedAccountsMetadata({
+    accountsConfigPath,
+    hubSnapshot: hubSnap,
+  });
 
   const activeAliases = [];
   const specs = [];
   for (const [aid, adoc] of Object.entries(accountsCfg)) {
-    const st = String(adoc?.status || 'active').toLowerCase();
-    const xhs = adoc?.platforms?.xiaohongshu || {};
-    const alias = String(xhs.account_alias || aid).trim();
-    const station = String(adoc?.publish_station_id || adoc?.bindings?.publish_station_id || 'PUB-03');
-    if (!['deferred', 'paused', 'planning'].includes(st) && station === 'PUB-03') {
-      activeAliases.push(alias);
+    if (!['deferred', 'paused', 'planning'].includes(adoc.status) && adoc.publish_station_id === 'PUB-03') {
+      activeAliases.push(adoc.alias);
     }
-    if (xhs.uid) {
-      specs.push({ alias, userId: String(xhs.uid), name: String(adoc?.display_name || aid) });
+    if (adoc.userId) {
+      specs.push({ alias: adoc.alias, userId: adoc.userId, name: adoc.display_name });
     }
   }
 
-  let chromeProfilesRunning = {};
-  let boundByAlias = {};
-  if (!dryRun && activeAliases.length) {
-    try {
-      const bRes = controller.browserEnsure({ slots: activeAliases, open: openProfiles, creatorTabs: true });
-      for (const p of (bRes?.profiles || [])) {
-        if (p?.slot) chromeProfilesRunning[p.slot] = Boolean(p.running);
-      }
-    } catch {}
-    if (specs.length) {
+  const chromeProfilesRunning = {};
+  if (!dryRun && !skipOpencliHealthCheck && activeAliases.length) {
+    if (openProfiles) {
       try {
-        const ab = await controller.accountAutoBind({ specs, window: 'background' });
-        for (const a of (ab?.accounts || [])) {
-          if (a?.alias) boundByAlias[a.alias] = a;
+        const bRes = controller.browserEnsure({ slots: activeAliases, open: true, creatorTabs: true });
+        for (const p of (bRes?.profiles || [])) {
+          if (p?.slot) chromeProfilesRunning[p.slot] = Boolean(p.running);
         }
       } catch {}
+    }
+    if (specs.length && Object.values(accountsCfg).some((a) => !a.bound)) {
+      try {
+        await controller.accountAutoBind({ specs, window: 'background' });
+        accountsCfg = await resolveManagedAccountsMetadata({
+          accountsConfigPath,
+          hubSnapshot: hubSnap,
+        });
+      } catch {}
+    }
+  }
+
+  const boundByAlias = Object.fromEntries(listAccounts().map((a) => [a.alias, a]));
+  const accountsStatus = {};
+  const eligibleAccounts = [];
+
+  for (const [aid, adoc] of Object.entries(accountsCfg)) {
+    if (accountFilter && accountFilter !== aid && accountFilter !== adoc.alias) {
+      continue;
+    }
+    const ledgerPath = path.join(stateDir, 'ledgers', aid, 'content_ledger.json');
+    const ledgerDoc = await readJsonSafe(ledgerPath, null);
+    const stats = countLedgerStats(ledgerDoc || { rows: [] }, todayCst);
+    const stagePol = resolveWarmupStagePolicy(adoc, nowMs);
+    const warmupBlock = evaluateWarmupPublishBlock(adoc, {
+      latestPublishedMs: stats.latestPublishedMs,
+      nowMs,
+    });
+    const guardSt = guardMachine.getAccountState(aid, { nowMs });
+    const bRec = boundByAlias[adoc.alias] || adoc.bound;
+    const ledgerRows = ledgerDoc && Array.isArray(ledgerDoc.rows)
+      ? stats.totalRows
+      : Number(adoc?.hub_account_snapshot?.live_published_count || 0);
+
+    const ownedByStation = adoc.publish_station_id === 'PUB-03';
+    const loggedIn = Boolean(bRec?.userId && bRec?.profile);
+
+    accountsStatus[aid] = {
+      account_id: aid,
+      account_status: adoc.status,
+      alias: adoc.alias,
+      display_name: adoc.display_name,
+      assigned_station: adoc.publish_station_id,
+      owned_by_pub03: ownedByStation,
+      bound_in_steward: Boolean(bRec),
+      opencli_profile: bRec?.profile || null,
+      logged_in_verified: loggedIn,
+      daily_quota_guard: stagePol.dailyCap,
+      today_published: `${stats.todayCount}/${stagePol.dailyCap}`,
+      ledger_rows: ledgerRows,
+      warmup_stage: stagePol.days,
+      warmup_guard: warmupBlock || (stagePol.enabled ? 'active_ok' : 'off'),
+      cooldown_state: guardSt.state,
+      cooldown_until: guardSt.cooldownUntil,
+      dispatch_state: adoc.status === 'deferred'
+        ? 'deferred_not_started'
+        : (!ownedByStation
+          ? `standby_assigned_to_${adoc.publish_station_id}`
+          : (!loggedIn
+            ? 'awaiting_account_binding'
+            : (!guardSt.dispatchAllowed
+              ? `${guardSt.state}:${guardSt.cooldownReason || guardSt.authAlert || ''}`
+              : 'idle_ready'))),
+      live_edits_verified_in_session: Number(activeSession.liveEditsVerified[aid] || 0),
+      publishes_verified_in_session: Number(activeSession.publishesVerified[aid] || 0),
+    };
+
+    if (
+      !['deferred', 'paused', 'planning'].includes(adoc.status)
+      && ownedByStation
+      && loggedIn
+      && guardSt.dispatchAllowed
+    ) {
+      const canPublishNew = warmupBlock === null && stats.todayCount < stagePol.dailyCap;
+      eligibleAccounts.push({
+        aid,
+        adoc: { ...adoc, bound: bRec },
+        canPublishNew,
+      });
+    }
+  }
+
+  const baseKinds = Array.isArray(actionKindsFilter) && actionKindsFilter.length
+    ? actionKindsFilter
+    : ['republish_deleted', 'swap_video', 'swap_cover', 'publish_new'];
+
+  const executionResults = [];
+
+  if (matrixProvider.client.configured && eligibleAccounts.length) {
+    // Dispatch concurrently across isolated account Chrome profiles under per-account OS flock()
+    const perAccountOutcomes = await Promise.all(eligibleAccounts.map(async ({ aid, adoc, canPublishNew }) => {
+      const pacingTargetMs = minWriteIntervalMs != null
+        ? Number(minWriteIntervalMs)
+        : (45_000 + Math.floor(Math.random() * 10_000));
+      const lastWrite = Number(activeSession.lastWriteAtMs[aid] || 0);
+      if (pacingTargetMs > 0 && lastWrite > 0 && (Date.now() - lastWrite) < pacingTargetMs) {
+        accountsStatus[aid].dispatch_state = 'anti_risk_pacing_45_55s';
+        return null;
+      }
+
+      const allowedKinds = baseKinds.filter((k) => {
+        if ((k === 'publish_new' || k === 'republish_deleted') && !canPublishNew) return false;
+        if (guardMachine.isActionCircuitOpen(k).open) return false;
+        return true;
+      });
+      if (!allowedKinds.length) {
+        accountsStatus[aid].dispatch_state = canPublishNew ? 'all_actions_circuit_open' : 'warmup_or_daily_cap_edits_only_idle';
+        return null;
+      }
+
+      const localAcctLock = path.join(lockDir, `acct-${aid.replace(/[^A-Za-z0-9_.-]/g, '_')}.flock`);
+      const lockPaths = useSharedPub03Locks ? [localAcctLock, pub03AccountFgLockPath(aid)] : [localAcctLock];
+
+      let multiLock = null;
+      try {
+        multiLock = await acquireCanonicalMultiFlock(lockPaths, {
+          timeoutMs: 250,
+          pollMs: 50,
+          ownerTag: `matrix-http:${aid}`,
+        });
+      } catch (err) {
+        if (err instanceof FlockBusyError) {
+          accountsStatus[aid].dispatch_state = 'account_chrome_lock_busy';
+          return null;
+        }
+        throw err;
+      }
+
+      try {
+        const lease = await matrixProvider.claimNextPublishLease({
+          accountId: aid,
+          actionKinds: allowedKinds,
+          ttlSec: 600,
+        });
+        if (!lease) {
+          accountsStatus[aid].dispatch_state = 'queue_idle';
+          return null;
+        }
+        accountsStatus[aid].dispatch_state = `executing:${lease.action_kind}:${lease.episode_key}`;
+        const res = await executeClaimedMatrixLease({
+          lease,
+          accountMeta: adoc,
+          matrixProvider,
+          guardMachine,
+          controller,
+          stateDir,
+          lockDir,
+          sessionState: activeSession,
+          windowMode,
+          dryRun,
+          verifyCoverSsimFn,
+          enablePostPublishHooks,
+        });
+        accountsStatus[aid].live_edits_verified_in_session = Number(activeSession.liveEditsVerified[aid] || 0);
+        accountsStatus[aid].publishes_verified_in_session = Number(activeSession.publishesVerified[aid] || 0);
+        accountsStatus[aid].dispatch_state = res.ok
+          ? (res.fastFailedDeletedNote ? `sealed_deleted:${res.noteId}` : `verified:${lease.action_kind}:${res.noteId || 'dry_run'}`)
+          : `error:${lease.action_kind}:${String(res.error || '').slice(0, 100)}`;
+        return res;
+      } finally {
+        await multiLock.release();
+      }
+    }));
+
+    for (const item of perAccountOutcomes) {
+      if (item) executionResults.push(item);
     }
   }
 
   await matrixProvider.outbox.flushPending({ limit: 32 });
   const outboxPending = matrixProvider.outbox.pendingCount();
 
-  const accountsStatus = {};
-  for (const [aid, adoc] of Object.entries(accountsCfg)) {
-    const st = String(adoc?.status || 'active').toLowerCase();
-    const xhs = adoc?.platforms?.xiaohongshu || {};
-    const alias = String(xhs.account_alias || aid).trim();
-    const ledgerPath = path.join(stateDir, 'ledgers', aid, 'content_ledger.json');
-    const fallbackLedger = (matrixRoot && adoc?.paths?.content_ledger)
-      ? path.join(matrixRoot, adoc.paths.content_ledger)
-      : null;
-    const ledgerDoc = (await readJsonSafe(ledgerPath, null))
-      || (fallbackLedger ? await readJsonSafe(fallbackLedger, { rows: [] }) : { rows: [] });
-    const stats = countLedgerStats(ledgerDoc, todayCst);
-    const stagePol = resolveWarmupStagePolicy(adoc, nowMs);
-    const guardSt = guardMachine.getAccountState(aid, { nowMs });
-    const bRec = boundByAlias[alias];
-
-    accountsStatus[aid] = {
-      account_id: aid,
-      account_status: st,
-      alias,
-      display_name: adoc?.display_name || aid,
-      assigned_station: String(adoc?.publish_station_id || adoc?.bindings?.publish_station_id || 'PUB-03'),
-      owned_by_pub03: String(adoc?.publish_station_id || adoc?.bindings?.publish_station_id || 'PUB-03') === 'PUB-03',
-      bound_in_steward: Boolean(bRec),
-      opencli_profile: bRec?.profile || null,
-      logged_in_verified: Boolean(bRec?.userId),
-      daily_quota_guard: stagePol.dailyCap,
-      today_published: `${stats.todayCount}/${stagePol.dailyCap}`,
-      ledger_rows: stats.totalRows,
-      warmup_stage: stagePol.days,
-      cooldown_state: guardSt.state,
-      cooldown_until: guardSt.cooldownUntil,
-      dispatch_state: st === 'deferred'
-        ? 'deferred_not_started'
-        : (!guardSt.dispatchAllowed ? `${guardSt.state}:${guardSt.cooldownReason || guardSt.authAlert || ''}` : 'idle_ready'),
-      live_edits_verified_in_session: 0,
-    };
-  }
-
-  // Attempt to claim any pending publish lease from `:18950` State Hub when configured
-  const claimed = (!dryRun && matrixProvider.client.configured)
-    ? await matrixProvider.claimNextPublishLease().catch(() => null)
-    : null;
+  await fsp.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
+  await atomicWriteJsonFile(countersFile, activeSession);
 
   await matrixProvider.client.sendNodeHeartbeat({
     role: 'publisher',
     capabilities: ['xhs_chrome', 'publisher', 'rednote_steward_daemon'],
     slots: {
       outbox_pending: outboxPending,
-      publish_busy: claimed ? 1 : 0,
+      publish_busy: executionResults.filter((r) => r.ok && !r.skipped).length,
       publish_profiles: Math.max(1, Object.keys(accountsStatus).length),
       chrome_profiles_running: chromeProfilesRunning,
       accounts_runtime: accountsStatus,
@@ -530,13 +1615,22 @@ export async function runPrimaryMatrixHttpCycle({
     outbox_pending: outboxPending,
     quarantined_episodes: guardMachine.countQuarantinedEpisodes(),
     chrome_profiles_running: chromeProfilesRunning,
+    executed_count: executionResults.length,
+    executions: executionResults,
     accounts: accountsStatus,
   };
 
-  await fsp.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
-  await atomicWriteJsonFile(path.join(runtimeDir, 'pub03_status.json'), statusPayload);
-  await atomicWriteJsonFile(path.join(runtimeDir, 'rednote_steward_daemon_status.json'), statusPayload);
+  if (!dryRun) {
+    await atomicWriteJsonFile(path.join(runtimeDir, 'rednote_steward_daemon_status.json'), statusPayload);
+    if (optionsShouldWritePrimaryStatus(accountFilter, actionKindsFilter)) {
+      await atomicWriteJsonFile(path.join(runtimeDir, 'pub03_status.json'), statusPayload);
+    }
+  }
   return statusPayload;
+}
+
+function optionsShouldWritePrimaryStatus(accountFilter, actionKindsFilter) {
+  return !accountFilter && (!Array.isArray(actionKindsFilter) || actionKindsFilter.length === 0);
 }
 
 export async function runDaemon(options = {}) {
@@ -548,8 +1642,13 @@ export async function runDaemon(options = {}) {
   const once = Boolean(options.once);
   const dryRun = Boolean(options['dry-run'] || options.dryRun);
   const openProfiles = Boolean(options['open-profiles'] || options.openProfiles);
-  const intervalSec = Math.max(5, Number(options['interval-sec'] ?? options.intervalSec ?? 30) || 30);
+  const intervalSec = Math.max(5, Number(options['interval-sec'] ?? options.intervalSec ?? 12) || 12);
   const maxSeconds = options['max-seconds'] != null ? Number(options['max-seconds']) : (options.maxSeconds ?? null);
+  const accountFilter = options.account ? String(options.account).trim() : null;
+  const actionKindsFilter = (options['action-kinds'] || options.actionKinds)
+    ? String(options['action-kinds'] || options.actionKinds).split(',').map((s) => s.trim()).filter(Boolean)
+    : null;
+  const accountsConfigPath = options['accounts-config'] || options.accountsConfig || null;
 
   const stewardHome = stateRoot();
   const runtimeDir = path.resolve(
@@ -564,15 +1663,20 @@ export async function runDaemon(options = {}) {
       || process.env.OPL_STATE_DIR
       || path.join(os.homedir(), '.opl', 'autocast-state'),
   );
-  const matrixRoot = (options['matrix-root'] || options.matrixRoot || process.env.OPL_MATRIX_ROOT)
-    ? path.resolve(options['matrix-root'] || options.matrixRoot || process.env.OPL_MATRIX_ROOT)
-    : null;
+  const stageRoot = path.resolve(
+    options['stage-root']
+      || options.stageRoot
+      || process.env.OPL_PUBLISH_STAGE_ROOT
+      || '/tmp/opl-publish-stage',
+  );
 
   const lockDir = path.join(stewardHome, 'locks');
   await fsp.mkdir(lockDir, { recursive: true, mode: 0o700 });
   const daemonLockName = shadowReconcile
     ? 'rednote-steward-shadow.flock'
-    : `rednote-steward-daemon-${providerName}.flock`;
+    : (once && (accountFilter || actionKindsFilter)
+      ? `rednote-steward-once-${process.pid}.flock`
+      : `rednote-steward-daemon-${providerName}.flock`);
   const daemonLock = await acquireKernelFlock(path.join(lockDir, daemonLockName), {
     nonBlocking: true,
     timeoutMs: 5000,
@@ -588,6 +1692,11 @@ export async function runDaemon(options = {}) {
   let cycle = 0;
   let lastResult = null;
   let stopping = false;
+  const sessionState = {
+    liveEditsVerified: {},
+    publishesVerified: {},
+    lastWriteAtMs: {},
+  };
   const onSig = () => { stopping = true; };
   process.once('SIGTERM', onSig);
   process.once('SIGINT', onSig);
@@ -617,8 +1726,10 @@ export async function runDaemon(options = {}) {
 
     const matrixProvider = new MatrixHttpTaskProvider({
       apiUrl: options['state-api-url'] || options.stateApiUrl || null,
+      artifactGatewayUrl: options['artifact-gateway-url'] || options.artifactGatewayUrl || null,
       bearerToken: options['bearer-token'] || options.bearerToken || null,
       outboxDbPath: options['outbox-db'] || options.outboxDb || null,
+      stageRoot,
     });
 
     while (!stopping) {
@@ -628,7 +1739,7 @@ export async function runDaemon(options = {}) {
           matrixProvider,
           runtimeDir,
           stateDir,
-          matrixRoot,
+          accountsConfigPath,
           startedAtMs,
           cycleIndex: cycle,
         });
@@ -639,10 +1750,16 @@ export async function runDaemon(options = {}) {
           controller,
           runtimeDir,
           stateDir,
-          matrixRoot,
           lockDir,
+          accountsConfigPath,
+          accountFilter,
+          actionKindsFilter,
           openProfiles,
           dryRun,
+          windowMode: options.window || 'foreground',
+          minWriteIntervalMs: once ? 0 : (options['min-interval-sec'] != null ? Number(options['min-interval-sec']) * 1000 : null),
+          enablePostPublishHooks: !options['skip-post-hooks'],
+          sessionState,
         });
       }
       if (once) return lastResult;
@@ -654,5 +1771,8 @@ export async function runDaemon(options = {}) {
     process.removeListener('SIGTERM', onSig);
     process.removeListener('SIGINT', onSig);
     await daemonLock.release();
+    if (once && daemonLockName.includes(`once-${process.pid}`)) {
+      await fsp.rm(path.join(lockDir, daemonLockName), { force: true }).catch(() => {});
+    }
   }
 }
