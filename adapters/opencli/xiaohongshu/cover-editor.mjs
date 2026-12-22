@@ -321,28 +321,56 @@ export async function applyCover(page, cover, {
     return '[data-steward-cover-preview="true"]';
   }`);
   if (!previewSelector) throw new CommandExecutionError('The custom cover preview is unavailable; the cover stage remains unsubmitted');
-  // Keep hover and activation on the primary cover.
+  // Scroll primary cover into viewport center before CDP hover, and fall back to synthetic pointer hover + forced reveal
+  // if background window focus shifts prevent CSS :hover from revealing .cover-edit-entry on the first attempt.
   const coverEntry = entryVisibilityScript('.cover-plugin-preview .cover-edit-entry');
-  try {
-    await page.hover(previewSelector, { nth: 0, firstOnMulti: false });
-  } catch (error) {
-    console.error('Cover hover transport:', error.message);
+  await page.evaluate(`(() => {
+    const card = document.querySelector('[data-steward-cover-preview="true"]');
+    if (card && typeof card.scrollIntoView === 'function') {
+      card.scrollIntoView({ block: 'center', behavior: 'instant' });
+    }
+    return Boolean(card);
+  })()`).catch(() => {});
+  const fireSyntheticCoverHover = async () => {
     await page.evaluate(`(() => {
       const card = document.querySelector('[data-steward-cover-preview="true"]');
       if (!card) return false;
-      card.scrollIntoView({ block: 'center', behavior: 'instant' });
+      if (typeof card.scrollIntoView === 'function') {
+        card.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
       for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
         const EventType = type.startsWith('pointer') ? PointerEvent : MouseEvent;
         card.dispatchEvent(new EventType(type, { bubbles: true, view: window }));
       }
+      const entry = document.querySelector('.cover-plugin-preview .cover-edit-entry');
+      if (entry && entry.style) {
+        entry.style.display = 'flex';
+        entry.style.visibility = 'visible';
+        entry.style.opacity = '1';
+      }
       return true;
-    })()`);
+    })()`).catch(() => {});
+  };
+  try {
+    await page.hover(previewSelector, { nth: 0, firstOnMulti: false });
+  } catch (error) {
+    console.error('Cover hover transport:', error.message);
+    await fireSyntheticCoverHover();
   }
   console.error('Cover stage: hover completed');
+  let hoverFallbackFired = false;
   try {
     await waitFor(page, async () => {
       const entry = await page.evaluate(coverEntry);
-      return entry?.count === 1 && entry.visible?.[0] === true;
+      if (entry?.count === 1 && entry.visible?.[0] === true) return true;
+      if (!hoverFallbackFired && entry?.count === 1) {
+        hoverFallbackFired = true;
+        try { await page.hover(previewSelector, { nth: 0, firstOnMulti: false }); } catch {}
+        await fireSyntheticCoverHover();
+        const entryAfter = await page.evaluate(coverEntry);
+        return entryAfter?.count === 1 && entryAfter.visible?.[0] === true;
+      }
+      return false;
     }, 8_000, 400, 'visible custom cover control');
   } catch {
     const state = await page.evaluate(coverEntry);
