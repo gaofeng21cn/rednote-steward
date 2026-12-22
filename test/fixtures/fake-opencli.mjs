@@ -91,6 +91,14 @@ else if (['steward-publish','edit-note'].includes(command)) {
     output({ error: { code: 'adapter_failed', message: '发布失败，此草稿原笔记不可用，请重新创建 (code=-9129)' } });
     process.exit(1);
   }
+  if (process.env.FAKE_MODE === 'security-rate-limit-300013') {
+    output({ error: { code: 'SECURITY_RATE_LIMIT_300013', message: 'security_rate_limit_300013: website-login/error?error_code=300013' } });
+    process.exit(1);
+  }
+  if (process.env.FAKE_MODE === 'note-edit-cap-100024') {
+    output({ error: { code: 'note_edit_cap_100024', message: 'note_edit_cap_100024: 修改次数已达上限，不可继续修改 (code=100024)' } });
+    process.exit(1);
+  }
   if (command === 'edit-note') {
     const existing = (state.notes || []).find(n => n.noteId === args[2]);
     if (existing && args.includes('--images') && existing.mediaType === 'video') {
