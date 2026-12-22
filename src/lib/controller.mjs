@@ -685,10 +685,12 @@ export class Controller {
       && verification.checks.customCover === false
       && coverSaveConfirmed
       && row?.cover?.url
-      && !isFallbackVideoFrameCoverUrl(row.cover.url)
       && existsSync(task.cover.path)
       && typeof remoteCoverVerifier === 'function'
     ) {
+      // Xiaohongshu Spectrum stores 1080p-height custom posters (1440x1080 Std 2.4) under
+      // /spectrum/1040g0k0...; pixel-level SSIM (>= 0.92) cleanly distinguishes an already-saved
+      // 1440x1080 custom cover from a raw opening video frame when CDN reuses the same URL.
       const remoteComparison = await remoteCoverVerifier(task.cover.path, row.cover.url);
       if (remoteComparison?.matched === true) {
         verification.checks.customCover = true;

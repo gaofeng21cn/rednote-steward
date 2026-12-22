@@ -637,4 +637,75 @@ test('Pillar 8: humanities-editorial Rule #116 slide_texts guard & medical-scien
   );
   assert.equal(fallbackCoverCheck.checks.customCover, false);
   assert.equal(fallbackCoverCheck.matched, false);
+
+  const edit1080CoverCheck = compareReadback(
+    {
+      kind: 'edit',
+      source_note_id: '0000000000000000000000c9',
+      platform_note_id: '0000000000000000000000c9',
+      title: '1440x1080自定义封面原位更新',
+      body: '正文',
+      topics: ['科普'],
+      cover: { path: '/tmp/c.jpg' },
+      baseline_note: {
+        video: { src: `${exampleOrigin}/v.mp4` },
+        cover: { url: `${exampleOrigin}/spectrum/1040g0k03292jfrmc3u0` },
+      },
+    },
+    {
+      noteId: '0000000000000000000000c9',
+      title: '1440x1080自定义封面原位更新',
+      body: '正文',
+      topics: [{ id: 't1', name: '科普' }],
+      mediaType: 'video',
+      videoPresent: true,
+      video: { src: `${exampleOrigin}/v.mp4`, duration: 40 },
+      cover: { url: `${exampleOrigin}/spectrum/1040g0k03292jjop0440` },
+      verification: { title: true, body: true, nativeTopics: true },
+    },
+    {
+      cover: {
+        selectionVerified: true,
+        confirmationClicked: true,
+        saveVerified: true,
+        preCoverSource: `${exampleOrigin}/spectrum/1040g0k03292jfrmc3u0`,
+        source: `${exampleOrigin}/spectrum/1040g0k03292jjop0440`,
+      },
+    },
+  );
+  assert.equal(edit1080CoverCheck.checks.customCover, true);
+  assert.equal(edit1080CoverCheck.matched, true);
+
+  const publish1080CoverCheck = compareReadback(
+    {
+      kind: 'publish',
+      platform_note_id: '0000000000000000000000ca',
+      title: '1440x1080自定义封面新发',
+      body: '正文',
+      topics: ['科普'],
+      video: { path: '/tmp/v.mp4' },
+      cover: { path: '/tmp/c.jpg' },
+    },
+    {
+      noteId: '0000000000000000000000ca',
+      title: '1440x1080自定义封面新发',
+      body: '正文',
+      topics: [{ id: 't1', name: '科普' }],
+      mediaType: 'video',
+      videoPresent: true,
+      video: { src: `${exampleOrigin}/v.mp4`, duration: 40 },
+      cover: { url: `${exampleOrigin}/spectrum/1040g0k03292j5met400` },
+      verification: { title: true, body: true, nativeTopics: true },
+    },
+    {
+      cover: {
+        selectionVerified: true,
+        confirmationClicked: true,
+        previousSource: `${exampleOrigin}/spectrum/1040g0k03292autoframe`,
+        source: `blob:${exampleOrigin}/custom-cover`,
+      },
+    },
+  );
+  assert.equal(publish1080CoverCheck.checks.customCover, true);
+  assert.equal(publish1080CoverCheck.matched, true);
 });

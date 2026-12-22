@@ -1007,7 +1007,7 @@ test('ingest blocks duplicate republish for the same replacesNoteId or active ca
   assert.ok(unblocked.json.taskId);
 });
 
-test('completeReadback verifies idempotent cover-only edit when content-addressed CDN returns identical cover URL matching local image', async t => {
+test('completeReadback verifies idempotent cover-only edit via pixel SSIM even on /spectrum/1040g0k0 1440x1080 CDN URLs while rejecting mismatched raw frames', async t => {
   const { Controller } = await import('../src/lib/controller.mjs');
   const f = await videoEdit(t, { coverOnly: true });
   const ctrl = new Controller(f.env.XHS_OPS_HOME);
@@ -1016,24 +1016,32 @@ test('completeReadback verifies idempotent cover-only edit when content-addresse
     .run(JSON.stringify(f.original), new Date().toISOString(), f.id);
   db.close();
   const runningTask = ctrl.show(f.id).task;
-  const observedSameCoverUrl = {
+  const observedSame1080CoverUrl = {
     ...f.original,
     title: runningTask.title,
     body: runningTask.body,
     topics: [{ id: 'topic-1', name: '城市漫步' }],
-    cover: { url: 'https://example.invalid/20261222/already-std24-cover' },
+    cover: { url: 'https://example.invalid/spectrum/1040g0k03292jp9gmk4004a1kl747opdamda56ng' },
   };
   const publication = {
     cover: {
       selectionVerified: true,
       confirmationClicked: true,
       identityVerifiedAfterSave: true,
-      preCoverSource: observedSameCoverUrl.cover.url,
+      preCoverSource: observedSame1080CoverUrl.cover.url,
       source: 'blob:same-cover-preview',
     },
   };
-  const res = await ctrl.completeReadback(runningTask, f.noteId, publication, {
-    observedNote: observedSameCoverUrl,
+  const rawFrameRejected = await ctrl.completeReadback(runningTask, f.noteId, publication, {
+    observedNote: observedSame1080CoverUrl,
+    remoteCoverVerifier: async () => ({ method: 'image-ssim', threshold: 0.92, score: 0.241, matched: false }),
+  });
+  assert.equal(rawFrameRejected.ok, false);
+  assert.equal(rawFrameRejected.state, 'needs_review');
+  assert.equal(rawFrameRejected.verification.checks.customCover, false);
+
+  const res = await ctrl.completeReadback(ctrl.show(f.id).task, f.noteId, publication, {
+    observedNote: observedSame1080CoverUrl,
     remoteCoverVerifier: async () => ({ method: 'image-ssim', threshold: 0.92, score: 0.994, matched: true }),
   });
   assert.equal(res.ok, true);
@@ -1041,6 +1049,5 @@ test('completeReadback verifies idempotent cover-only edit when content-addresse
   assert.equal(res.verification.checks.customCover, true);
   assert.equal(res.verification.limits.customCover, 'selection-confirmed-and-platform-cover-ssim-matched');
 });
-
 
 
