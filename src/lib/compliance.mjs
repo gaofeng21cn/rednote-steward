@@ -37,7 +37,7 @@ const R116_PLATFORM_NAME_RE = new RegExp(
     '飞猪',
     '马蜂窝',
     '大众点评',
-    '美团',
+    '(?<!英|欧|中|日|俄|德|法)美团(?!队|体|代表)',
     '\\bTabelog\\b',
     '食べログ',
     '\\bGurunavi\\b',
