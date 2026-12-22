@@ -590,15 +590,16 @@ test('Pillar 8: humanities-editorial Rule #116 slide_texts guard & medical-scien
   assert.ok(humCodes.has('slide/02:rule116_third_party_platform_promo'));
   assert.ok(humCodes.has('slide/02:rule116_commercial_promo_hook'));
 
-  // 2) medical-science blocks Dr.咩 / 咩医生 / 医生级, 立竿见影 / 神药 / 偏方, and mismatched dry-eye consensus on BPPV note
+  // 2) medical-science blocks Dr.咩 / 咩医生 / 医生级, 三品一械 specific Rx/device names, 立竿见影 / 神药 / 偏方, and mismatched dry-eye consensus on BPPV note
   const medBad = await preflightPackageCompliance({
     title: '白癜风千万别涂偏方！医生级指南',
-    body: '耳石症复位往往立竿见影，咩医生劝别买神药。参考：中国干眼临床诊疗专家共识（2024年）。',
+    body: '耳石症复位往往立竿见影，咩医生劝别买神药或乱服特拉唑嗪。参考：中国干眼临床诊疗专家共识（2024年）。',
     topics: ['医学科普', 'Dr咩'],
   }, { profile: 'medical-science' });
   assert.equal(medBad.ok, false);
   const medCodes = new Set(medBad.violations.map(v => v.code));
   assert.ok(medCodes.has('uncertified_doctor_persona_claim'));
+  assert.ok(medCodes.has('rule30_specific_rx_or_device_name'));
   assert.ok(medCodes.has('medical_efficacy_or_drug_absolute'));
   assert.ok(medCodes.has('mismatched_clinical_guideline_citation'));
 

@@ -20,34 +20,64 @@ export async function hydrateOriginalStatementPermission(page) {
       if (!Array.isArray(window.webpackChunkugc)) return false;
       let hydrated = false;
       window.webpackChunkugc.push([[Symbol()], {}, (req) => {
-        for (const id of Object.keys(req.m || {})) {
-          try {
-            const mod = req(id);
-            const ui = mod?.M?.state?.user?.userInfo;
-            if (ui && Array.isArray(ui.permissions)) {
-              if (!ui.permissions.includes('ORIGINAL_STATEMENT')) {
-                ui.permissions.push('ORIGINAL_STATEMENT');
+        let storeMod = null;
+        try { storeMod = req(10532); } catch {}
+        if (!storeMod?.M) {
+          for (const id of Object.keys(req.m || {})) {
+            const src = String(req.m[id] || '');
+            if (src.includes('hasOriginalStatement')) {
+              const m = src.match(/([A-Za-z0-9_$]+)=[A-Za-z0-9_$]+\\((\\d+)\\)[\\s\\S]{0,240}?\\1\\.M\\.state\\.user\\.userInfo/);
+              if (m) {
+                try { storeMod = req(Number(m[2])); } catch {}
+                break;
               }
-              hydrated = true;
             }
-            const lv = mod?.LV;
-            if (lv && typeof lv.get === 'function' && !lv.__stewardOrigPermHooked) {
-              const origGet = lv.get.bind(lv);
-              lv.get = async function(url, ...rest) {
-                const res = await origGet(url, ...rest);
-                try {
-                  if (String(url || '').includes('/user/info')) {
-                    const target = Array.isArray(res?.permissions) ? res : (Array.isArray(res?.data?.permissions) ? res.data : null);
-                    if (target && !target.permissions.includes('ORIGINAL_STATEMENT')) {
-                      target.permissions.push('ORIGINAL_STATEMENT');
-                    }
-                  }
-                } catch {}
-                return res;
-              };
-              lv.__stewardOrigPermHooked = true;
+          }
+        }
+        const ui = storeMod?.M?.state?.user?.userInfo;
+        if (ui && Array.isArray(ui.permissions)) {
+          if (!ui.permissions.includes('ORIGINAL_STATEMENT')) {
+            ui.permissions.push('ORIGINAL_STATEMENT');
+          }
+          storeMod.M.state.user.userInfo = {
+            ...ui,
+            permissions: Array.from(new Set([...ui.permissions, 'ORIGINAL_STATEMENT'])),
+          };
+          hydrated = true;
+        }
+
+        let httpMod = null;
+        try { httpMod = req(21069); } catch {}
+        if (!httpMod?.LV && req?.m) {
+          for (const id of Object.keys(req.m)) {
+            const src = String(req.m[id] || '');
+            if (src.includes('.LV') && src.length < 12000) {
+              try {
+                const cand = req(id);
+                if (cand?.LV?.get) {
+                  httpMod = cand;
+                  break;
+                }
+              } catch {}
             }
-          } catch {}
+          }
+        }
+        const lv = httpMod?.LV;
+        if (lv && typeof lv.get === 'function' && !lv.__stewardOrigPermHooked) {
+          const origGet = lv.get.bind(lv);
+          lv.get = async function(url, ...rest) {
+            const res = await origGet(url, ...rest);
+            try {
+              if (String(url || '').includes('/user/info')) {
+                const target = Array.isArray(res?.permissions) ? res : (Array.isArray(res?.data?.permissions) ? res.data : null);
+                if (target && !target.permissions.includes('ORIGINAL_STATEMENT')) {
+                  target.permissions.push('ORIGINAL_STATEMENT');
+                }
+              }
+            } catch {}
+            return res;
+          };
+          lv.__stewardOrigPermHooked = true;
         }
       }]);
       return hydrated;

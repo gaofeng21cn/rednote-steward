@@ -216,21 +216,34 @@ async function openEditor(page, noteId, noteType = 'normal') {
   if (typeof page?.cdp === 'function') {
     try {
       const origin = new URL(targetUrl).origin;
-      const curHref = String(await page.evaluate('String(location.href || "")').catch(() => ''));
+      const hasBoundPage = typeof page?.getActivePage !== 'function' || Boolean(page.getActivePage());
+      const curHref = hasBoundPage
+        ? String(await page.evaluate('String(location.href || "")').catch(() => ''))
+        : '';
       if (!curHref.startsWith(origin)) {
         await page.goto(`${origin}/publish/publish?source=official`);
         await ensureLockFreePage(page);
         await page.wait({ time: 2.0 });
       }
       await hydrateOriginalStatementPermission(page);
+      const sameTarget = Boolean(await page.evaluate(`((editPath, id) => {
+        return location.pathname === editPath && new URLSearchParams(location.search).get('id') === id;
+      })(${JSON.stringify(EDIT_PATH)}, ${JSON.stringify(noteId)})`).catch(() => false));
+      if (sameTarget) {
+        await page.evaluate(`(async () => {
+          const appEl = document.querySelector('#app') || document.querySelector('#web') || document.body?.firstElementChild;
+          const router = appEl?.__vue_app__?.config?.globalProperties?.$router;
+          if (router && typeof router.replace === 'function') {
+            await router.replace({ path: '/publish/publish', query: { source: 'official' } });
+          }
+          return true;
+        })()`).catch(() => {});
+        await page.wait({ time: 0.25 });
+      }
       spaRouted = Boolean(await page.evaluate(`(async (editPath, id, nType) => {
         const appEl = document.querySelector('#app') || document.querySelector('#web') || document.body?.firstElementChild;
         const router = appEl?.__vue_app__?.config?.globalProperties?.$router;
         if (!router || typeof router.push !== 'function') return false;
-        if (location.pathname === editPath && new URLSearchParams(location.search).get('id') === id) {
-          await router.replace({ path: '/publish/publish', query: { source: 'official' } });
-          await new Promise(r => setTimeout(r, 120));
-        }
         await router.push({ path: editPath, query: { id, noteType: nType } });
         return true;
       })(${JSON.stringify(EDIT_PATH)}, ${JSON.stringify(noteId)}, ${JSON.stringify(noteType)})`));

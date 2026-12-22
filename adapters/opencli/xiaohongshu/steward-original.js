@@ -43,7 +43,10 @@ function parseJsonOption(raw, label) {
 }
 
 async function initOriginalApiClient(page) {
-  const currentUrl = String(await page.evaluate('String(location.href || "")').catch(() => ''));
+  const hasBoundPage = typeof page?.getActivePage !== 'function' || Boolean(page.getActivePage());
+  const currentUrl = hasBoundPage
+    ? String(await page.evaluate('String(location.href || "")').catch(() => ''))
+    : '';
   if (!currentUrl.startsWith(`${CREATOR_ORIGIN}/publish/`)) {
     await page.goto(`${CREATOR_ORIGIN}/publish/publish?source=official`);
     await ensureLockFreePage(page, { force: true });
@@ -481,7 +484,7 @@ export async function runStewardOriginal(page, kwargs) {
     const cutoffSec = includeAll ? 0 : (nowSec - Math.max(1, days) * 86400);
     const explicitTargets = parseNoteTargets(kwargs);
 
-    const allPosted = await fetchPostedInventory(page, { cutoffSec });
+    const allPosted = explicitTargets.length > 0 ? [] : await fetchPostedInventory(page, { cutoffSec });
     const postedById = new Map(allPosted.map(item => [item.id, item]));
 
     let windowNotes;
@@ -492,7 +495,7 @@ export async function runStewardOriginal(page, kwargs) {
         type: t.type || 'normal',
         time: '',
         visibleTime: 0,
-        duration: 0,
+        duration: 15,
         timestampSec: 0,
       });
     } else if (includeAll) {
