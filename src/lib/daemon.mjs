@@ -932,8 +932,9 @@ async function executeClaimedMatrixLease({
   );
 
   const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, { inputDigest });
-  if (!epGuard.eligible && epGuard.state === 'quarantined') {
-    await matrixProvider.releaseLease(leaseId, claimToken, { reason: 'local_guard_quarantined' });
+  if (!epGuard.eligible) {
+    // Extend lease TTL on :18950 so head-of-line backoff/quarantined items yield immediately to sibling episodes
+    await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
     return {
       ok: false,
       skipped: true,
@@ -941,7 +942,7 @@ async function executeClaimedMatrixLease({
       episodeKey,
       accountId,
       actionKind,
-      reason: 'episode_quarantined_locally',
+      reason: epGuard.state === 'quarantined' ? 'episode_quarantined_locally' : `episode_${epGuard.state}_locally`,
     };
   }
 
@@ -1325,8 +1326,20 @@ async function executeClaimedMatrixLease({
     if (outcome.triggerOpencliHeal) {
       await ensureOpencliBridgeHealthy().catch(() => {});
     }
-    // Release lease back to `:18950` on soft blocks or selector drift so innocent episodes never increment fail_count
-    if (leaseId && claimToken && outcome?.classification?.kind !== 'content_defect') {
+    if (outcome?.classification?.category === 'security_rate_limit_300013' && outcome?.cooldownUntil) {
+      const sbFlag = path.join(os.tmpdir(), `opl-pub03-softblock-${String(accountId || 'default').replace(/[^A-Za-z0-9_.-]+/g, '_')}.active`);
+      await atomicWriteJsonFile(sbFlag, {
+        account_id: accountId,
+        reason: 'security_rate_limit_300013',
+        resume_at: outcome.cooldownUntil,
+        resume_epoch: Math.floor(Date.parse(outcome.cooldownUntil) / 1000),
+      }).catch(() => {});
+    }
+    // For per-note edit ceiling (100024), park the lease on :18950 for 1h so next episode claims immediately;
+    // for account-wide soft blocks or selector drift, release lease back to :18950 immediately (0 fail_count).
+    if (leaseId && claimToken && outcome?.classification?.category === 'note_edit_cap_100024') {
+      await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+    } else if (leaseId && claimToken && outcome?.classification?.kind !== 'content_defect') {
       await matrixProvider.releaseLease(leaseId, claimToken, {
         reason: `${outcome?.classification?.category || 'soft_block'}:${String(err?.message || err).slice(0, 140)}`,
       }).catch(() => {});
@@ -1444,6 +1457,25 @@ export async function runPrimaryMatrixHttpCycle({
       nowMs,
     });
     const guardSt = guardMachine.getAccountState(aid, { nowMs });
+    const extSbPath = useSharedPub03Locks
+      ? path.join(os.tmpdir(), `opl-pub03-softblock-${String(aid || 'default').replace(/[^A-Za-z0-9_.-]+/g, '_')}.active`)
+      : null;
+    const extSbDoc = extSbPath ? await readJsonSafe(extSbPath, null) : null;
+    let extSbUntilIso = null;
+    if (extSbDoc && typeof extSbDoc === 'object') {
+      const rMs = extSbDoc.resume_at
+        ? Date.parse(String(extSbDoc.resume_at))
+        : (Number(extSbDoc.resume_epoch || 0) * 1000);
+      if (Number.isFinite(rMs) && rMs > nowMs) {
+        extSbUntilIso = new Date(rMs).toISOString();
+      }
+    }
+    const dispatchAllowed = guardSt.dispatchAllowed && !extSbUntilIso;
+    const effCooldownState = extSbUntilIso ? 'cooldown' : guardSt.state;
+    const effCooldownUntil = extSbUntilIso || guardSt.cooldownUntil;
+    const effCooldownReason = extSbUntilIso
+      ? String(extSbDoc?.reason || 'security_rate_limit_300013')
+      : (guardSt.cooldownReason || guardSt.authAlert || '');
     const bRec = boundByAlias[adoc.alias] || adoc.bound;
     const ledgerRows = ledgerDoc && Array.isArray(ledgerDoc.rows)
       ? stats.totalRows
@@ -1467,16 +1499,16 @@ export async function runPrimaryMatrixHttpCycle({
       ledger_rows: ledgerRows,
       warmup_stage: stagePol.days,
       warmup_guard: warmupBlock || (stagePol.enabled ? 'active_ok' : 'off'),
-      cooldown_state: guardSt.state,
-      cooldown_until: guardSt.cooldownUntil,
+      cooldown_state: effCooldownState,
+      cooldown_until: effCooldownUntil,
       dispatch_state: adoc.status === 'deferred'
         ? 'deferred_not_started'
         : (!ownedByStation
           ? `standby_assigned_to_${adoc.publish_station_id}`
           : (!loggedIn
             ? 'awaiting_account_binding'
-            : (!guardSt.dispatchAllowed
-              ? `${guardSt.state}:${guardSt.cooldownReason || guardSt.authAlert || ''}`
+            : (!dispatchAllowed
+              ? `${effCooldownState}:${effCooldownReason}`
               : 'idle_ready'))),
       live_edits_verified_in_session: Number(activeSession.liveEditsVerified[aid] || 0),
       publishes_verified_in_session: Number(activeSession.publishesVerified[aid] || 0),
@@ -1486,7 +1518,7 @@ export async function runPrimaryMatrixHttpCycle({
       !['deferred', 'paused', 'planning'].includes(adoc.status)
       && ownedByStation
       && loggedIn
-      && guardSt.dispatchAllowed
+      && dispatchAllowed
     ) {
       const canPublishNew = warmupBlock === null && stats.todayCount < stagePol.dailyCap;
       eligibleAccounts.push({

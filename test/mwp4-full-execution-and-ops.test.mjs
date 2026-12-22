@@ -999,3 +999,187 @@ test('M-WP4 SM-R4 adversarial regression: concurrent lock/CAS contention, interr
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('M-WP4 production hardening: virtual cover.jpg stage tolerance, empty read-only outbox pendingCount, security_rate_limit_300013 softblock sync & 100024 lease TTL parking', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xhs-mwp4-harden-'));
+  const prevHome = process.env.XHS_OPS_HOME;
+  const prevOwnerHome = process.env.XHS_OPS_OWNER_HOME;
+
+  const coverBuf = VALID_PNG_BYTES;
+  const realCoverSha = sha256Hex(coverBuf);
+  const bundleDir = 'revs/drmie_legacy_virtual_cover';
+  const bundles = {
+    [bundleDir]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        duration_seconds: 95,
+        files: {
+          '封面.jpg': { sha256: realCoverSha, bytes: coverBuf.length },
+        },
+      }), 'utf8'),
+      '封面.jpg': coverBuf,
+      '小红书文案.txt': Buffer.from('【标题】泌乳素高先找原因\n【正文】循证解析泌乳素升高的排查逻辑。\n【话题】#医学科普 #垂体瘤', 'utf8'),
+    },
+  };
+
+  const note100024 = '6ad8caf6000000002c037adb';
+  const noteNext = '6b1ecea7000000002903c099';
+  const leasesQueue = [
+    {
+      lease_id: 'lease_100024_cap',
+      claim_token: 'tok_100024',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:pituitary:06_prolactin',
+      action_kind: 'swap_cover',
+      artifact_uri: `${bundleDir}/cover.jpg`,
+      input_payload: {
+        series_id: 'pituitary_paper_theatre',
+        item_id: '06_prolactin',
+        live_binding: { note_id: note100024, live_video_sha256: 'vsha_06' },
+        stages: {
+          // Legacy virtual cover.jpg URI with synthetic stage SHA must trust authoritative bundle.json 封面.jpg SHA!
+          cover: { artifact_uri: `${bundleDir}/cover.jpg`, artifact_sha256: 'synthetic_legacy_stage_sha_0000' },
+        },
+      },
+    },
+    {
+      lease_id: 'lease_next_ok',
+      claim_token: 'tok_next_ok',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:pituitary:07_next',
+      action_kind: 'swap_cover',
+      artifact_uri: `${bundleDir}/cover.jpg`,
+      input_payload: {
+        series_id: 'pituitary_paper_theatre',
+        item_id: '07_next',
+        live_binding: { note_id: noteNext, live_video_sha256: 'vsha_07' },
+        stages: {
+          cover: { artifact_uri: `${bundleDir}/cover.jpg`, artifact_sha256: 'synthetic_legacy_stage_sha_0000' },
+        },
+      },
+    },
+  ];
+
+  const bearerToken = 'tok-harden-2026';
+  const servers = await startLocalJsonAndArtifactServers({ token: bearerToken, bundles, leasesQueue });
+  const sbFlag = path.join(os.tmpdir(), 'opl-pub03-softblock-unit-test-300013.active');
+
+  try {
+    // 1. Empty 0-byte SQLite file must not throw on read-only pendingCount()
+    const emptySqlitePath = path.join(tmp, 'empty-uninit.sqlite');
+    await fsp.writeFile(emptySqlitePath, Buffer.alloc(0));
+    const emptyProvider = new MatrixHttpTaskProvider({
+      apiUrl: servers.hubUrl,
+      artifactGatewayUrl: servers.gatewayUrl,
+      bearerToken,
+      outboxDbPath: emptySqlitePath,
+      stageRoot: path.join(tmp, 'stage-empty'),
+    });
+    assert.equal(emptyProvider.outbox.pendingCount(), 0);
+
+    // 2. security_rate_limit_300013 classification & account cooldown (zero false quarantine)
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'harden-guard.sqlite') });
+    const out300013 = guard.recordOutcome({
+      accountId: 'unit-test-300013',
+      episodeKey: 'unit-test-300013:s01:01',
+      actionName: 'swap_cover',
+      error: new Error('访问频次异常，请稍后再试 (code=300013)'),
+    });
+    assert.equal(out300013.classification.kind, 'soft_block');
+    assert.equal(out300013.classification.category, 'security_rate_limit_300013');
+    assert.equal(out300013.accountState, 'cooldown');
+    assert.equal(out300013.episodeQuarantined, false);
+    assert.equal(guard.countQuarantinedEpisodes(), 0);
+
+    // 3. Legacy virtual cover.jpg staging succeeds + 100024 parks lease TTL (extend_sec=3600) instead of releasing
+    const stewardHome = path.join(tmp, 'steward-home');
+    process.env.XHS_OPS_HOME = stewardHome;
+    process.env.XHS_OPS_OWNER_HOME = path.join(tmp, 'owners');
+    addAccount({ alias: 'medical', userId: '650000000000000000000099', profile: 'prof-med-harden', name: 'Dr.咩🐑' });
+
+    const provider = new MatrixHttpTaskProvider({
+      apiUrl: servers.hubUrl,
+      artifactGatewayUrl: servers.gatewayUrl,
+      bearerToken,
+      outboxDbPath: path.join(tmp, 'harden-outbox.sqlite'),
+      stageRoot: path.join(tmp, 'stage'),
+    });
+    const controller = new Controller(stewardHome);
+    controller.init();
+    controller.healAccountBlockersLive = async () => ({ ok: true, healedCount: 0, healed: [] });
+    controller.execute = async (taskId) => {
+      const { task } = controller.show(taskId);
+      if (task.source_note_id === note100024) {
+        controller.update(taskId, 'failed', { last_error: '修改次数已达上限，不可继续修改 (code=100024)' }, 'failed');
+        return {
+          ok: false,
+          taskId,
+          state: 'failed',
+          error: '修改次数已达上限，不可继续修改 (code=100024)',
+        };
+      }
+      const readback = {
+        noteId: task.source_note_id,
+        title: task.title,
+        body: task.body,
+        cover: { url: `${HTTPS_PROTO}${CDN_HOST}/spectrum/1040g0k0_ok_${task.source_note_id}.jpg` },
+      };
+      controller.update(
+        taskId,
+        'verified',
+        { platform_note_id: task.source_note_id, readback_json: JSON.stringify(readback) },
+        'platform_readback',
+      );
+      return { ok: true, taskId, state: 'verified', platformNoteId: task.source_note_id, readback };
+    };
+
+    const lockDir = path.join(stewardHome, 'locks');
+    await fsp.mkdir(lockDir, { recursive: true });
+    const sessionState = { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} };
+
+    const c1 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider,
+      guardMachine: guard,
+      controller,
+      runtimeDir: path.join(tmp, 'rt'),
+      stateDir: path.join(tmp, 'st'),
+      lockDir,
+      accountFilter: 'dr-mie',
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      verifyCoverSsimFn: async () => ({ method: 'image-ssim', score: 0.968, matched: true }),
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+    assert.equal(c1.executions[0].ok, false);
+    assert.equal(c1.executions[0].classification.category, 'note_edit_cap_100024');
+    assert.equal(servers.hubState.releases.length, 0);
+    assert.equal(servers.hubState.heartbeats.some((h) => h.lease_id === 'lease_100024_cap' && h.extend_sec === 3600), true);
+
+    const c2 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider,
+      guardMachine: guard,
+      controller,
+      runtimeDir: path.join(tmp, 'rt'),
+      stateDir: path.join(tmp, 'st'),
+      lockDir,
+      accountFilter: 'dr-mie',
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      verifyCoverSsimFn: async () => ({ method: 'image-ssim', score: 0.968, matched: true }),
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+    assert.equal(c2.executions[0].ok, true);
+    assert.equal(c2.executions[0].leaseId, 'lease_next_ok');
+    assert.equal(c2.executions[0].liveCoverSha256, realCoverSha);
+  } finally {
+    await fsp.rm(sbFlag, { force: true }).catch(() => {});
+    await servers.close();
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
+    if (prevOwnerHome === undefined) delete process.env.XHS_OPS_OWNER_HOME; else process.env.XHS_OPS_OWNER_HOME = prevOwnerHome;
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
