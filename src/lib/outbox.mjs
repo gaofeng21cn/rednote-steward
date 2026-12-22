@@ -397,10 +397,15 @@ export class ArtifactGatewayClient {
     const coverSha = await sha256FileHex(path.join(dirPath, coverFileName));
     const expectedBundleCoverSha = filesMap[coverFileName]?.sha256 || filesMap['封面.jpg']?.sha256 || filesMap['cover.jpg']?.sha256 || '';
     const expectedStageCoverSha = String(expectedStages?.cover?.artifact_sha256 || '').trim();
+    const expectedStageCoverBase = path.posix.basename(String(expectedStages?.cover?.artifact_uri || '').trim());
     if (expectedBundleCoverSha && coverSha !== expectedBundleCoverSha) {
       throw new Error(`SM-R3 cover SHA-256 mismatch vs bundle.json (${coverSha} !== ${expectedBundleCoverSha})`);
     }
-    if (expectedStageCoverSha && coverSha !== expectedStageCoverSha) {
+    if (
+      expectedStageCoverSha
+      && (!expectedBundleCoverSha || expectedStageCoverBase === coverFileName)
+      && coverSha !== expectedStageCoverSha
+    ) {
       throw new Error(`SM-R3 cover SHA-256 mismatch vs lease stage (${coverSha} !== ${expectedStageCoverSha})`);
     }
 
@@ -729,6 +734,8 @@ export class TransactionalOutbox {
     const db = openOutboxDb(this.dbPath, { readOnly: true });
     if (!db) return 0;
     try {
+      const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outbox_acks'").get();
+      if (!hasTable) return 0;
       const row = db.prepare("SELECT COUNT(*) AS cnt FROM outbox_acks WHERE status = 'pending'").get();
       return Number(row?.cnt || 0);
     } finally {
