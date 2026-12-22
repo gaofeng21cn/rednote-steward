@@ -227,3 +227,21 @@ test('readDeclarations reports unavailable controls without throwing', async () 
   assert.equal(actual.capabilities.aiGenerated, 'unavailable');
   assert.equal(f.clicks(), 0);
 });
+
+test('background-tab fading 原创声明须知 modal after clicked_confirm does not block applyDeclarations', async () => {
+  const f = creatorSwitchFixture({ checked: false, withAgreementModal: true });
+  // Simulate background tab where confirmBtn.click() checks the switch, but CSS fade-out keeps modal DOM visible briefly
+  const origEval = f.page.evaluate.bind(f.page);
+  let sawConfirm = false;
+  f.page.evaluate = (source) => {
+    const res = origEval(source);
+    if (res?.action === 'clicked_confirm') sawConfirm = true;
+    if (sawConfirm && res?.capability === 'supported' && res.checked === true) {
+      return { ...res, dialogs: ['笔记完成原创声明后，将获得以下权益 我已阅读并同意《原创声明须知》 声明原创'] };
+    }
+    return res;
+  };
+  const applied = await applyDeclarations(f.page, { original: true });
+  assert.equal(applied.confirmed, true);
+  assert.equal(applied.observed.original, true);
+});

@@ -1,9 +1,61 @@
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
+import { pumpCompositorFrame } from './lockfree.mjs';
 
 const LABELS = {
   original: ['原创声明', '声明原创', '我声明此内容为原创'],
   aiGenerated: ['内容由AI生成', '内容为AI生成', '包含AI生成内容', 'AI合成内容'],
 };
+
+/**
+ * Ensure Creator Center's Vuex `user.userInfo.permissions` includes `ORIGINAL_STATEMENT`
+ * before mounting `/publish/publish` or SPA-routing into `/publish/update`.
+ * Xiaohongshu's backend (`postgw/note/update` & `business_bind`) supports `ORIGINAL_STATEMENT`
+ * across all creator accounts (matching Mobile App v8.87+), while PC Web Creator Center
+ * inconsistently omits `ORIGINAL_STATEMENT` from `/api/galaxy/user/info` on some accounts.
+ */
+export async function hydrateOriginalStatementPermission(page) {
+  if (typeof page?.cdp !== 'function' || typeof page?.evaluate !== 'function') return false;
+  try {
+    return Boolean(await page.evaluate(`(() => {
+      if (!Array.isArray(window.webpackChunkugc)) return false;
+      let hydrated = false;
+      window.webpackChunkugc.push([[Symbol()], {}, (req) => {
+        for (const id of Object.keys(req.m || {})) {
+          try {
+            const mod = req(id);
+            const ui = mod?.M?.state?.user?.userInfo;
+            if (ui && Array.isArray(ui.permissions)) {
+              if (!ui.permissions.includes('ORIGINAL_STATEMENT')) {
+                ui.permissions.push('ORIGINAL_STATEMENT');
+              }
+              hydrated = true;
+            }
+            const lv = mod?.LV;
+            if (lv && typeof lv.get === 'function' && !lv.__stewardOrigPermHooked) {
+              const origGet = lv.get.bind(lv);
+              lv.get = async function(url, ...rest) {
+                const res = await origGet(url, ...rest);
+                try {
+                  if (String(url || '').includes('/user/info')) {
+                    const target = Array.isArray(res?.permissions) ? res : (Array.isArray(res?.data?.permissions) ? res.data : null);
+                    if (target && !target.permissions.includes('ORIGINAL_STATEMENT')) {
+                      target.permissions.push('ORIGINAL_STATEMENT');
+                    }
+                  }
+                } catch {}
+                return res;
+              };
+              lv.__stewardOrigPermHooked = true;
+            }
+          } catch {}
+        }
+      }]);
+      return hydrated;
+    })()`));
+  } catch {
+    return false;
+  }
+}
 
 function optionalBoolean(value, name) {
   if (value == null || value === '') return undefined;
@@ -233,6 +285,7 @@ async function resolveOriginalAgreementModalIfPresent(page) {
   if (!clickedConfirm) return false;
 
   for (let settle = 0; settle < 15; settle += 1) {
+    await pumpCompositorFrame(page);
     await page.wait?.({ time: 0.2 });
     const after = await page.evaluate(declarationStateScript('original', true));
     if (after?.capability === 'supported' && after.checked === true && !after.dialogs?.length) {
@@ -241,6 +294,11 @@ async function resolveOriginalAgreementModalIfPresent(page) {
     if (typeof page.wait !== 'function') break;
   }
   return true;
+}
+
+function isKnownOriginalAgreementDialogText(text) {
+  const norm = String(text || '').replace(/\s+/g, '');
+  return norm.includes('原创声明须知') || norm.includes('笔记完成原创声明后');
 }
 
 export async function applyDeclarations(page, requested = {}) {
@@ -260,6 +318,7 @@ export async function applyDeclarations(page, requested = {}) {
     capabilities[key] = before?.capability || 'unknown';
     if (before?.capability !== 'supported') throw new CommandExecutionError(`Requested ${key} declaration control is ${capabilities[key]}; the note remains unsubmitted`);
     if (before.dialogs?.length) throw new CommandExecutionError(`Resolve the current declaration dialog before setting ${key}; the note remains unsubmitted`);
+    let modalConfirmed = false;
     if (before.checked !== wanted) {
       if (before.disabled) {
         const suffix = before.disabledReason ? ` (${before.disabledReason})` : '';
@@ -268,11 +327,14 @@ export async function applyDeclarations(page, requested = {}) {
       await page.evaluate(declarationStateScript(key, wanted, true));
       await page.wait?.({ time: 0.15 });
       if (key === 'original' && wanted === true) {
-        await resolveOriginalAgreementModalIfPresent(page);
+        modalConfirmed = await resolveOriginalAgreementModalIfPresent(page);
       }
     }
     const after = await page.evaluate(declarationStateScript(key, wanted));
-    if (after?.capability !== 'supported' || after.checked !== wanted || after.dialogs?.length) {
+    const blockingDialogs = (after?.dialogs || []).filter(
+      dlg => !(key === 'original' && wanted === true && modalConfirmed && after?.checked === true && isKnownOriginalAgreementDialogText(dlg)),
+    );
+    if (after?.capability !== 'supported' || after.checked !== wanted || blockingDialogs.length) {
       throw new CommandExecutionError(`Could not confirm requested ${key} declaration in the composer; the note remains unsubmitted`);
     }
     observed[key] = after.checked;

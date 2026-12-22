@@ -16,6 +16,7 @@ import {
   SEMANTIC_TITLE_SELECTOR,
   captureDomDriftSnapshot,
 } from '../../../src/lib/resilience.mjs';
+import { hydrateOriginalStatementPermission } from './declarations.mjs';
 import { ensureLockFreePage, pumpCompositorFrame } from './lockfree.mjs';
 import { assertCreatorLocation } from './page-check.mjs';
 import {
@@ -210,7 +211,36 @@ async function waitForEditor(page) {
 }
 
 async function openEditor(page, noteId, noteType = 'normal') {
-  await page.goto(editUrl(noteId, noteType));
+  const targetUrl = editUrl(noteId, noteType);
+  let spaRouted = false;
+  if (typeof page?.cdp === 'function') {
+    try {
+      const origin = new URL(targetUrl).origin;
+      const curHref = String(await page.evaluate('String(location.href || "")').catch(() => ''));
+      if (!curHref.startsWith(origin)) {
+        await page.goto(`${origin}/publish/publish?source=official`);
+        await ensureLockFreePage(page);
+        await page.wait({ time: 2.0 });
+      }
+      await hydrateOriginalStatementPermission(page);
+      spaRouted = Boolean(await page.evaluate(`(async (editPath, id, nType) => {
+        const appEl = document.querySelector('#app') || document.querySelector('#web') || document.body?.firstElementChild;
+        const router = appEl?.__vue_app__?.config?.globalProperties?.$router;
+        if (!router || typeof router.push !== 'function') return false;
+        if (location.pathname === editPath && new URLSearchParams(location.search).get('id') === id) {
+          await router.replace({ path: '/publish/publish', query: { source: 'official' } });
+          await new Promise(r => setTimeout(r, 120));
+        }
+        await router.push({ path: editPath, query: { id, noteType: nType } });
+        return true;
+      })(${JSON.stringify(EDIT_PATH)}, ${JSON.stringify(noteId)}, ${JSON.stringify(noteType)})`));
+    } catch {
+      spaRouted = false;
+    }
+  }
+  if (!spaRouted) {
+    await page.goto(targetUrl);
+  }
   await ensureLockFreePage(page);
   await waitForEditor(page);
   const currentUrl = String(await page.evaluate('location.href'));

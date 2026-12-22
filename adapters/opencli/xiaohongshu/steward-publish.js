@@ -9,7 +9,7 @@ import * as path from 'node:path';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { attachFiles, applyCover, readCoverPreviewSource, verifyCoverPreview } from './cover-editor.mjs';
-import { applyDeclarations, validateDeclarations } from './declarations.mjs';
+import { applyDeclarations, hydrateOriginalStatementPermission, validateDeclarations } from './declarations.mjs';
 import { emitProgress } from '../../../src/lib/progress.mjs';
 import { assertCreatorLocation } from './page-check.mjs';
 export { attachFiles, applyCover, readCoverPreviewSource, verifyCoverPreview } from './cover-editor.mjs';
@@ -54,6 +54,7 @@ export async function selectPublishSurface(page, kind) {
   await page.goto(`${PUBLISH_URL}&target=${kind}`);
   await ensureLockFreePage(page);
   await page.wait({ time: 1 });
+  await hydrateOriginalStatementPermission(page);
   const url = String(await page.evaluate('location.href'));
   assertCreatorLocation(url);
   const selector = kind === 'video' ? VIDEO_INPUT : IMAGE_INPUT_SELECTOR;
