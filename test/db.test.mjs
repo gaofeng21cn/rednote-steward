@@ -11,8 +11,8 @@ import { claimNextTask, rowToTask, setTaskPhase, recordWorkerLaunch } from '../s
 test('initialization waits for a competing writer before enabling WAL', { timeout: 10_000 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rednote-wal-'));
   const dbPath = path.join(dir, 'state.sqlite');
-  const blocker = new DatabaseSync(dbPath);
-  blocker.exec('CREATE TABLE seed (value TEXT); BEGIN IMMEDIATE;');
+  const blocker = new DatabaseSync(dbPath, { timeout: 5000 });
+  blocker.exec('PRAGMA busy_timeout = 5000; CREATE TABLE seed (value TEXT); BEGIN IMMEDIATE;');
   let released = false, releaseTimer;
   const childScript = `
     import { openDatabase } from ${JSON.stringify(new URL('../src/lib/db.mjs', import.meta.url).href)};
