@@ -53,6 +53,7 @@ export function validatePublishInput(kwargs) {
 export async function selectPublishSurface(page, kind) {
   await page.goto(`${PUBLISH_URL}&target=${kind}`);
   await ensureLockFreePage(page);
+  await hydrateOriginalStatementPermission(page);
   await page.wait({ time: 1 });
   await hydrateOriginalStatementPermission(page);
   const url = String(await page.evaluate('location.href'));
@@ -83,6 +84,7 @@ export async function selectPublishSurface(page, kind) {
     })(${JSON.stringify(selector)}, ${JSON.stringify(label)})`)), 15_000, 400, `${kind} publish tab`);
   }
   await waitFor(page, async () => Boolean(await page.evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`)), 15_000, 400, `${kind} file input`);
+  await hydrateOriginalStatementPermission(page);
   return selector;
 }
 
@@ -247,6 +249,7 @@ export async function publishNote(page, kwargs) {
     await attachFiles(page, input.video ? [input.video] : input.images, selector);
   }
   emitProgress('processing');
+  await hydrateOriginalStatementPermission(page);
   const liveBrowser = typeof page.cdp === 'function';
   let activeTopics = input.topics;
   let declarations = null;

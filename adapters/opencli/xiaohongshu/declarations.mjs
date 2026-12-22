@@ -7,11 +7,13 @@ const LABELS = {
 };
 
 /**
- * Ensure Creator Center's Vuex `user.userInfo.permissions` includes `ORIGINAL_STATEMENT`
- * before mounting `/publish/publish` or SPA-routing into `/publish/update`.
+ * Ensure Creator Center's Vuex `user.userInfo.permissions` AND Pinia `"publisher"`
+ * store (`features.hasOriginalStatement` + `publishConfig.permission`) include
+ * `ORIGINAL_STATEMENT` before video upload finishes or SPA-routing into `/publish/update`.
  * Xiaohongshu's backend (`postgw/note/update` & `business_bind`) supports `ORIGINAL_STATEMENT`
  * across all creator accounts (matching Mobile App v8.87+), while PC Web Creator Center
- * inconsistently omits `ORIGINAL_STATEMENT` from `/api/galaxy/user/info` on some accounts.
+ * snapshots `features.hasOriginalStatement` once at `/publish/publish` boot before `/user/info`
+ * hydration or omits `ORIGINAL_STATEMENT` on some accounts.
  */
 export async function hydrateOriginalStatementPermission(page) {
   if (typeof page?.cdp !== 'function' || typeof page?.evaluate !== 'function') return false;
@@ -19,6 +21,11 @@ export async function hydrateOriginalStatementPermission(page) {
     return Boolean(await page.evaluate(`(() => {
       if (!Array.isArray(window.webpackChunkugc)) return false;
       let hydrated = false;
+      const ensurePermArray = (arr) => {
+        if (!Array.isArray(arr)) return ['ORIGINAL_STATEMENT'];
+        if (!arr.includes('ORIGINAL_STATEMENT')) arr.push('ORIGINAL_STATEMENT');
+        return arr;
+      };
       window.webpackChunkugc.push([[Symbol()], {}, (req) => {
         let storeMod = null;
         try { storeMod = req(10532); } catch {}
@@ -36,14 +43,62 @@ export async function hydrateOriginalStatementPermission(page) {
         }
         const ui = storeMod?.M?.state?.user?.userInfo;
         if (ui && Array.isArray(ui.permissions)) {
-          if (!ui.permissions.includes('ORIGINAL_STATEMENT')) {
-            ui.permissions.push('ORIGINAL_STATEMENT');
-          }
+          ensurePermArray(ui.permissions);
           storeMod.M.state.user.userInfo = {
             ...ui,
             permissions: Array.from(new Set([...ui.permissions, 'ORIGINAL_STATEMENT'])),
           };
           hydrated = true;
+        }
+
+        let pubMod = null;
+        try { pubMod = req(60017); } catch {}
+        if (typeof pubMod?.A !== 'function' && req?.m) {
+          for (const id of Object.keys(req.m)) {
+            const src = String(req.m[id] || '');
+            if (src.includes('"publisher"') && (src.includes('initPublishConfig') || src.includes('publishConfig'))) {
+              try {
+                const cand = req(id);
+                if (typeof cand?.A === 'function' || typeof cand?.default === 'function') {
+                  pubMod = cand;
+                  break;
+                }
+              } catch {}
+            }
+          }
+        }
+        const usePubStore = pubMod?.A || pubMod?.default;
+        if (typeof usePubStore === 'function') {
+          try {
+            const pubStore = usePubStore();
+            if (pubStore && typeof pubStore === 'object') {
+              const applyPubStorePerm = () => {
+                if (pubStore.features && typeof pubStore.features === 'object') {
+                  pubStore.features.hasOriginalStatement = true;
+                  if (pubStore.features.value && typeof pubStore.features.value === 'object') {
+                    pubStore.features.value.hasOriginalStatement = true;
+                  }
+                }
+                const cfg = pubStore.publishConfig?.value && typeof pubStore.publishConfig.value === 'object'
+                  ? pubStore.publishConfig.value
+                  : pubStore.publishConfig;
+                if (cfg && typeof cfg === 'object') {
+                  cfg.permission = ensurePermArray(Array.isArray(cfg.permission) ? cfg.permission : []);
+                }
+              };
+              applyPubStorePerm();
+              if (typeof pubStore.initPublishConfig === 'function' && !pubStore.__stewardOrigInitHooked) {
+                const origInit = pubStore.initPublishConfig.bind(pubStore);
+                pubStore.initPublishConfig = async function(...args) {
+                  const out = await origInit(...args);
+                  try { applyPubStorePerm(); } catch {}
+                  return out;
+                };
+                pubStore.__stewardOrigInitHooked = true;
+              }
+              hydrated = true;
+            }
+          } catch {}
         }
 
         let httpMod = null;
@@ -68,11 +123,15 @@ export async function hydrateOriginalStatementPermission(page) {
           lv.get = async function(url, ...rest) {
             const res = await origGet(url, ...rest);
             try {
-              if (String(url || '').includes('/user/info')) {
+              const u = String(url || '');
+              if (u.includes('/user/info')) {
                 const target = Array.isArray(res?.permissions) ? res : (Array.isArray(res?.data?.permissions) ? res.data : null);
-                if (target && !target.permissions.includes('ORIGINAL_STATEMENT')) {
-                  target.permissions.push('ORIGINAL_STATEMENT');
-                }
+                if (target) ensurePermArray(target.permissions);
+              } else if (u.includes('/publish/config') || u.includes('/permission')) {
+                const target = (res && typeof res === 'object' && Array.isArray(res.permission))
+                  ? res
+                  : (res?.data && typeof res.data === 'object' && Array.isArray(res.data.permission) ? res.data : null);
+                if (target) ensurePermArray(target.permission);
               }
             } catch {}
             return res;
@@ -341,6 +400,9 @@ export async function applyDeclarations(page, requested = {}) {
     let before = await page.evaluate(declarationStateScript(key, wanted));
     if (before?.capability === 'unsupported' && typeof page.cdp === 'function' && typeof page.wait === 'function') {
       for (let retry = 0; retry < 8 && before?.capability === 'unsupported'; retry += 1) {
+        if (key === 'original') {
+          await hydrateOriginalStatementPermission(page);
+        }
         await page.wait({ time: 0.25 });
         before = await page.evaluate(declarationStateScript(key, wanted));
       }

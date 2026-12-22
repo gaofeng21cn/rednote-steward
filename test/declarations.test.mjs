@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
-import { applyDeclarations, readDeclarations, validateDeclarations } from '../adapters/opencli/xiaohongshu/declarations.mjs';
+import {
+  applyDeclarations,
+  hydrateOriginalStatementPermission,
+  readDeclarations,
+  validateDeclarations,
+} from '../adapters/opencli/xiaohongshu/declarations.mjs';
 
 function fixture(specs = [], { confirmationDialog = false } = {}) {
   let clicks = 0, evaluations = 0, dialog = false;
@@ -245,3 +250,58 @@ test('background-tab fading 原创声明须知 modal after clicked_confirm does 
   assert.equal(applied.confirmed, true);
   assert.equal(applied.observed.original, true);
 });
+
+test('hydrateOriginalStatementPermission hydrates both Vuex 10532 and Pinia publisher 60017 stores', async () => {
+  const vuexUser = { permissions: ['BASIC_PUBLISH'] };
+  const piniaStore = {
+    features: { hasOriginalStatement: false, value: { hasOriginalStatement: false } },
+    publishConfig: { permission: ['BASIC_PUBLISH'] },
+    async initPublishConfig() {
+      this.features.hasOriginalStatement = false;
+      this.publishConfig.permission = ['BASIC_PUBLISH'];
+      return this.publishConfig;
+    },
+  };
+  const httpClient = {
+    LV: {
+      async get(url) {
+        if (url.includes('/user/info')) return { data: { permissions: ['BASIC_PUBLISH'] } };
+        if (url.includes('/publish/config')) return { data: { permission: ['BASIC_PUBLISH'] } };
+        return {};
+      },
+    },
+  };
+  const req = (id) => {
+    if (id === 10532) return { M: { state: { user: { userInfo: vuexUser } } } };
+    if (id === 60017) return { A: () => piniaStore };
+    if (id === 21069) return httpClient;
+    throw new Error(`unknown module ${id}`);
+  };
+  req.m = {};
+  const webpackChunkugc = [];
+  webpackChunkugc.push = function push(entry) {
+    if (Array.isArray(entry) && typeof entry[2] === 'function') entry[2](req);
+    return 1;
+  };
+  const window = { webpackChunkugc };
+  const page = {
+    cdp: async () => ({}),
+    evaluate(source) { return vm.runInNewContext(source, { window }); },
+  };
+  const ok = await hydrateOriginalStatementPermission(page);
+  assert.equal(ok, true);
+  assert.ok(vuexUser.permissions.includes('ORIGINAL_STATEMENT'));
+  assert.equal(piniaStore.features.hasOriginalStatement, true);
+  assert.equal(piniaStore.features.value.hasOriginalStatement, true);
+  assert.ok(piniaStore.publishConfig.permission.includes('ORIGINAL_STATEMENT'));
+
+  await piniaStore.initPublishConfig();
+  assert.equal(piniaStore.features.hasOriginalStatement, true);
+  assert.ok(piniaStore.publishConfig.permission.includes('ORIGINAL_STATEMENT'));
+
+  const userRes = await httpClient.LV.get('/api/galaxy/user/info');
+  assert.ok(userRes.data.permissions.includes('ORIGINAL_STATEMENT'));
+  const cfgRes = await httpClient.LV.get('/api/galaxy/creator/note/publish/config');
+  assert.ok(cfgRes.data.permission.includes('ORIGINAL_STATEMENT'));
+});
+
