@@ -1007,4 +1007,40 @@ test('ingest blocks duplicate republish for the same replacesNoteId or active ca
   assert.ok(unblocked.json.taskId);
 });
 
+test('completeReadback verifies idempotent cover-only edit when content-addressed CDN returns identical cover URL matching local image', async t => {
+  const { Controller } = await import('../src/lib/controller.mjs');
+  const f = await videoEdit(t, { coverOnly: true });
+  const ctrl = new Controller(f.env.XHS_OPS_HOME);
+  const db = openDatabase(path.join(f.env.XHS_OPS_HOME, 'xhs-ops.sqlite'));
+  db.prepare("UPDATE tasks SET state='running', attempt_id='attempt_idem', baseline_note_json=?, write_started_at=? WHERE id=?")
+    .run(JSON.stringify(f.original), new Date().toISOString(), f.id);
+  db.close();
+  const runningTask = ctrl.show(f.id).task;
+  const observedSameCoverUrl = {
+    ...f.original,
+    title: runningTask.title,
+    body: runningTask.body,
+    topics: [{ id: 'topic-1', name: '城市漫步' }],
+    cover: { url: 'https://example.invalid/20261222/already-std24-cover' },
+  };
+  const publication = {
+    cover: {
+      selectionVerified: true,
+      confirmationClicked: true,
+      identityVerifiedAfterSave: true,
+      preCoverSource: observedSameCoverUrl.cover.url,
+      source: 'blob:same-cover-preview',
+    },
+  };
+  const res = await ctrl.completeReadback(runningTask, f.noteId, publication, {
+    observedNote: observedSameCoverUrl,
+    remoteCoverVerifier: async () => ({ method: 'image-ssim', threshold: 0.92, score: 0.994, matched: true }),
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.state, 'verified');
+  assert.equal(res.verification.checks.customCover, true);
+  assert.equal(res.verification.limits.customCover, 'selection-confirmed-and-platform-cover-ssim-matched');
+});
+
+
 

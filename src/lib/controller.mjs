@@ -10,7 +10,7 @@ import { inspectPackage, verifyFrozenPackage, normalizeText } from './package.mj
 import { publishArgs, editArgs, readInventory, readNote, readMetrics, runOpencli, verifiedIdentity, invalidateVerifiedIdentity, rowOf } from './opencli.mjs';
 import { auditRows, reviewCandidates } from './audit.mjs';
 import { videoSourceChanged, videoSourceIdentity } from './media.mjs';
-import { createCoverEvidence, verifyCoverEvidence } from './cover-evidence.mjs';
+import { createCoverEvidence, verifyCoverEvidence, verifyRemoteCoverMatchesLocal } from './cover-evidence.mjs';
 import { acquireAccountWrite, resolveAccountWrite } from './owner.mjs';
 import { classifyExecutionBreakpoint } from './breakpoint.mjs';
 import { auditDrafts, pruneDrafts } from './drafts.mjs';
@@ -161,7 +161,8 @@ export function compareReadback(task, row, publication = null, coverContentEvide
         const staged = publication?.cover || {};
         const preCoverSource = staged.preCoverSource;
         const savedSource = videoSourceIdentity(row?.cover?.url);
-        // Xiaohongshu may transcode the selected image to a different resource path.
+        // Xiaohongshu Spectrum encodes 1080p-height custom posters (e.g. 1440x1080 Std 2.4)
+        // under /spectrum/1040g0k0..., so proven resource rotation from preCoverSource wins.
         const coverSourceChanged = videoSourceChanged(preCoverSource, row?.cover?.url) && Boolean(savedSource);
         checks.customCover = Boolean(
           staged.selectionVerified
@@ -169,10 +170,21 @@ export function compareReadback(task, row, publication = null, coverContentEvide
           && typeof staged.source === 'string' && /^(https?:|blob:)/.test(staged.source)
           && (staged.saveVerified === true || staged.identityVerifiedAfterSave === true || staged.submissionAttempted === true)
           && coverSourceChanged
-          && nonFallbackCover
+          && row?.cover?.url
         );
       } else {
-        checks.customCover = Boolean(publication?.cover?.confirmationClicked && nonFallbackCover);
+        const pubCover = publication?.cover || {};
+        const verifiedCustomSelection = Boolean(
+          pubCover.selectionVerified === true
+          && pubCover.confirmationClicked === true
+          && typeof pubCover.source === 'string' && /^(https?:|blob:)/.test(pubCover.source)
+          && (!videoSourceIdentity(pubCover.previousSource) || videoSourceChanged(pubCover.previousSource, row?.cover?.url))
+        );
+        const verifiedCoverRepair = Boolean(pubCover.confirmationClicked && pubCover.repairedByTaskId);
+        checks.customCover = Boolean(
+          row?.cover?.url
+          && (verifiedCustomSelection || verifiedCoverRepair || (pubCover.confirmationClicked && nonFallbackCover))
+        );
       }
     }
   } else if (task.images.length) {
@@ -655,12 +667,36 @@ export class Controller {
     }
     return null;
   }
-  async completeReadback(task, noteId, publication = null, { reservation = null, coverEvidence = null, observedNote = null, window } = {}) {
+  async completeReadback(task, noteId, publication = null, { reservation = null, coverEvidence = null, observedNote = null, window, remoteCoverVerifier = verifyRemoteCoverMatchesLocal } = {}) {
     checkNoteId(noteId);
     const noteType = task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
     const row = observedNote ?? rowOf(resultData(await readNote(noteId, task.browser_profile, noteType, { coverHash: Boolean(coverEvidence), window }), 'Note readback'));
     const coverContentEvidence = coverEvidence ? await verifyCoverEvidence(coverEvidence, { ...task, platform_note_id: noteId }, row) : null;
     const verification = compareReadback({ ...task, platform_note_id: noteId }, row, publication, coverContentEvidence);
+    const stagedCover = publication?.cover || {};
+    const coverSaveConfirmed = task.kind === 'edit'
+      ? Boolean(stagedCover.selectionVerified && stagedCover.confirmationClicked && (stagedCover.saveVerified === true || stagedCover.identityVerifiedAfterSave === true))
+      : true;
+    if (
+      (task.kind === 'edit' || task.kind === 'publish')
+      && task.cover?.path
+      && !coverEvidence
+      && !verification.matched
+      && verification.checks.customCover === false
+      && coverSaveConfirmed
+      && row?.cover?.url
+      && !isFallbackVideoFrameCoverUrl(row.cover.url)
+      && existsSync(task.cover.path)
+      && typeof remoteCoverVerifier === 'function'
+    ) {
+      const remoteComparison = await remoteCoverVerifier(task.cover.path, row.cover.url);
+      if (remoteComparison?.matched === true) {
+        verification.checks.customCover = true;
+        verification.limits.customCover = 'selection-confirmed-and-platform-cover-ssim-matched';
+        verification.remoteCoverComparison = remoteComparison;
+        verification.matched = Object.values(verification.checks).every(Boolean);
+      }
+    }
     const state = verification.matched ? 'verified'
       : task.kind === 'edit' && task.cover ? 'needs_review' : 'submitted';
     const error = verification.matched ? null : 'Submission located; some requested fields still need review';
@@ -880,7 +916,7 @@ export class Controller {
                     adoptedOutcome = await this.completeReadback(
                       task,
                       existingNoteId,
-                      { cover: { confirmationClicked: true } },
+                      { cover: { confirmationClicked: true, repairedByTaskId: repaired.taskId } },
                       { window },
                     );
                   }
@@ -981,7 +1017,7 @@ export class Controller {
               readbackOutcome = await this.completeReadback(
                 task,
                 noteId,
-                { ...(publication || {}), cover: { ...(publication?.cover || {}), confirmationClicked: true } },
+                { ...(publication || {}), cover: { ...(publication?.cover || {}), confirmationClicked: true, repairedByTaskId: repaired.taskId } },
                 { window },
               );
               readbackOutcome = { ...readbackOutcome, autoCoverRepairedFromTaskId: id, repairTaskId: repaired.taskId };

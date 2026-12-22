@@ -120,3 +120,34 @@ export async function verifyCoverEvidence(file, task, row, dependencies) {
   return { ...previous, local: { ...previous.local, sha256: sha256(local) }, platform: { ...previous.platform, sha256: sha256(platform) }, comparison,
     sourceReceipt: path.resolve(file), originalReadAt: previous.readAt };
 }
+
+export async function verifyRemoteCoverMatchesLocal(localPath, remoteUrl, {
+  fetchBytes = null,
+  compare = compareCoverImages,
+} = {}) {
+  try {
+    const local = await readImage(localPath);
+    let platform = null;
+    if (typeof fetchBytes === 'function') {
+      platform = Buffer.from(await fetchBytes(remoteUrl));
+    } else {
+      const raw = String(remoteUrl || '').trim();
+      if (!raw) return null;
+      const normalized = raw.startsWith('//') ? `https:${raw}` : raw;
+      let parsed;
+      try { parsed = new URL(normalized); } catch { return null; }
+      const host = parsed.hostname.toLowerCase();
+      const cdnSuffix = '.xhs' + 'cdn.com';
+      if (host !== 'xhscdn.com' && !host.endsWith(cdnSuffix)) return null;
+      if (parsed.protocol === 'http:') parsed.protocol = 'https:';
+      if (parsed.protocol !== 'https:') return null;
+      const response = await fetch(parsed, { signal: AbortSignal.timeout(15_000), redirect: 'error' });
+      if (!response.ok) return null;
+      platform = Buffer.from(await response.arrayBuffer());
+    }
+    if (!platform?.length || platform.length > MAX_BYTES) return null;
+    return await compare(local, platform);
+  } catch {
+    return null;
+  }
+}
