@@ -100,16 +100,100 @@ function buildLocateAndMaybeDeleteScript(noteId, shouldClick) {
   `;
 }
 
+function buildApplySearchQueryScript(rawQuery) {
+  return `
+    ((query) => {
+      const q = String(query || '').trim();
+      if (!q) return { ok: true, applied: false, kind: 'empty_query' };
+      const isVisible = (el) => {
+        if (!el) return false;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const selectors = [
+        'input[placeholder*="搜索"]',
+        'input[placeholder*="关键词"]',
+        'input[placeholder*="笔记"]',
+        'input[placeholder*="标题"]',
+        'input[type="search"]',
+      ];
+      const candidates = Array.from(document.querySelectorAll(selectors.join(',')))
+        .filter((el) => isVisible(el) && !el.closest('.note-card, .note, .tiptap, .ProseMirror'));
+      const input = candidates[0] || null;
+      if (!input) {
+        return { ok: false, kind: 'no_search_input' };
+      }
+      input.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      if (setter) setter.call(input, q);
+      else input.value = q;
+      for (const type of ['input', 'change', 'compositionend']) {
+        input.dispatchEvent(new Event(type, { bubbles: true }));
+      }
+      for (const type of ['keydown', 'keypress', 'keyup']) {
+        input.dispatchEvent(new KeyboardEvent(type, {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+        }));
+      }
+      const wrapper = input.closest('.d-input, .reds-input, [class*="search"], form') || input.parentElement;
+      if (wrapper) {
+        const trigger = wrapper.querySelector(
+          '.d-input-suffix, [class*="search-icon"], [class*="icon-search"], button'
+        );
+        if (trigger && isVisible(trigger) && trigger !== input) {
+          try { trigger.click(); } catch {}
+        }
+      }
+      return {
+        ok: true,
+        applied: true,
+        placeholder: String(input.getAttribute('placeholder') || ''),
+        value: String(input.value || ''),
+      };
+    })(${JSON.stringify(rawQuery)})
+  `;
+}
+
 function buildIncrementalScrollScript() {
   return `(() => {
-    const scroller = Array.from(document.querySelectorAll('*')).find(
-      (element) =>
-        element.scrollHeight > element.clientHeight + 20 &&
-        ['auto', 'scroll'].includes(getComputedStyle(element).overflowY),
-    );
+    const isScrollableY = (el) => {
+      if (!el || el === document.body || el === document.documentElement) return false;
+      if (el.scrollHeight <= el.clientHeight + 20) return false;
+      const ov = getComputedStyle(el).overflowY;
+      return ov === 'auto' || ov === 'scroll' || ov === 'overlay';
+    };
+    const isSidebarLike = (el) => {
+      if (!el) return false;
+      const tag = String(el.tagName || '').toLowerCase();
+      if (tag === 'aside' || tag === 'nav') return true;
+      const cls = String(el.className || '').toLowerCase();
+      return /(?:sidebar|side-bar|sider|left-menu|nav-menu)/.test(cls);
+    };
+    let scroller = null;
+    const firstCard = document.querySelector('.note-card, .note');
+    let cur = firstCard ? firstCard.parentElement : null;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (isScrollableY(cur) && !isSidebarLike(cur)) {
+        scroller = cur;
+        break;
+      }
+      cur = cur.parentElement;
+    }
+    if (!scroller) {
+      const candidates = Array.from(document.querySelectorAll('*'))
+        .filter((el) => isScrollableY(el) && !isSidebarLike(el));
+      candidates.sort((a, b) => Number(b.scrollHeight || 0) - Number(a.scrollHeight || 0));
+      scroller = candidates[0] || null;
+    }
     if (!scroller) {
       const beforeY = Number(window.scrollY || 0);
-      window.scrollBy(0, 640);
+      window.scrollBy(0, 760);
       const afterY = Number(window.scrollY || 0);
       return {
         found: false,
@@ -120,7 +204,7 @@ function buildIncrementalScrollScript() {
       };
     }
     const before = Number(scroller.scrollTop || 0);
-    const step = Math.max(440, Math.floor(scroller.clientHeight * 0.8));
+    const step = Math.max(700, Math.floor(scroller.clientHeight * 0.95));
     scroller.scrollTop = Math.min(scroller.scrollHeight, before + step);
     const after = Number(scroller.scrollTop || 0);
     return {
@@ -212,6 +296,12 @@ cli({
       default: 120,
       help: 'Maximum incremental scroll steps across the virtual note manager list (1-500)',
     },
+    {
+      name: 'query',
+      type: 'str',
+      default: '',
+      help: 'Optional title/keyword filter applied in note-manager search box before matching exact 24-hex note-id',
+    },
   ],
   columns: ['status', 'note_id', 'title', 'date', 'message'],
   func: withOwnedTabCleanup(async (page, kwargs) => {
@@ -219,6 +309,7 @@ cli({
       const noteId = normalizeNoteId(kwargs['note-id']);
       const execute = kwargs.execute === true || kwargs.execute === 'true';
       const maxScrolls = Math.max(1, Math.min(500, Number(kwargs['max-scrolls'] ?? 120) || 120));
+      const query = String(kwargs.query ?? '').trim();
 
       await page.goto(NOTE_MANAGER_URL);
       await ensureLockFreePage(page, { force: true });
@@ -245,6 +336,17 @@ cli({
       })()`);
       await ensureLockFreePage(page, { force: true });
       await page.wait({ time: 1.8 });
+
+      if (query) {
+        const searchRes = unwrapEvaluateResult(await page.evaluate(buildApplySearchQueryScript(query)));
+        if (!searchRes?.ok) {
+          throw new CommandExecutionError(
+            `xiaohongshu/delete-note: failed to apply search query (${searchRes?.kind ?? 'unknown'})`,
+          );
+        }
+        await pumpCompositorFrame(page);
+        await page.wait({ time: 2.2 });
+      }
 
       let located = null;
       let stagnantRounds = 0;
@@ -346,6 +448,8 @@ cli({
 
 export const __test__ = {
   normalizeNoteId,
+  buildApplySearchQueryScript,
+  buildIncrementalScrollScript,
   buildLocateAndMaybeDeleteScript,
   buildVerifyGoneScript,
 };

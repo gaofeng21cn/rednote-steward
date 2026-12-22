@@ -10,6 +10,7 @@ import { sameTopics, replaceImages, replaceVideo, readEditor, openEditor, submit
 import { videoSourceChanged } from '../src/lib/media.mjs';
 import { PROGRESS_PREFIX } from '../src/lib/progress.mjs';
 import { assertCreatorLocation } from '../adapters/opencli/xiaohongshu/page-check.mjs';
+import { __test__ as deleteNoteTest } from '../adapters/opencli/xiaohongshu/delete-note.js';
 import { getRegistry } from '@jackwener/opencli/registry';
 import '../adapters/opencli/xiaohongshu/inventory.js';
 import '../adapters/opencli/xiaohongshu/edit-note.js';
@@ -1417,5 +1418,62 @@ test('replaceVideo invokes onUploadStarted immediately after attachment so copy/
   });
   assert.deepEqual(order, ['video_attached', 'copy_filled_during_upload']);
   assert.equal(evidence.prepared.src, 'blob:prepared-video');
+});
+
+test('delete-note search filter applies keyword query and scroll helper prefers .note-card ancestor over sidebar', () => {
+  const dispatched = [];
+  let clickedTrigger = false;
+  let storedValue = '';
+  class MockInput {
+    constructor() { this.value = ''; }
+    focus() { dispatched.push('focus'); }
+    getAttribute(name) { return name === 'placeholder' ? '搜索已发布笔记' : ''; }
+    getBoundingClientRect() { return { width: 220, height: 32 }; }
+    closest(sel) {
+      if (sel.includes('.note-card')) return null;
+      return {
+        querySelector: () => ({
+          getBoundingClientRect: () => ({ width: 24, height: 24 }),
+          click: () => { clickedTrigger = true; },
+        }),
+      };
+    }
+    dispatchEvent(ev) { dispatched.push(ev.type); }
+  }
+  const input = new MockInput();
+  Object.defineProperty(MockInput.prototype, 'value', {
+    get() { return storedValue; },
+    set(v) { storedValue = v; },
+    configurable: true,
+  });
+  const searchRes = evaluate(deleteNoteTest.buildApplySearchQueryScript('药箱里放什么'), {
+    document: { querySelectorAll: () => [input] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLInputElement: MockInput,
+    Event: class { constructor(type) { this.type = type; } },
+    KeyboardEvent: class { constructor(type) { this.type = type; } },
+  });
+  assert.equal(searchRes.ok, true);
+  assert.equal(searchRes.applied, true);
+  assert.equal(storedValue, '药箱里放什么');
+  assert.ok(dispatched.includes('input') && dispatched.includes('keydown'));
+  assert.equal(clickedTrigger, true);
+
+  const sidebar = { tagName: 'DIV', className: 'sidebar-nav', scrollHeight: 1500, clientHeight: 500, scrollTop: 0, parentElement: null };
+  const listScroller = { tagName: 'DIV', className: 'note-list-container', scrollHeight: 4000, clientHeight: 600, scrollTop: 0, parentElement: null };
+  const card = { parentElement: listScroller };
+  const scrollRes = evaluate(deleteNoteTest.buildIncrementalScrollScript(), {
+    document: {
+      body: {},
+      documentElement: { scrollHeight: 4000 },
+      querySelector: sel => sel.includes('.note-card') ? card : null,
+      querySelectorAll: () => [sidebar, listScroller],
+    },
+    getComputedStyle: () => ({ overflowY: 'auto' }),
+    window: { scrollY: 0, scrollBy: () => {} },
+  });
+  assert.equal(scrollRes.found, true);
+  assert.equal(sidebar.scrollTop, 0, 'Sidebar must not be scrolled');
+  assert.ok(listScroller.scrollTop > 0, 'Note list ancestor must be scrolled');
 });
 
