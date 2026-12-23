@@ -393,6 +393,54 @@ test('lookupMetricsForEditCap reads stateDir metrics snapshot rows and fails clo
   }
 });
 
+test('note_delete_pending_review classifies cleanly and applies progressive 5m->10m->20m short backoff', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-rev-backoff-'));
+  try {
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+    const baseMs = Date.parse('2026-12-23T06:50:00.000Z');
+    const err1 = new Error('note_in_review_retry_later: Note 6af900d60000000025013038 is in 审核中 tab');
+    err1.code = 'note_in_review_retry_later';
+    const out1 = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: 'dr-mie:lupus:03',
+      actionName: 'swap_video',
+      error: err1,
+      nowMs: baseMs,
+    });
+    assert.equal(out1.classification.category, 'note_delete_pending_review');
+    assert.equal(out1.accountAction, 'defer_delete_until_review_clears');
+    assert.equal(out1.backoffMinutes, 5);
+    assert.equal(out1.episodeQuarantined, false);
+    assert.equal(Date.parse(out1.cooldownUntil) - baseMs, 5 * 60 * 1000);
+
+    const err2 = new Error('note_delete_pending_review auto-delete unconfirmed: exit=66 status=unknown');
+    err2.code = 'note_delete_pending_review';
+    const out2 = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: 'dr-mie:lupus:03',
+      actionName: 'swap_video',
+      error: err2,
+      nowMs: baseMs + 6 * 60 * 1000,
+    });
+    assert.equal(out2.classification.category, 'note_delete_pending_review');
+    assert.equal(out2.backoffMinutes, 10);
+    assert.equal(Date.parse(out2.cooldownUntil) - (baseMs + 6 * 60 * 1000), 10 * 60 * 1000);
+
+    const err3 = new Error('note_delete_pending_review auto-delete unconfirmed: exit=66 status=unknown');
+    err3.code = 'note_delete_pending_review';
+    const out3 = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: 'dr-mie:lupus:03',
+      actionName: 'swap_video',
+      error: err3,
+      nowMs: baseMs + 20 * 60 * 1000,
+    });
+    assert.equal(out3.backoffMinutes, 20);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test('TransactionalOutbox.flushPending serializes concurrent flushes and survives errors without poisoning queue', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-sf-'));
   try {
