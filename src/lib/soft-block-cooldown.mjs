@@ -38,6 +38,43 @@ export function nextDayCst0005Iso(nowMs = Date.now()) {
   return new Date(nextMidnightCstUtcMs).toISOString();
 }
 
+export function summarizePublishError(errorOrMessage, maxLen = 360) {
+  const raw = String(errorOrMessage?.message ?? errorOrMessage ?? '').trim();
+  const limit = Math.max(24, Number(maxLen) || 360);
+  if (!raw) return '';
+
+  const lines = raw.split(/\r?\n/);
+  // Prefer OpenCLI YAML `message:` block when present so leading upload telemetry JSON never hides the real error.
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^\s*message:\s*(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    const head = m[1].trim();
+    if (head === '>-' || head === '|' || head === '>' || head === '|-') {
+      const parts = [];
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const nextLine = lines[j];
+        if (!nextLine.trim()) continue;
+        if (!/^\s{2,}/.test(nextLine)) break;
+        if (/^\s*(?:exitCode|trace|help|code):/.test(nextLine)) break;
+        parts.push(nextLine.trim());
+      }
+      if (parts.length) {
+        const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
+        return joined.length <= limit ? joined : `${joined.slice(0, limit - 3)}...`;
+      }
+    } else if (head) {
+      const cleaned = head.replace(/^['"]|['"]$/g, '').trim();
+      if (cleaned) return cleaned.length <= limit ? cleaned : `${cleaned.slice(0, limit - 3)}...`;
+    }
+  }
+
+  const meaningful = lines
+    .map((line) => line.trim())
+    .filter((line) => line && !/^(?:Replacement media:|Publication media:|Cover stage:|#\s*AutoFix:|#\s*opencli\b|ok:\s*false$|error:$|exitCode:\s*\d+$)/i.test(line));
+  const candidate = meaningful.length ? meaningful.join(' | ') : raw.replace(/\s+/g, ' ');
+  return candidate.length <= limit ? candidate : `...${candidate.slice(-(limit - 3))}`;
+}
+
 export function classifyPublishFailure(errorOrMessage) {
   const raw = String(errorOrMessage?.message ?? errorOrMessage ?? '').trim();
   const low = raw.toLowerCase();
@@ -391,7 +428,7 @@ export class AccountSoftBlockStateMachine {
       }
       const nextEpoch = existing ? Number(existing.epoch) + 1 : 1;
       const digest = String(inputDigest || 'digest-default');
-      const errText = String(reason || 'quarantined').slice(0, 360);
+      const errText = summarizePublishError(reason || 'quarantined', 360);
       db.prepare(`
         INSERT INTO episode_guard_states (
           episode_key, account_id, state, epoch, fail_count, quarantined_digest, cooldown_until, last_error, updated_at
@@ -430,7 +467,7 @@ export class AccountSoftBlockStateMachine {
     }
 
     const cls = classifyPublishFailure(error);
-    const errText = String(error?.message ?? error ?? '').slice(0, 360);
+    const errText = summarizePublishError(error, 360);
 
     if (cls.kind === 'soft_block') {
       return this._withImmediateTx((db) => {

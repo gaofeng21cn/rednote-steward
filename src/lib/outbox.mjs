@@ -583,6 +583,7 @@ export class TransactionalOutbox {
   constructor({ dbPath = null, client = null } = {}) {
     this.dbPath = resolveOutboxDbPath(dbPath);
     this.client = client || new StateHubHttpClient();
+    this._flushQueue = Promise.resolve();
     const db = openOutboxDb(this.dbPath);
     db.close();
   }
@@ -634,7 +635,14 @@ export class TransactionalOutbox {
     return idem;
   }
 
-  async flushPending({ limit = 32, ignoreRetrySchedule = false, nowMs = Date.now() } = {}) {
+  async flushPending(opts = {}) {
+    const run = () => this._flushPendingSerial(opts);
+    const next = this._flushQueue.then(run, run);
+    this._flushQueue = next.catch(() => {});
+    return next;
+  }
+
+  async _flushPendingSerial({ limit = 32, ignoreRetrySchedule = false, nowMs = Date.now() } = {}) {
     const nowIso = utcNowIso(nowMs);
     const rdb = openOutboxDb(this.dbPath);
     let rows = [];

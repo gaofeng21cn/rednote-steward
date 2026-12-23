@@ -481,15 +481,29 @@ async function focusBodyEnd(page) {
 
 async function discardTopicQuery(page, paragraphCount, topic) {
   await page.pressKey('Escape');
-  const selected = await page.evaluate(
-    `((selector, paragraphCount, topic) => {
-      const editor = Array.from(document.querySelectorAll(selector))
-        .find((element) => element.offsetParent !== null);
-      if (!editor) return 'unknown';
-      const paragraphs = editor.querySelectorAll(':scope > p');
-      if (paragraphs.length === paragraphCount) return 'empty';
+  const scriptFor = (allowDomFallback) => `((selector, paragraphCount, topic, allowDomFallback) => {
+    const editor = Array.from(document.querySelectorAll(selector))
+      .find((element) => element.offsetParent !== null);
+    if (!editor) return 'unknown';
+    const paragraphs = editor.querySelectorAll(':scope > p');
+    const dispatchDeleteInput = () => {
+      if (typeof editor.dispatchEvent === 'function' && typeof InputEvent === 'function') {
+        try {
+          editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+        } catch {}
+      }
+    };
+    const tryExecDelete = () => {
+      if (typeof document.execCommand !== 'function') return false;
+      try {
+        return Boolean(document.execCommand('delete', false, null));
+      } catch {
+        return false;
+      }
+    };
+    if (paragraphs.length === paragraphCount + 1) {
       const paragraph = paragraphs[paragraphCount];
-      if (paragraphs.length !== paragraphCount + 1 || paragraph !== editor.lastElementChild) return 'unknown';
+      if (paragraph !== editor.lastElementChild) return 'unknown';
       const text = (paragraph.textContent || '').replace(/^#/, '').trim();
       if (paragraph.querySelector('a.tiptap-topic') || (text && text !== topic)) return 'unknown';
       if (!paragraph.textContent) return 'empty';
@@ -500,11 +514,106 @@ async function discardTopicQuery(page, paragraphCount, topic) {
       range.selectNodeContents(paragraph);
       selection.removeAllRanges();
       selection.addRange(range);
+      if (tryExecDelete()) {
+        const remaining = (paragraph.textContent || '').trim();
+        if (paragraph.isConnected === false || !remaining) return 'empty';
+      }
+      if (allowDomFallback) {
+        paragraph.textContent = '';
+        dispatchDeleteInput();
+        return 'empty';
+      }
       return 'selected';
-    })(${JSON.stringify(BODY_SELECTOR)}, ${paragraphCount}, ${JSON.stringify(topic)})`,
-  );
-  if (selected === 'selected') await page.pressKey('Backspace');
-  else if (selected !== 'empty') throw new CommandExecutionError('Could not isolate the temporary topic query');
+    }
+    if (paragraphs.length === paragraphCount) {
+      const lastP = paragraphCount > 0 ? paragraphs[paragraphCount - 1] : null;
+      if (!lastP) return 'empty';
+      const escapeRe = (s) => String(s || '').replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+      const topicSuffixRe = topic ? new RegExp('#\\\\s*' + escapeRe(topic) + '\\\\s*$') : null;
+      const hashSuffixRe = /#\\s*$/;
+      const matchSuffix = (str) => {
+        if (topicSuffixRe) {
+          const m = topicSuffixRe.exec(str);
+          if (m) return m.index;
+        }
+        const h = hashSuffixRe.exec(str);
+        return h ? h.index : -1;
+      };
+      const children = lastP.childNodes ? Array.from(lastP.childNodes) : null;
+      if (!children) {
+        if (lastP.querySelector?.('a.tiptap-topic')) return 'empty';
+        const full = String(lastP.textContent || '');
+        const idx = matchSuffix(full);
+        if (idx < 0) return 'empty';
+        if (allowDomFallback) {
+          lastP.textContent = full.slice(0, idx);
+          dispatchDeleteInput();
+          return 'empty';
+        }
+        editor.focus();
+        const selection = window.getSelection();
+        if (!selection) return 'unknown';
+        const range = document.createRange();
+        range.selectNodeContents(lastP);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return 'selected';
+      }
+      let tailNode = null;
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        const node = children[i];
+        if (!node) continue;
+        if (node.nodeType === 1 && String(node.tagName || '').toUpperCase() === 'BR') continue;
+        if (node.nodeType === 3 && !String(node.nodeValue ?? '')) continue;
+        tailNode = node;
+        break;
+      }
+      if (!tailNode || tailNode.nodeType !== 3) return 'empty';
+      const textVal = String(tailNode.nodeValue ?? '');
+      const matchStart = matchSuffix(textVal);
+      if (matchStart < 0) return 'empty';
+      editor.focus();
+      const selection = window.getSelection();
+      if (!selection) return 'unknown';
+      const range = document.createRange();
+      if (typeof range.setStart === 'function' && typeof range.setEnd === 'function') {
+        range.setStart(tailNode, matchStart);
+        range.setEnd(tailNode, textVal.length);
+      } else {
+        range.selectNodeContents(tailNode);
+      }
+      selection.removeAllRanges();
+      selection.addRange(range);
+      if (tryExecDelete()) {
+        if (tailNode.isConnected === false || String(tailNode.nodeValue ?? '').length <= matchStart) return 'empty';
+      }
+      if (allowDomFallback) {
+        if (typeof tailNode.deleteData === 'function') {
+          tailNode.deleteData(matchStart, textVal.length - matchStart);
+        } else {
+          tailNode.nodeValue = textVal.slice(0, matchStart);
+        }
+        dispatchDeleteInput();
+        return 'empty';
+      }
+      return 'selected';
+    }
+    return 'unknown';
+  })(${JSON.stringify(BODY_SELECTOR)}, ${paragraphCount}, ${JSON.stringify(topic)}, ${JSON.stringify(allowDomFallback)})`;
+
+  let lastState = 'unknown';
+  for (let pass = 0; pass < 2; pass += 1) {
+    lastState = await page.evaluate(scriptFor(pass === 1));
+    if (lastState === 'empty') return;
+    if (lastState === 'selected') {
+      await page.pressKey('Backspace');
+      continue;
+    }
+    break;
+  }
+  if (lastState !== 'empty') {
+    throw new CommandExecutionError('Could not isolate the temporary topic query');
+  }
 }
 
 async function addTopic(page, topic, { allowFallback = false, selectedNames = null } = {}) {
