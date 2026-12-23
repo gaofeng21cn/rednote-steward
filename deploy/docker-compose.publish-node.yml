@@ -1,0 +1,25 @@
+services:
+  rednote-steward-node:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: rednote-steward-node
+    restart: unless-stopped
+    shm_size: "2gb"
+    ports:
+      - "127.0.0.1:${NOVNC_PORT:-6080}:6080"
+    environment:
+      NOVNC_PORT: "6080"
+      NOVNC_PASSWORD: "${NOVNC_PASSWORD:-}"
+      REDNOTE_NODE_MODE: "${REDNOTE_NODE_MODE:-idle}"
+      XHS_OPS_AUTO_LAUNCH_SLOTS: "${XHS_OPS_AUTO_LAUNCH_SLOTS:-}"
+      XHS_OPS_STATE_ROOT: /var/lib/rednote-steward
+      XHS_OPS_CHROME_PROFILES_ROOT: /var/lib/rednote-steward/chrome-profiles
+      XHS_OPS_CHROME_NO_SANDBOX: "1"
+      OPL_STATE_API_URL: "${OPL_STATE_API_URL:-}"
+      OPL_STATE_BEARER_TOKEN: "${OPL_STATE_BEARER_TOKEN:-}"
+    volumes:
+      - rednote-steward-state:/var/lib/rednote-steward
+
+volumes:
+  rednote-steward-state:
