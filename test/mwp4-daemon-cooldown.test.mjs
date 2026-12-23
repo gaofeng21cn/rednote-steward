@@ -15,7 +15,7 @@ import {
 import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError } from '../src/lib/flock.mjs';
 import { AccountSoftBlockStateMachine, classifyPublishFailure } from '../src/lib/soft-block-cooldown.mjs';
 import { LocalQueueTaskProvider, TransactionalOutbox } from '../src/lib/outbox.mjs';
-import { resolveWarmupStagePolicy } from '../src/lib/daemon.mjs';
+import { lookupMetricsForEditCap, resolveWarmupStagePolicy } from '../src/lib/daemon.mjs';
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(new URL('../src/cli.mjs', import.meta.url).pathname);
@@ -293,4 +293,82 @@ test('classifyPublishFailure routes inventory DOM load errors to selector_drift 
   assert.equal(res2.kind, 'selector_drift');
   assert.equal(res2.selectorKey, 'creator_note_manager_inventory');
   assert.equal(res2.quarantineEpisode, false);
+});
+
+test('deleted_on_platform allows only republish_deleted and promotes solely with allowRepublishPromotion', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-repub-'));
+  try {
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+    const key = 'dr-mie:s01:ep04';
+    guard.sealEpisodeTerminal(key, 'dr-mie', 'deleted_on_platform');
+
+    // Non-republish actions stay blocked
+    assert.equal(guard.getEpisodeState(key, 'dr-mie').eligible, false);
+    assert.equal(guard.getEpisodeState(key, 'dr-mie', { actionKind: 'swap_video' }).eligible, false);
+    assert.equal(guard.getEpisodeState(key, 'dr-mie', { actionKind: 'publish_new' }).eligible, false);
+    // Explicit republish_deleted is allowed through
+    assert.equal(guard.getEpisodeState(key, 'dr-mie', { actionKind: 'republish_deleted' }).eligible, true);
+
+    // Without allowRepublishPromotion, deleted_on_platform stays immutable
+    const blocked = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: key,
+      actionName: 'swap_video',
+      error: null,
+    });
+    assert.equal(blocked.unchanged, true);
+    assert.equal(guard.getEpisodeState(key, 'dr-mie').state, 'deleted_on_platform');
+
+    // With allowRepublishPromotion, promotes cleanly to published_verified and locks permanently
+    const promoted = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: key,
+      actionName: 'republish_deleted',
+      allowRepublishPromotion: true,
+      error: null,
+    });
+    assert.equal(promoted.promotedFromDeleted, true);
+    assert.equal(promoted.state, 'published_verified');
+    assert.equal(guard.getEpisodeState(key, 'dr-mie', { actionKind: 'republish_deleted' }).eligible, false);
+    const lateErr = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: key,
+      actionName: 'republish_deleted',
+      error: new Error('late_post_terminal_error'),
+    });
+    assert.equal(lateErr.rejectedPostTerminal, true);
+    assert.equal(guard.getEpisodeState(key, 'dr-mie').state, 'published_verified');
+
+    // quarantineEpisode preserves terminal states and isolates live high-engagement 100024 notes
+    const termQ = guard.quarantineEpisode(key, 'dr-mie', { inputDigest: 'd1', reason: 'note_edit_cap_100024_preserve_high_engagement' });
+    assert.equal(termQ.rejectedPostTerminal, true);
+    const liveKey = 'dr-mie:s02:ep01';
+    const liveQ = guard.quarantineEpisode(liveKey, 'dr-mie', { inputDigest: 'd1', reason: 'note_edit_cap_100024_preserve_high_engagement' });
+    assert.equal(liveQ.quarantined, true);
+    assert.equal(guard.getEpisodeState(liveKey, 'dr-mie', { inputDigest: 'd1' }).eligible, false);
+    assert.equal(guard.getEpisodeState(liveKey, 'dr-mie', { inputDigest: 'd2' }).eligible, true);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('lookupMetricsForEditCap reads stateDir metrics snapshot rows and fails closed when missing', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-met-'));
+  try {
+    const metricsDir = path.join(tmp, 'ledgers', 'dr-mie', 'metrics');
+    await fs.mkdir(metricsDir, { recursive: true });
+    await fs.writeFile(path.join(metricsDir, 'xhs_metrics_snapshot.json'), JSON.stringify({
+      rows: [
+        { note_id: 'a'.repeat(24), views: 120, likes: 4, collects: 1, comments: 0 },
+        { note_id: 'b'.repeat(24), views: 980, likes: 45, collects: 32, comments: 3 },
+      ],
+    }));
+    const low = await lookupMetricsForEditCap({ stateDir: tmp, accountId: 'dr-mie', noteId: 'a'.repeat(24) });
+    assert.deepEqual(low, { views: 120, likes: 4, collects: 1, comments: 0 });
+    const high = await lookupMetricsForEditCap({ stateDir: tmp, accountId: 'dr-mie', noteId: 'b'.repeat(24) });
+    assert.deepEqual(high, { views: 980, likes: 45, collects: 32, comments: 3 });
+    assert.equal(await lookupMetricsForEditCap({ stateDir: tmp, accountId: 'dr-mie', noteId: 'c'.repeat(24) }), null);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
 });

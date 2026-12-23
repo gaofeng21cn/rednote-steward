@@ -270,7 +270,7 @@ export class AccountSoftBlockStateMachine {
     });
   }
 
-  getEpisodeState(episodeKey, accountId = 'default', { inputDigest = null, nowMs = Date.now() } = {}) {
+  getEpisodeState(episodeKey, accountId = 'default', { inputDigest = null, actionKind = null, nowMs = Date.now() } = {}) {
     const nowIso = new Date(nowMs).toISOString();
     return this._withImmediateTx((db) => {
       let row = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
@@ -285,8 +285,10 @@ export class AccountSoftBlockStateMachine {
           eligible: true,
         };
       }
-      // Terminal monotonicity (SM-R1): published_verified & deleted_on_platform never roll back
+      // Terminal monotonicity (SM-R1): published_verified is permanent; deleted_on_platform
+      // allows ONLY explicit republish_deleted leases to proceed without self-locking.
       if (row.state === 'published_verified' || row.state === 'deleted_on_platform') {
+        const allowRepublish = row.state === 'deleted_on_platform' && actionKind === 'republish_deleted';
         return {
           episodeKey: row.episode_key,
           accountId: row.account_id,
@@ -294,7 +296,7 @@ export class AccountSoftBlockStateMachine {
           epoch: Number(row.epoch),
           failCount: Number(row.fail_count),
           quarantinedDigest: row.quarantined_digest,
-          eligible: false,
+          eligible: allowRepublish,
         };
       }
       // Auto-unquarantine when input_digest changes (Guardrail #3 parity)
@@ -328,14 +330,25 @@ export class AccountSoftBlockStateMachine {
     });
   }
 
-  sealEpisodeTerminal(episodeKey, accountId, terminalState = 'published_verified', { expectedEpoch = null, nowMs = Date.now() } = {}) {
+  sealEpisodeTerminal(
+    episodeKey,
+    accountId,
+    terminalState = 'published_verified',
+    { expectedEpoch = null, allowRepublishPromotion = false, nowMs = Date.now() } = {},
+  ) {
     if (!['published_verified', 'deleted_on_platform'].includes(terminalState)) {
       throw new Error(`Invalid terminal state: ${terminalState}`);
     }
     const nowIso = new Date(nowMs).toISOString();
     return this._withImmediateTx((db) => {
       const existing = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
-      if (existing && (existing.state === 'published_verified' || existing.state === 'deleted_on_platform')) {
+      const canPromoteDeleted = Boolean(
+        existing
+        && existing.state === 'deleted_on_platform'
+        && terminalState === 'published_verified'
+        && allowRepublishPromotion,
+      );
+      if (existing && (existing.state === 'published_verified' || existing.state === 'deleted_on_platform') && !canPromoteDeleted) {
         return { sealed: true, unchanged: true, state: existing.state, epoch: Number(existing.epoch) };
       }
       if (existing && expectedEpoch != null && Number(existing.epoch) !== Number(expectedEpoch)) {
@@ -348,10 +361,38 @@ export class AccountSoftBlockStateMachine {
         ON CONFLICT(episode_key) DO UPDATE SET
           state = excluded.state,
           epoch = excluded.epoch,
+          fail_count = 0,
+          quarantined_digest = NULL,
           cooldown_until = NULL,
           updated_at = excluded.updated_at
       `).run(String(episodeKey), String(accountId), terminalState, nextEpoch, nowIso);
-      return { sealed: true, state: terminalState, epoch: nextEpoch };
+      return { sealed: true, promotedFromDeleted: canPromoteDeleted, state: terminalState, epoch: nextEpoch };
+    });
+  }
+
+  quarantineEpisode(episodeKey, accountId, { inputDigest = 'digest-default', reason = 'quarantined', nowMs = Date.now() } = {}) {
+    const nowIso = new Date(nowMs).toISOString();
+    return this._withImmediateTx((db) => {
+      const existing = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
+      if (existing && (existing.state === 'published_verified' || existing.state === 'deleted_on_platform')) {
+        return { quarantined: false, rejectedPostTerminal: true, state: existing.state, epoch: Number(existing.epoch) };
+      }
+      const nextEpoch = existing ? Number(existing.epoch) + 1 : 1;
+      const digest = String(inputDigest || 'digest-default');
+      const errText = String(reason || 'quarantined').slice(0, 360);
+      db.prepare(`
+        INSERT INTO episode_guard_states (
+          episode_key, account_id, state, epoch, fail_count, quarantined_digest, cooldown_until, last_error, updated_at
+        ) VALUES (?, ?, 'quarantined', ?, 0, ?, NULL, ?, ?)
+        ON CONFLICT(episode_key) DO UPDATE SET
+          state = 'quarantined',
+          epoch = excluded.epoch,
+          quarantined_digest = excluded.quarantined_digest,
+          cooldown_until = NULL,
+          last_error = excluded.last_error,
+          updated_at = excluded.updated_at
+      `).run(String(episodeKey), String(accountId), nextEpoch, digest, errText, nowIso);
+      return { quarantined: true, state: 'quarantined', epoch: nextEpoch, quarantinedDigest: digest };
     });
   }
 
@@ -362,12 +403,14 @@ export class AccountSoftBlockStateMachine {
     actionName = 'publish',
     error = null,
     expectedEpisodeEpoch = null,
+    allowRepublishPromotion = false,
     nowMs = Date.now(),
   }) {
     const nowIso = new Date(nowMs).toISOString();
     if (!error) {
       const sealed = this.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
         expectedEpoch: expectedEpisodeEpoch,
+        allowRepublishPromotion,
         nowMs,
       });
       this.resetSelectorBreaker(actionName, { nowMs });
