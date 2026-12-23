@@ -80,7 +80,7 @@ async function loadUpgradedNoteSet(accountId, stateDir) {
     const nid = String(r?.note_id || '').trim().toLowerCase();
     if (!nid) continue;
     const pubAt = String(r.published_at || r.created_at || '');
-    if (r.upgraded_at || r.remastered_at || r.live_edition || pubAt.startsWith('2026-12-2') || accountId === 'traveling-anthropologist') {
+    if (r.upgraded_at || r.remastered_at || r.live_edition || pubAt.startsWith('2026-12-2')) {
       ready.add(nid);
     }
   }
@@ -152,7 +152,7 @@ export async function runOriginalBackfill(controller, options = {}) {
   const boundAccounts = listAccounts();
   const rawAccounts = options.accounts
     ? (Array.isArray(options.accounts) ? options.accounts : String(options.accounts).split(','))
-    : (boundAccounts.length ? boundAccounts.map((a) => a.alias) : ['dr-mie', 'traveling-anthropologist', 'clinician-pro']);
+    : boundAccounts.map((a) => a.alias);
 
   const targets = [];
   const MAX_SEEN_ALIASES = 64;

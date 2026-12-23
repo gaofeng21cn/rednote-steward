@@ -53,6 +53,11 @@ const HUM_SANITIZE_RULES = (RAW_PACK.humanities_sanitize_rules || []).map((r) =>
   r.replacement,
 ]);
 
+function resolveBrandTemplate(str, brandName) {
+  const resolved = String(brandName || process.env.OPL_BRAND_NAME || '科普').trim() || '科普';
+  return String(str ?? '').replaceAll('{{BRAND_NAME}}', resolved);
+}
+
 const SRT_TIMING_LINE_RE = /^(?:\d+|WEBVTT\b.*|\d{1,2}:\d{2}:\d{2}[,.]\d{2,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{2,3}.*)$/i;
 const PROTO_RE_PART = ['ht', 'tps?:\\/\\/'].join('');
 const RAW_MD_LINK_CLEAN_RE = new RegExp(`\\[([^\\]\\n]{1,80})\\]\\((?:${PROTO_RE_PART}|\\/)[^)\\s]+\\)`, 'g');
@@ -89,11 +94,11 @@ export function healMidWordBrokenCommas(text) {
   return String(text).replace(BROKEN_COMMA_RE, (m) => BROKEN_COMMA_MAP[m] ?? m);
 }
 
-export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint = '' } = {}) {
+export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint = '', brandName = '' } = {}) {
   if (!text) return String(text ?? '');
   let out = healMidWordBrokenCommas(String(text));
   for (const [pat, repl] of MED_SANITIZE_RULES) {
-    out = out.replace(pat, repl);
+    out = out.replace(pat, resolveBrandTemplate(repl, brandName));
   }
   const fullEyeCtx = `${contextHint}\n${out}`.replaceAll(GUIDELINE_GUARD.citation_term, '');
   if (out.includes(GUIDELINE_GUARD.citation_term) && !EYE_TOPIC_CONTEXT_RE.test(fullEyeCtx)) {

@@ -22,7 +22,6 @@ const EMOJI_TAG_RE = /\[[^[\]]{1,12}R?\]/g;
 const AI_TWIN_MARKER_RE = /AI\s*数字分身/i;
 const ROBOTIC_PREFIX_RE = /[[【]\s*(?:系统)?自动回复\s*[\]】]/;
 const TRUNCATED_COPY_RE = /(?:发出人类首份\d+题|第\d+题|发明出|催生出|写下了|提出了|发现了|揭示了|证明了)。/g;
-const SPACED_DOCTOR_MIE_RE = /(?:doctor|dr\.?)\s+咩/i;
 
 const BANNED_FLIPPANT_PHRASES = Object.freeze([
   '抱抱你', '抱抱~', '抱抱！', '抱抱，', '先抱抱',
@@ -88,19 +87,58 @@ const TA_COURTESY_KEYWORDS = ['万事顺意', '太牛逼', '好棒', '谢谢科�
 const PRO_PEER_P1_KEYWORDS = ['指南', 'nccn', 'esmo', 'csco', '界值', '非劣效', '亚组', '停药', 'eudka', '误吸', '泄漏', 'tripod', '校准', '勘误', '文献', 'doi'];
 const PRO_PEER_QA_MARKERS = ['?', '？', '请教', '请问', '同行', '查房', '科里', '样本量', '终点', '外部验证', '队列', '批次效应'];
 
-export const VALID_RECEIPT_STATES = new Set(['verified', 'already_replied', 'comment_not_found', 'security_block', 'failed']);
+export const VALID_RECEIPT_STATES = new Set(['verified', 'already_replied', 'comment_not_found', 'security_block', 'deferred_hold', 'failed']);
 export const TERMINAL_VERIFIED_STATES = new Set(['verified', 'already_replied']);
 
 export function resolveCommentPersona(accountInput, explicitPersona = '') {
   if (explicitPersona) return explicitPersona;
   const raw = String(accountInput || '').trim().toLowerCase();
-  if (raw === 'anthropologist' || raw === 'traveling-anthropologist' || raw.includes('humanities')) {
-    return 'traveling-anthropologist';
+  if (raw === 'ai-digital-twin-humanities' || raw === 'anthropologist' || raw.includes('anthropolog') || raw.includes('humanities')) {
+    return 'ai-digital-twin-humanities';
   }
-  if (raw === 'clinician' || raw === 'clinician-pro') {
-    return 'clinician-pro';
+  if (raw === 'clinical-peer' || raw === 'clinician' || raw.includes('clinician')) {
+    return 'clinical-peer';
   }
-  return 'dr-mie';
+  return 'medical-humanism';
+}
+
+export function isReplyHoldActive(accountPolicy = {}, nowMs = Date.now()) {
+  const holdRaw = String(
+    accountPolicy?.comment_reply_hold_until
+    || accountPolicy?.commentReplyHoldUntil
+    || accountPolicy?.platforms?.xiaohongshu?.comment_reply_hold_until
+    || '',
+  ).trim();
+  if (!holdRaw) return { active: false, holdUntil: null, reason: '' };
+  const parsed = Date.parse(holdRaw.includes('T') ? holdRaw : `${holdRaw}T23:59:59+08:00`);
+  if (!Number.isFinite(parsed)) return { active: false, holdUntil: holdRaw, reason: '' };
+  return {
+    active: nowMs < parsed,
+    holdUntil: holdRaw,
+    reason: String(accountPolicy?.comment_reply_hold_reason || accountPolicy?.platforms?.xiaohongshu?.comment_reply_hold_reason || 'comment_reply_hold_active'),
+  };
+}
+
+export async function archiveDeferredComments(backlogPath, items = [], { accountId = '', holdUntil = null, reason = 'comment_reply_hold_active' } = {}) {
+  const targetPath = path.resolve(backlogPath);
+  let doc = { schema: 'rednote.deferred_comment_replies.v1', account_id: accountId, hold_until: holdUntil, updated_at: '', items: [] };
+  try {
+    const prev = JSON.parse(await fsp.readFile(targetPath, 'utf8'));
+    if (prev && typeof prev === 'object') doc = { ...doc, ...prev, items: Array.isArray(prev.items) ? prev.items : [] };
+  } catch {}
+  const existingKeys = new Set(doc.items.map((x) => `${x.note_id || ''}:${x.comment_id || ''}`));
+  let added = 0;
+  for (const it of items) {
+    const key = `${it.note_id || ''}:${it.comment_id || ''}`;
+    if (!it.comment_id || existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    doc.items.push({ ...it, deferred_status: 'deferred_hold', deferred_reason: reason, hold_until: holdUntil, archived_at: new Date().toISOString() });
+    added += 1;
+  }
+  doc.hold_until = holdUntil || doc.hold_until;
+  doc.updated_at = new Date().toISOString();
+  await atomicWriteJsonFile(targetPath, doc);
+  return { ok: true, backlogPath: targetPath, added, totalDeferred: doc.items.length };
 }
 
 export function stripXhsEmotes(text) {
@@ -114,7 +152,7 @@ export function pickDefaultSnippet(commentContent) {
   return [...target].slice(0, 14).join('');
 }
 
-export function classifyComment(content, targetComment = '', accountInput = 'dr-mie') {
+export function classifyComment(content, targetComment = '', accountInput = 'medical-humanism') {
   const persona = resolveCommentPersona(accountInput);
   const raw = String(content || '').trim();
   const cleaned = stripXhsEmotes(raw);
@@ -129,7 +167,7 @@ export function classifyComment(content, targetComment = '', accountInput = 'dr-
 
   const lowered = cleaned.toLowerCase();
 
-  if (persona === 'traveling-anthropologist') {
+  if (persona === 'ai-digital-twin-humanities') {
     if (TA_LOW_QUALITY_PATTERNS.some((p) => p.test(raw))) {
       return { category: 'flag_low_quality_or_spam', priority: 'SPAM', reason: '伪史论引战、情绪杠精或竞品导流软广，静默忽略' };
     }
@@ -161,7 +199,7 @@ export function classifyComment(content, targetComment = '', accountInput = 'dr-
     return { category: 'P1_prosody_or_typo_bug', priority: 'P1', reason: '读者指出断句/停顿/读音/字幕或错别字问题，需主动诊断单集字幕与文案' };
   }
 
-  if (persona === 'clinician-pro') {
+  if (persona === 'clinical-peer') {
     if (GRATITUDE_EXACT.has(normPunct) || ([...normPunct].length <= 14 && GRATITUDE_SUBSTRINGS.some((g) => cleaned.includes(g)))) {
       return { category: 'C1_peer_appreciation', priority: 'C1', reason: '临床或科研同行正向肯定' };
     }
@@ -215,7 +253,8 @@ function parseSrtBlocks(srtText) {
 }
 
 export async function diagnoseEpisodeProsodyAndTypos({
-  account = 'dr-mie',
+  account = 'medical-humanism',
+  brandRules = null,
   noteId = '',
   noteTitle = '',
   bundleDir = '',
@@ -228,6 +267,13 @@ export async function diagnoseEpisodeProsodyAndTypos({
   const brokenCommaKeys = Object.keys(brokenCommaMap);
   const cleanWords = brokenCommaKeys.map((k) => brokenCommaMap[k]).filter((w) => w && w.length >= 2);
 
+  const envBrandRules = (() => {
+    if (brandRules && typeof brandRules === 'object') return brandRules;
+    try { return process.env.OPL_BRAND_RULES_JSON ? JSON.parse(process.env.OPL_BRAND_RULES_JSON) : {}; } catch { return {}; }
+  })();
+  const bannedBrandTerms = Array.isArray(envBrandRules.forbidden_aliases) ? envBrandRules.forbidden_aliases.filter(Boolean) : [];
+  const spacedBrandPatterns = (Array.isArray(envBrandRules.spaced_brand_patterns) ? envBrandRules.spaced_brand_patterns : [])
+    .map((p) => { try { return new RegExp(p, 'i'); } catch { return null; } }).filter(Boolean);
   const resolvedSrt = srtPath || (bundleDir ? path.join(bundleDir, 'subtitles.srt') : '');
   const resolvedCopy = copyPath || (bundleDir ? path.join(bundleDir, '小红书文案.txt') : '');
   const srtMidWordCommas = [];
@@ -246,11 +292,15 @@ export async function diagnoseEpisodeProsodyAndTypos({
         for (const bad of brokenCommaKeys) {
           if (txt.includes(bad)) srtMidWordCommas.push({ source: `narration:${beat.id || 'beat'}`, word: brokenCommaMap[bad], snippet: bad });
         }
-        if (txt.includes('咩医生') || tts.includes('咩医生')) {
-          vocativeRisks.push({ source: `narration:${beat.id || 'beat'}`, kind: 'banned_mie_yisheng', snippet: txt.slice(0, 36) });
+        for (const term of bannedBrandTerms) {
+          if (txt.includes(term) || tts.includes(term)) {
+            vocativeRisks.push({ source: `narration:${beat.id || 'beat'}`, kind: 'banned_brand_alias', term, snippet: txt.slice(0, 36) });
+          }
         }
-        if (SPACED_DOCTOR_MIE_RE.test(tts)) {
-          vocativeRisks.push({ source: `narration:${beat.id || 'beat'}`, kind: 'spaced_doctor_mie_pause_risk', snippet: tts.slice(0, 40) });
+        for (const rePat of spacedBrandPatterns) {
+          if (rePat.test(tts)) {
+            vocativeRisks.push({ source: `narration:${beat.id || 'beat'}`, kind: 'spaced_brand_pause_risk', snippet: tts.slice(0, 40) });
+          }
         }
       }
     } catch {}
@@ -268,8 +318,10 @@ export async function diagnoseEpisodeProsodyAndTypos({
             srtMidWordCommas.push({ cue: blk.cue_number, timestamp: blk.timestamp, word: brokenCommaMap[bad], snippet: blk.text });
           }
         }
-        if (blk.text.includes('咩医生')) {
-          vocativeRisks.push({ source: `subtitles.srt#${blk.cue_number}`, kind: 'banned_mie_yisheng', snippet: blk.text });
+        for (const term of bannedBrandTerms) {
+          if (blk.text.includes(term)) {
+            vocativeRisks.push({ source: `subtitles.srt#${blk.cue_number}`, kind: 'banned_brand_alias', term, snippet: blk.text });
+          }
         }
         if (i + 1 < blocks.length) {
           const nextBlk = blocks[i + 1];
@@ -293,8 +345,10 @@ export async function diagnoseEpisodeProsodyAndTypos({
     try {
       const copyTxt = await fsp.readFile(path.resolve(resolvedCopy), 'utf8');
       inspectedAny = true;
-      if (copyTxt.includes('咩医生')) {
-        copyIssues.push({ kind: 'banned_mie_yisheng', snippet: '小红书文案含禁用词“咩医生”' });
+      for (const term of bannedBrandTerms) {
+        if (copyTxt.includes(term)) {
+          copyIssues.push({ kind: 'banned_brand_alias', term, snippet: `文案含禁用品牌别称“${term}”` });
+        }
       }
       for (const m of copyTxt.matchAll(TRUNCATED_COPY_RE)) {
         copyIssues.push({ kind: 'truncated_sentence', snippet: m[0] });
@@ -322,7 +376,7 @@ export async function diagnoseEpisodeProsodyAndTypos({
 }
 
 export function validateReplyPlan(planDoc, { account = '' } = {}) {
-  const inferred = account || (planDoc && typeof planDoc === 'object' && !Array.isArray(planDoc) ? planDoc.account_id || planDoc.account : '') || 'dr-mie';
+  const inferred = account || (planDoc && typeof planDoc === 'object' && !Array.isArray(planDoc) ? planDoc.account_id || planDoc.account : '') || 'medical-humanism';
   const persona = resolveCommentPersona(inferred);
   const items = Array.isArray(planDoc) ? planDoc : planDoc?.items;
   const MAX_PLAN_ITEMS = 500;
@@ -375,9 +429,9 @@ export function validateReplyPlan(planDoc, { account = '' } = {}) {
     if (ROBOTIC_PREFIX_RE.test(replyText)) {
       throw new Error(`[${label}] reply_text uses robotic '[自动回复]' tag`);
     }
-    if (persona === 'traveling-anthropologist') {
+    if (persona === 'ai-digital-twin-humanities') {
       if (!AI_TWIN_MARKER_RE.test(replyText)) {
-        throw new Error(`[${label}] traveling-anthropologist replies must explicitly disclose 'AI数字分身' identity`);
+        throw new Error(`[${label}] ai-digital-twin-humanities replies must explicitly disclose 'AI数字分身' identity`);
       }
     } else if (AI_TWIN_MARKER_RE.test(replyText) || replyText.includes('数字分身')) {
       throw new Error(`[${label}] ${persona} clinical/humanism replies must NOT mention AI digital twin`);
@@ -413,7 +467,7 @@ export function mergeReceiptMonotonic(existingMap, incoming) {
 }
 
 export async function runPatientCommentAudit(controller, options = {}) {
-  const ident = resolveAccountIdentity(options.account || 'dr-mie');
+  const ident = resolveAccountIdentity(options.account || '');
   const persona = resolveCommentPersona(ident.accountId);
   const pages = Math.min(15, Math.max(1, Number(options.pages) || 6));
   const sinceHours = Number(options.sinceHours || 0);
@@ -526,7 +580,29 @@ export async function runPatientCommentAudit(controller, options = {}) {
 }
 
 export async function runPatientCommentApply(controller, options = {}) {
-  const ident = resolveAccountIdentity(options.account || 'dr-mie');
+  const ident = resolveAccountIdentity(options.account || '');
+  const holdCheck = isReplyHoldActive(options.accountPolicy || {});
+  if (holdCheck.active) {
+    const planInput = options.plan;
+    const planDoc = typeof planInput === 'string'
+      ? JSON.parse(await fsp.readFile(path.resolve(planInput), 'utf8'))
+      : planInput;
+    const items = Array.isArray(planDoc) ? planDoc : (planDoc?.items || []);
+    const archived = options.deferredBacklogPath
+      ? await archiveDeferredComments(options.deferredBacklogPath, items, { accountId: ident.accountId, holdUntil: holdCheck.holdUntil, reason: holdCheck.reason })
+      : null;
+    return {
+      ok: true,
+      kind: 'patient_comment',
+      status: 'deferred_hold',
+      account_id: ident.accountId,
+      alias: ident.alias,
+      hold_until: holdCheck.holdUntil,
+      reason: holdCheck.reason,
+      deferred_count: items.length,
+      ...(archived ? { archived } : {}),
+    };
+  }
   const planInput = options.plan;
   const planDoc = typeof planInput === 'string'
     ? JSON.parse(await fsp.readFile(path.resolve(planInput), 'utf8'))

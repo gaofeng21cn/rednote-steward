@@ -615,9 +615,10 @@ export async function main(argv = process.argv.slice(2)) {
       runPatientCommentAudit,
       validateReplyPlan,
     } = await import('./lib/patient_comment.mjs');
+    const defaultAccount = options.account || listAccounts()[0]?.alias || '';
     if (subcommand === 'audit') {
       result = await runPatientCommentAudit(controller, {
-        account: options.account || 'dr-mie',
+        account: requireValue(defaultAccount, 'patient-comments audit --account ALIAS'),
         pages: options.pages != null ? Number(options.pages) : 6,
         sinceHours: options['since-hours'] != null ? Number(options['since-hours']) : 0,
         verifyLive: !options['no-verify-live'],
@@ -626,7 +627,7 @@ export async function main(argv = process.argv.slice(2)) {
       });
     } else if (subcommand === 'diagnose-note') {
       result = await diagnoseEpisodeProsodyAndTypos({
-        account: options.account || 'traveling-anthropologist',
+        account: defaultAccount || 'general',
         noteId: options['note-id'] || '',
         noteTitle: options['note-title'] || '',
         bundleDir: options['bundle-dir'] || '',
@@ -640,7 +641,7 @@ export async function main(argv = process.argv.slice(2)) {
       result = { ok: true, kind: 'patient_comment', validated_count: validated.length };
     } else if (subcommand === 'apply') {
       result = await runPatientCommentApply(controller, {
-        account: options.account || 'dr-mie',
+        account: requireValue(defaultAccount, 'patient-comments apply --account ALIAS --plan JSON_OR_FILE'),
         plan: requireValue(options.plan, 'patient-comments apply --plan JSON_OR_FILE'),
         receiptsFile: options.receipts || '',
         onlyLabel: options['only-label'] || '',

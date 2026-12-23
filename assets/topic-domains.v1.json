@@ -45,7 +45,6 @@
         "ocean_monsters",
         "pantheon"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 1,
       "xhs_board_title": "神话传说与上古文明",
@@ -79,7 +78,6 @@
         "grave_goods",
         "cultural_heritage"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 2,
       "xhs_board_title": "物证人类学与科技考古",
@@ -123,7 +121,6 @@
         "medicine_artifacts",
         "urban_public_health"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 3,
       "xhs_board_title": "身体检疫与空间人类学",
@@ -153,7 +150,6 @@
         "knowledge_and_university",
         "scripts_calendars"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 4,
       "xhs_board_title": "语言文字与知识制度",
@@ -188,7 +184,6 @@
         "chronometer",
         "double_entry"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 5,
       "xhs_board_title": "物种交换与商业文明",
@@ -215,7 +210,6 @@
         "japan_rail",
         "greece_mediterranean"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 6,
       "xhs_board_title": "城市历史与旅行现场",
@@ -250,7 +244,6 @@
         "high_speed_rail",
         "warbirds"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 7,
       "xhs_board_title": "民航商业与机场交通",
@@ -283,7 +276,6 @@
         "cinema_acoustics",
         "gba_typhoon"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 8,
       "xhs_board_title": "饮食文化与酒店商业",
@@ -307,7 +299,6 @@
         "llm",
         "coding_agent"
       ],
-      "account_id": "traveling-anthropologist",
       "account_alias": "anthropologist",
       "xhs_board_order": 9,
       "xhs_board_title": "AI工程与智能体工具",
@@ -352,7 +343,6 @@
         "coronary",
         "coagulation"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 1,
       "xhs_board_title": "心血管血栓与代谢慢病",
@@ -392,7 +382,6 @@
         "prostate",
         "urinalysis"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 2,
       "xhs_board_title": "内分泌甲状腺与肾泌尿",
@@ -435,7 +424,6 @@
         "ibs",
         "gerd"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 3,
       "xhs_board_title": "消化胃肠与肝胆肠镜",
@@ -476,7 +464,6 @@
         "uterine",
         "hpv"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 4,
       "xhs_board_title": "女性健康乳腺与孕产",
@@ -515,7 +502,6 @@
         "depression",
         "dementia"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 5,
       "xhs_board_title": "脑血管睡眠与精神心理",
@@ -559,7 +545,6 @@
         "anemia",
         "arbovirus"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 6,
       "xhs_board_title": "体检防癌急救与老年",
@@ -596,7 +581,6 @@
         "neck_pain",
         "back_pain"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 7,
       "xhs_board_title": "骨科脊柱关节与风湿",
@@ -631,7 +615,6 @@
         "allergy",
         "vaccine"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 8,
       "xhs_board_title": "呼吸肺结节过敏与疫苗",
@@ -676,7 +659,6 @@
         "oral",
         "dental"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 9,
       "xhs_board_title": "皮肤眼科耳鼻喉与口腔",
@@ -709,7 +691,6 @@
         "puberty",
         "myopia"
       ],
-      "account_id": "dr-mie",
       "account_alias": "medical",
       "xhs_board_order": 10,
       "xhs_board_title": "儿科新生儿与生长近视",
@@ -744,7 +725,6 @@
         "clinical_ai",
         "methodology"
       ],
-      "account_id": "clinician-pro",
       "account_alias": "clinician",
       "xhs_board_order": 1,
       "xhs_board_title": "临床指南与医学AI",
