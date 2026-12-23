@@ -1619,5 +1619,41 @@ test('delete-note search filter applies keyword query and scroll helper prefers 
   assert.equal(scrollRes.found, true);
   assert.equal(sidebar.scrollTop, 0, 'Sidebar must not be scrolled');
   assert.ok(listScroller.scrollTop > 0, 'Note list ancestor must be scrolled');
+
+  storedValue = '';
+  const punctRes = evaluate(deleteNoteTest.buildApplySearchQueryScript('复查为什么同时看多个器官？'), {
+    document: { querySelectorAll: () => [input] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    HTMLInputElement: MockInput,
+    Event: class { constructor(type) { this.type = type; } },
+    KeyboardEvent: class { constructor(type) { this.type = type; } },
+  });
+  assert.equal(punctRes.ok, true);
+  assert.equal(storedValue, '复查为什么同时看多个器官');
+
+  const reviewHit = evaluate(deleteNoteTest.buildProbeInReviewScript('6af900d60000000025013038'), {
+    document: {
+      querySelectorAll: () => [
+        {
+          getAttribute: () => JSON.stringify({ noteTarget: { value: { noteId: '6af900d60000000025013038' } } }),
+          closest: () => ({ querySelector: () => ({ textContent: '复查为什么同时看多个器官？' }) }),
+        },
+      ],
+    },
+  });
+  assert.equal(reviewHit.inReview, true);
+  assert.equal(reviewHit.title, '复查为什么同时看多个器官？');
+
+  const reviewMiss = evaluate(deleteNoteTest.buildProbeInReviewScript('6af900d60000000025013038'), {
+    document: {
+      querySelectorAll: () => [
+        {
+          getAttribute: () => JSON.stringify({ noteTarget: { value: { noteId: 'aaaaaaaaaaaaaaaaaaaaaaaa' } } }),
+          closest: () => ({ querySelector: () => ({ textContent: '其他笔记' }) }),
+        },
+      ],
+    },
+  });
+  assert.equal(reviewMiss.inReview, false);
 });
 

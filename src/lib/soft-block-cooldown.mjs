@@ -118,6 +118,18 @@ export function classifyPublishFailure(errorOrMessage) {
       pauseAccountOnly: false,
     };
   }
+  if (
+    code === 'note_delete_pending_review'
+    || low.includes('note_delete_pending_review')
+    || low.includes('note_in_review_retry_later')
+  ) {
+    return {
+      kind: 'soft_block',
+      category: 'note_delete_pending_review',
+      quarantineEpisode: false,
+      pauseAccountOnly: false,
+    };
+  }
   if (low.includes('100024') || raw.includes('修改次数已达上限') || raw.includes('不可继续修改')) {
     return {
       kind: 'soft_block',
@@ -579,6 +591,39 @@ export class AccountSoftBlockStateMachine {
             accountAction: 'cooldown_until_next_day_0005',
             accountState: 'cooldown',
             cooldownUntil: untilIso,
+            episodeQuarantined: false,
+            quarantinedCount: this._countQuarantined(db),
+          };
+        }
+
+        if (cls.category === 'note_delete_pending_review') {
+          const prevErr = String(curEp?.last_error || '');
+          const isPriorReviewBackoff = curEp?.state === 'retry_backoff'
+            && /note_delete_pending_review|note_in_review_retry_later|auto-delete unconfirmed/i.test(prevErr);
+          const stepMatch = prevErr.match(/\[review_backoff_step=(\d+)\]/);
+          const nextStep = isPriorReviewBackoff
+            ? (stepMatch ? Number(stepMatch[1]) + 1 : 1)
+            : 0;
+          const backoffMin = Math.min(60, 5 * (2 ** Math.min(3, nextStep)));
+          const untilIso = new Date(nowMs + backoffMin * 60 * 1000).toISOString();
+          const epEpoch = curEp ? Number(curEp.epoch) + 1 : 1;
+          const storedErr = `${errText} [review_backoff_step=${nextStep}]`;
+          db.prepare(`
+            INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, cooldown_until, last_error, updated_at)
+            VALUES (?, ?, 'retry_backoff', ?, 0, ?, ?, ?)
+            ON CONFLICT(episode_key) DO UPDATE SET
+              state = 'retry_backoff',
+              epoch = excluded.epoch,
+              cooldown_until = excluded.cooldown_until,
+              last_error = excluded.last_error,
+              updated_at = excluded.updated_at
+          `).run(String(episodeKey), String(accountId), epEpoch, untilIso, storedErr, nowIso);
+          return {
+            ok: false,
+            classification: cls,
+            accountAction: 'defer_delete_until_review_clears',
+            cooldownUntil: untilIso,
+            backoffMinutes: backoffMin,
             episodeQuarantined: false,
             quarantinedCount: this._countQuarantined(db),
           };

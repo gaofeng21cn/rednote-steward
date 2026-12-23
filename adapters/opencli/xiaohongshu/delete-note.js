@@ -103,7 +103,7 @@ function buildLocateAndMaybeDeleteScript(noteId, shouldClick) {
 function buildApplySearchQueryScript(rawQuery) {
   return `
     ((query) => {
-      const q = String(query || '').trim();
+      const q = String(query || '').trim().replace(/[？?！!。，,、：:；;]+$/g, '').trim();
       if (!q) return { ok: true, applied: false, kind: 'empty_query' };
       const isVisible = (el) => {
         if (!el) return false;
@@ -268,6 +268,33 @@ function buildVerifyGoneScript(noteId) {
   `;
 }
 
+function buildProbeInReviewScript(noteId) {
+  return `
+    ((targetId) => {
+      const matchesNoteId = (impressionRaw) => {
+        if (!impressionRaw) return false;
+        try {
+          const parsed = JSON.parse(impressionRaw);
+          const id = parsed && parsed.noteTarget && parsed.noteTarget.value && parsed.noteTarget.value.noteId;
+          return typeof id === 'string' && id.toLowerCase() === targetId;
+        } catch {
+          return false;
+        }
+      };
+      const cards = Array.from(document.querySelectorAll('.note-card, .note, [data-impression]'));
+      for (const rawEl of cards) {
+        if (!matchesNoteId(rawEl.getAttribute('data-impression'))) continue;
+        const scope = rawEl.closest('.note-card, .note') || rawEl;
+        const title = String(
+          scope.querySelector('.note-card__title, .title, [class*="title"]')?.textContent || ''
+        ).trim();
+        return { inReview: true, title };
+      }
+      return { inReview: false };
+    })(${JSON.stringify(noteId)})
+  `;
+}
+
 cli({
   site: 'xiaohongshu',
   name: 'delete-note',
@@ -382,6 +409,35 @@ cli({
       }
 
       if (!located) {
+        // Lightweight read-only check on the 审核中 tab so edit-to-review transitions
+        // are distinguished from truly missing notes and trigger a short retry backoff.
+        const reviewTabClicked = Boolean(unwrapEvaluateResult(await page.evaluate(`(() => {
+          const candidates = Array.from(document.querySelectorAll('[role="tab"], a, button, span, div'));
+          for (const el of candidates) {
+            if (el.children && el.children.length > 1) continue;
+            const text = (el.innerText || el.textContent || '').trim();
+            if (text === '审核中' || /^审核中\\s+\\d+$/.test(text)) {
+              const r = el.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0) {
+                el.click();
+                return true;
+              }
+            }
+          }
+          return false;
+        })()`)));
+        if (reviewTabClicked) {
+          await page.wait({ time: 1.8 });
+          await pumpCompositorFrame(page);
+          const reviewProbe = unwrapEvaluateResult(await page.evaluate(buildProbeInReviewScript(noteId)));
+          if (reviewProbe?.inReview) {
+            const reviewErr = new CommandExecutionError(
+              `note_in_review_retry_later: Note ${noteId} (${reviewProbe.title || 'untitled'}) is currently in 审核中 tab and has no web delete control yet.`,
+            );
+            reviewErr.code = 'note_in_review_retry_later';
+            throw reviewErr;
+          }
+        }
         throw new EmptyResultError(
           'xiaohongshu/delete-note',
           `Note ${noteId} not found in 已发布 list after ${maxScrolls} scroll steps.`,
@@ -452,4 +508,5 @@ export const __test__ = {
   buildIncrementalScrollScript,
   buildLocateAndMaybeDeleteScript,
   buildVerifyGoneScript,
+  buildProbeInReviewScript,
 };

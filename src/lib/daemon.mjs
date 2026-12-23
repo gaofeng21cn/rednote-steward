@@ -985,8 +985,14 @@ async function executeClaimedMatrixLease({
 
   const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, { inputDigest, actionKind });
   if (!epGuard.eligible) {
-    // Extend lease TTL on :18950 so head-of-line backoff/quarantined items yield immediately to sibling episodes
-    await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+    // Extend lease TTL on :18950 for remaining cooldown window (capped at 3600s) so head-of-line
+    // backoff/quarantined items yield immediately to sibling episodes without over-parking short retries.
+    let skipExtendSec = 3600;
+    if (epGuard.cooldownUntil) {
+      const remSec = Math.ceil((Date.parse(epGuard.cooldownUntil) - Date.now()) / 1000) + 15;
+      skipExtendSec = Math.max(60, Math.min(3600, Number.isFinite(remSec) ? remSec : 3600));
+    }
+    await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: skipExtendSec }).catch(() => {});
     return {
       ok: false,
       skipped: true,
@@ -1250,28 +1256,63 @@ async function executeClaimedMatrixLease({
           };
         }
 
-        const queryKw = String(copy.title || '').replace(/\s+/g, ' ').trim().slice(0, 12);
-        const delArgs = [
-          'xiaohongshu',
-          'delete-note',
-          sourceNoteId,
-          ...(queryKw ? ['--query', queryKw] : []),
-          '--execute',
-          '--max-scrolls',
-          '30',
-          '--window',
-          windowMode,
-          '-f',
-          'json',
-        ];
-        const delRes = await runOpencli(delArgs, { timeoutMs: 120_000, profile: boundProfile });
-        const delRow = Array.isArray(delRes?.json) ? delRes.json[0] : delRes?.json;
-        const deletedConfirmed = delRes?.exitCode === 0 && String(delRow?.status || '').toLowerCase() === 'deleted';
+        const normQuery = (raw) => String(raw || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/[？?！!。，,、：:；;]+$/g, '')
+          .trim()
+          .slice(0, 12);
+        let baselineTitle = '';
+        if (failedTask?.baseline_note_json) {
+          try {
+            const parsedBaseline = typeof failedTask.baseline_note_json === 'string'
+              ? JSON.parse(failedTask.baseline_note_json)
+              : failedTask.baseline_note_json;
+            baselineTitle = String(parsedBaseline?.title || '').trim();
+          } catch {}
+        }
+        const queryCandidates = [];
+        for (const cand of [baselineTitle, copy.title]) {
+          const q = normQuery(cand);
+          if (q && !queryCandidates.includes(q)) queryCandidates.push(q);
+        }
+        if (!queryCandidates.length) queryCandidates.push('');
+
+        let delRes = null;
+        let delRow = null;
+        let deletedConfirmed = false;
+        for (let qi = 0; qi < queryCandidates.length; qi += 1) {
+          const queryKw = queryCandidates[qi];
+          const delArgs = [
+            'xiaohongshu',
+            'delete-note',
+            sourceNoteId,
+            ...(queryKw ? ['--query', queryKw] : []),
+            '--execute',
+            '--max-scrolls',
+            '60',
+            '--window',
+            windowMode,
+            '-f',
+            'json',
+          ];
+          delRes = await runOpencli(delArgs, { timeoutMs: 120_000, profile: boundProfile });
+          delRow = Array.isArray(delRes?.json) ? delRes.json[0] : delRes?.json;
+          deletedConfirmed = delRes?.exitCode === 0 && String(delRow?.status || '').toLowerCase() === 'deleted';
+          if (deletedConfirmed) break;
+          const diagText = `${delRes?.stderr || ''}\n${delRes?.stdout || ''}`;
+          if (/note_in_review_retry_later/i.test(diagText)) break;
+          if (delRes?.exitCode !== 66) break;
+        }
         if (!deletedConfirmed) {
+          const diagText = `${delRes?.stderr || ''}\n${delRes?.stdout || ''}`;
+          const isPendingReviewOrMissing = delRes?.exitCode === 66
+            || /note_in_review_retry_later|审核中|not found in 已发布|not visible in the 已发布/i.test(diagText);
+          const errPrefix = isPendingReviewOrMissing ? 'note_delete_pending_review' : 'note_edit_cap_100024';
           const delErr = new Error(
-            `note_edit_cap_100024 auto-delete unconfirmed for ${sourceNoteId}: exit=${delRes?.exitCode} status=${delRow?.status || 'unknown'}`,
+            `${errPrefix} auto-delete unconfirmed for ${sourceNoteId}: exit=${delRes?.exitCode} status=${delRow?.status || 'unknown'}`,
           );
-          delErr.code = 'note_edit_cap_100024';
+          delErr.code = errPrefix;
           throw delErr;
         }
 
@@ -1517,9 +1558,16 @@ async function executeClaimedMatrixLease({
       }).catch(() => {});
     }
     // For per-note edit ceiling (100024), park the lease on :18950 for 1h so next episode claims immediately;
+    // for review-window auto-delete retries, park only for the remaining short cooldown (~5m -> 60m);
     // for account-wide soft blocks or selector drift, release lease back to :18950 immediately (0 fail_count).
     if (leaseId && claimToken && outcome?.classification?.category === 'note_edit_cap_100024') {
       await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+    } else if (leaseId && claimToken && outcome?.classification?.category === 'note_delete_pending_review') {
+      const remSec = outcome?.cooldownUntil
+        ? Math.ceil((Date.parse(outcome.cooldownUntil) - Date.now()) / 1000) + 15
+        : 315;
+      const parkSec = Math.max(60, Math.min(3600, Number.isFinite(remSec) ? remSec : 315));
+      await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: parkSec }).catch(() => {});
     } else if (leaseId && claimToken && outcome?.classification?.kind !== 'content_defect') {
       await matrixProvider.releaseLease(leaseId, claimToken, {
         reason: `${outcome?.classification?.category || 'soft_block'}:${summarizePublishError(err, 180)}`,
