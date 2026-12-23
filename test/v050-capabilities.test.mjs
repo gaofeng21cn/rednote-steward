@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { auditTextCompliance, preflightPackageCompliance } from '../src/lib/compliance.mjs';
+import { auditTextCompliance, preflightPackageCompliance, sanitizeTextForProfile } from '../src/lib/compliance.mjs';
 import { ensureBrowserProfiles, inspectProfileExtensionState } from '../src/lib/browser-profiles.mjs';
 import { compareReadback } from '../src/lib/controller.mjs';
 import { openDatabase } from '../src/lib/db.mjs';
@@ -708,4 +708,42 @@ test('Pillar 8: humanities-editorial Rule #116 slide_texts guard & medical-scien
   );
   assert.equal(publish1080CoverCheck.checks.customCover, true);
   assert.equal(publish1080CoverCheck.matched, true);
+});
+
+test('v0.5.15 compliance rev1.5: psych Rx, dosing, persona, absolutes, empty ref, and SRT sanitize', () => {
+  // 1) New detections on post.body
+  const bodySample = [
+    '首选本院参考区间，勿信所谓大夫我。',
+    '开了草酸艾司西酞普兰、舍曲林，或帕罗西汀，巩固维持六到十二个月，从一片减到四分之三，每两周减四分之一片。',
+    '零成瘾绝不伤智商，绝对安全，吃三天神效，良性身份百分百板上钉钉，九成人一辈子没事，这是临床铁律。',
+    '参考资料',
+    '',
+    '医学科普仅供参考。',
+  ].join('\n');
+  const bodyHits = auditTextCompliance(bodySample, { profile: 'medical-science', surface: 'post.body' });
+  const hitCodes = new Set(bodyHits.map(v => v.code));
+  assert.ok(hitCodes.has('uncertified_doctor_persona_claim'));
+  assert.ok(hitCodes.has('improper_medical_psych_rx_coaching'));
+  assert.ok(hitCodes.has('medical_efficacy_or_drug_absolute'));
+  assert.ok(hitCodes.has('empty_reference_section'));
+
+  // 2) Sanitizing leaves 0 violations while preserving valid references and debunk/stat phrasing
+  const cleanedBody = sanitizeTextForProfile(bodySample, { profile: 'medical-science' });
+  assert.equal(auditTextCompliance(cleanedBody, { profile: 'medical-science', surface: 'post.body' }).length, 0, cleanedBody);
+
+  const validRefSample = [
+    '六龄齿一辈子不换，不能保证长回新软骨，100%入组的是腺癌，住院检查需遵医嘱。',
+    '参考资料',
+    'ESC/EAS Guidelines for the Management of Dyslipidaemias (2019)',
+  ].join('\n');
+  assert.equal(auditTextCompliance(validRefSample, { profile: 'medical-science', surface: 'post.body' }).length, 0);
+  const cleanedValidRef = sanitizeTextForProfile(validRefSample, { profile: 'medical-science' });
+  assert.ok(cleanedValidRef.includes('ESC/EAS Guidelines'));
+  assert.ok(cleanedValidRef.includes('六龄齿一辈子不换'));
+  assert.ok(cleanedValidRef.includes('住院检查'));
+
+  // 3) SRT sanitize clears 神药 / 偏方 / 立竿见影 on medical subtitles
+  const srtRaw = '1\n00:00:00,000 --> 00:00:03,000\n别买散结神药和偏方，停药不会立竿见影\n';
+  const srtClean = sanitizeTextForProfile(srtRaw, { profile: 'medical-science', isSrt: true });
+  assert.equal(auditTextCompliance(srtClean, { profile: 'medical-science', surface: 'subtitle/subtitles.srt' }).length, 0, srtClean);
 });
