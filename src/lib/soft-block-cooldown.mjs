@@ -131,6 +131,18 @@ export function classifyPublishFailure(errorOrMessage) {
       pauseAccountOnly: false,
     };
   }
+  if (
+    low.includes('the custom cover control is unavailable')
+    || low.includes('the custom cover preview is unavailable')
+  ) {
+    return {
+      kind: 'selector_drift',
+      category: 'selector_failure',
+      selectorKey: 'creator_cover_edit_entry',
+      quarantineEpisode: false,
+      pauseAccountOnly: false,
+    };
+  }
   const selectorMatch = raw.match(/selector[=:_\s]+([A-Za-z0-9_.:#[\]="'*-]{2,80})/i);
   if (code === 'selector_failed' || selectorMatch || low.includes('selector_drift') || low.includes('waiting for selector')) {
     return {
