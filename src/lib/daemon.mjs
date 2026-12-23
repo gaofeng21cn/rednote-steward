@@ -1070,7 +1070,7 @@ async function executeClaimedMatrixLease({
     const durSec = Number(staged.bundleDoc?.duration_seconds || 90);
     const acctGuard = guardMachine.getAccountState(accountId);
     const declarations = {};
-    if (accountMeta.defaultDeclarations?.original === true && !acctGuard.originalDowngradedToday && !(durSec > 0 && durSec < 10)) {
+    if (!isCarouselSwap && accountMeta.defaultDeclarations?.original === true && !acctGuard.originalDowngradedToday && !(durSec > 0 && durSec < 10)) {
       declarations.original = true;
     }
     if (accountMeta.defaultDeclarations?.aiGenerated === true) {

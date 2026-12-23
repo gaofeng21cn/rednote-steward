@@ -409,8 +409,12 @@ export async function applyDeclarations(page, requested = {}) {
     }
     capabilities[key] = before?.capability || 'unknown';
     if (before?.capability !== 'supported') throw new CommandExecutionError(`Requested ${key} declaration control is ${capabilities[key]}; the note remains unsubmitted`);
-    if (before.dialogs?.length) throw new CommandExecutionError(`Resolve the current declaration dialog before setting ${key}; the note remains unsubmitted`);
     let modalConfirmed = false;
+    if (key === 'original' && wanted === true && before.dialogs?.length && before.dialogs.every(isKnownOriginalAgreementDialogText)) {
+      modalConfirmed = await resolveOriginalAgreementModalIfPresent(page);
+      before = await page.evaluate(declarationStateScript(key, wanted));
+    }
+    if (before.dialogs?.length) throw new CommandExecutionError(`Resolve the current declaration dialog before setting ${key}; the note remains unsubmitted`);
     if (before.checked !== wanted) {
       if (before.disabled) {
         const suffix = before.disabledReason ? ` (${before.disabledReason})` : '';
