@@ -486,3 +486,69 @@ test('tag_id 79559549 improper medical compliance guard blocks and sanitizes bot
   assert.doesNotMatch(cleanHem, /就会，让|橡，皮筋|早晚，做|停，三秒|温柔，按干/);
   assert.doesNotMatch(cleanHem, /参考资料/);
 });
+
+test('account-level blocker errors classify as soft_block account_blocker_unresolved and never increment fail_count or quarantine episodes', async () => {
+  const blockerSamples = [
+    new Error('Account is blocked by xhs_c6b7db076b304db9bcdb (running); reconcile that attempt first'),
+    Object.assign(
+      new Error('Account is blocked by xhs_0d76db131db547b6a637 in /tmp/steward; reconcile that attempt before another write'),
+      { code: 'account_write_unresolved' },
+    ),
+    new Error('Task is running; reconcile an unresolved attempt before authorizing a retry'),
+    new Error('Task is needs_review after a platform write started; reconcile the attempt or pass force to retry'),
+    new Error('Task queue is paused: manual operator maintenance'),
+    Object.assign(new Error('This account or browser profile belongs to another state owner'), { code: 'state_owner_conflict' }),
+    new Error('Cover edit task xhs_11223344556677889900 is still running; wait before retrying'),
+  ];
+
+  for (const sample of blockerSamples) {
+    const cls = classifyPublishFailure(sample);
+    assert.deepEqual(cls, {
+      kind: 'soft_block',
+      category: 'account_blocker_unresolved',
+      quarantineEpisode: false,
+      pauseAccountOnly: false,
+    });
+  }
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-acct-blocker-'));
+  try {
+    const guard = new AccountSoftBlockStateMachine({
+      dbPath: path.join(tmp, 'guard.sqlite'),
+      maxContentFailures: 2,
+    });
+    const baseMs = Date.UTC(2026, 11, 23, 5, 0, 0);
+
+    // Even 6 repeated hits on the exact same episode MUST NEVER increment failCount or quarantine any episode
+    for (let i = 0; i < 6; i += 1) {
+      const out = guard.recordOutcome({
+        accountId: 'dr-mie',
+        episodeKey: 'dr-mie:lipids:03_one_number_two_people',
+        inputDigest: 'dig-std26',
+        actionName: 'swap_video',
+        error: new Error('Account is blocked by xhs_c6b7db076b304db9bcdb (running); reconcile that attempt first'),
+        nowMs: baseMs + i * 1000,
+      });
+      assert.equal(out.ok, false);
+      assert.equal(out.classification.kind, 'soft_block');
+      assert.equal(out.classification.category, 'account_blocker_unresolved');
+      assert.equal(out.accountState, 'cooldown');
+      assert.equal(out.triggerBlockerHeal, true);
+      assert.equal(out.episodeQuarantined, false);
+      assert.equal(out.quarantinedCount, 0);
+    }
+
+    const epSt = guard.getEpisodeState('dr-mie:lipids:03_one_number_two_people', 'dr-mie', { inputDigest: 'dig-std26' });
+    assert.equal(epSt.state, 'eligible');
+    assert.equal(epSt.eligible, true);
+    assert.equal(epSt.failCount, 0);
+    assert.equal(guard.countQuarantinedEpisodes(), 0);
+
+    // Sibling account stays ready while dr-mie cools down for 30s and then auto-resumes
+    assert.equal(guard.getAccountState('dr-mie', { nowMs: baseMs + 10_000 }).dispatchAllowed, false);
+    assert.equal(guard.getAccountState('traveling-anthropologist', { nowMs: baseMs + 10_000 }).dispatchAllowed, true);
+    assert.equal(guard.getAccountState('dr-mie', { nowMs: baseMs + 40_000 }).dispatchAllowed, true);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

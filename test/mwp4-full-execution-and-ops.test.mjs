@@ -1207,3 +1207,332 @@ test('M-WP4 FFmpeg 7.1 cover SSIM magic-byte extension & PATH fallback', async (
   assert.ok(probeFiles.some((f) => f.endsWith('approved.jpg')));
   assert.ok(probeFiles.some((f) => f.endsWith('readback.png')));
 });
+
+test('Dead-worker running blocker auto-reconciliation, live-PID preservation, stale staged-queue pruning & zero-quarantine lease release', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xhs-dead-running-'));
+  const prevHome = process.env.XHS_OPS_HOME;
+  const prevOwnerHome = process.env.XHS_OPS_OWNER_HOME;
+
+  const coverBuf = VALID_PNG_BYTES;
+  const coverSha = sha256Hex(coverBuf);
+  const videoBuf = makeValidMp4Bytes('lipids-ep02');
+  const videoSha = sha256Hex(videoBuf);
+  const bundleDir = 'revs/drmie_lipids_ep02';
+  const bundles = {
+    [bundleDir]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        duration_seconds: 88,
+        files: {
+          '封面.jpg': { sha256: coverSha, bytes: coverBuf.length },
+          'video.mp4': { sha256: videoSha, bytes: videoBuf.length },
+        },
+      }), 'utf8'),
+      '封面.jpg': coverBuf,
+      'video.mp4': videoBuf,
+      '小红书文案.txt': Buffer.from('【标题】坏胆固醇如何砌出软斑块\n【正文】循证梳理低密度脂蛋白沉积与血管内皮保护。\n【话题】#医学科普 #血脂管理', 'utf8'),
+    },
+  };
+
+  const orphanNoteId = '6b216dd100000000280131e1';
+  const nextNoteId = '6b154a14000000000c00f2e3';
+  const liveBlockedNoteId = '6b154a14000000000c00f999';
+
+  const leasesQueue = [
+    {
+      lease_id: 'lease_after_dead_orphan_01',
+      claim_token: 'tok_orphan_01',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:lung_nodules:02_guidelines',
+      action_kind: 'swap_video',
+      artifact_uri: `${bundleDir}/video.mp4`,
+      input_payload: {
+        series_id: 'lung_nodules_paper_theatre',
+        item_id: '02_guidelines',
+        live_binding: { note_id: nextNoteId },
+        stages: {
+          cover: { artifact_uri: `${bundleDir}/cover.jpg`, artifact_sha256: coverSha },
+          video: { artifact_uri: `${bundleDir}/video.mp4`, artifact_sha256: videoSha },
+        },
+      },
+    },
+    {
+      lease_id: 'lease_while_live_pid_02',
+      claim_token: 'tok_live_02',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:lipids:03_two_people',
+      action_kind: 'swap_video',
+      artifact_uri: `${bundleDir}/video.mp4`,
+      input_payload: {
+        series_id: 'lipids_papercut_theatre',
+        item_id: '03_two_people',
+        live_binding: { note_id: liveBlockedNoteId },
+        stages: {
+          cover: { artifact_uri: `${bundleDir}/cover.jpg`, artifact_sha256: coverSha },
+          video: { artifact_uri: `${bundleDir}/video.mp4`, artifact_sha256: videoSha },
+        },
+      },
+    },
+  ];
+
+  const bearerToken = 'tok-dead-running-2026';
+  const servers = await startLocalJsonAndArtifactServers({ token: bearerToken, bundles, leasesQueue });
+
+  try {
+    const stewardHome = path.join(tmp, 'steward-home');
+    const ownerHome = path.join(tmp, 'owners');
+    const stageRoot = path.join(tmp, 'stage');
+    const lockDir = path.join(stewardHome, 'locks');
+    await fsp.mkdir(lockDir, { recursive: true });
+
+    process.env.XHS_OPS_HOME = stewardHome;
+    process.env.XHS_OPS_OWNER_HOME = ownerHome;
+    addAccount({ alias: 'medical', userId: '650000000000000000000077', profile: 'prof-med-orphan', name: 'Dr.咩🐑' });
+
+    const { openDatabase } = await import('../src/lib/db.mjs');
+    const { acquireAccountWrite } = await import('../src/lib/owner.mjs');
+
+    const controller = new Controller(stewardHome);
+    controller.init();
+
+    // 1) Seed an orphaned dead-PID running edit task with write_started_at set during 'processing' (pre-submit crash)
+    const orphanPkgDir = path.join(tmp, 'orphan-pkg');
+    await fsp.mkdir(orphanPkgDir, { recursive: true });
+    await fsp.writeFile(path.join(orphanPkgDir, 'cover.png'), coverBuf);
+    await fsp.writeFile(path.join(orphanPkgDir, 'video.mp4'), videoBuf);
+    await fsp.writeFile(path.join(orphanPkgDir, 'post.json'), JSON.stringify({
+      schemaVersion: 1,
+      account: 'medical',
+      kind: 'edit',
+      sourceNoteId: orphanNoteId,
+      title: '坏胆固醇如何砌出软斑块',
+      body: '循证梳理低密度脂蛋白沉积与血管内皮保护。',
+      topics: ['医学科普'],
+      cover: 'cover.png',
+      video: 'video.mp4',
+    }));
+    const orphanIng = await controller.ingest(path.join(orphanPkgDir, 'post.json'));
+    const orphanId = orphanIng.taskId;
+
+    // Also seed a stale ghost queued task pointing to a cleaned-up stage dir
+    const ghostStageDir = path.join(stageRoot, 'lease_ghost_cleaned');
+    await fsp.mkdir(ghostStageDir, { recursive: true });
+    await fsp.writeFile(path.join(ghostStageDir, 'cover.png'), coverBuf);
+    await fsp.writeFile(path.join(ghostStageDir, 'post.json'), JSON.stringify({
+      schemaVersion: 1,
+      account: 'medical',
+      kind: 'edit',
+      sourceNoteId: '6b216dd100000000280131e9',
+      title: '历史残留暂存任务',
+      body: '暂存目录已清理的残留排队任务。',
+      topics: ['医学科普'],
+      cover: 'cover.png',
+    }));
+    const ghostIng = await controller.ingest(path.join(ghostStageDir, 'post.json'));
+    controller.approve(ghostIng.taskId, { authorization: 'ghost-lease', force: true });
+    await fsp.rm(ghostStageDir, { recursive: true, force: true });
+
+    // Simulate dead worker crash on orphanId (runner_pid=99999992, write_started_at set, phase='processing')
+    // and an unresolved write_leases row in owners/registry.sqlite
+    const heldLease = acquireAccountWrite({
+      accountUserId: '650000000000000000000077',
+      browserProfile: 'prof-med-orphan',
+      home: stewardHome,
+      taskId: orphanId,
+      attemptId: 'attempt_dead_01',
+    });
+    heldLease.release({ unresolved: true });
+
+    const db = openDatabase(path.join(stewardHome, 'xhs-ops.sqlite'));
+    db.prepare(`
+      UPDATE tasks
+      SET state = 'running', runner_pid = 99999992, adapter_pid = NULL,
+          attempt_id = 'attempt_dead_01', phase = 'processing',
+          write_started_at = ?, updated_at = ?
+      WHERE id = ?
+    `).run(new Date().toISOString(), new Date().toISOString(), orphanId);
+    db.close();
+
+    // Stub reconcile & execute on controller to emulate real platform readback + next task execution
+    const origReconcile = controller.reconcile.bind(controller);
+    let simulateVerifiedOnReconcile = false;
+    controller.reconcile = async (id, opts = {}) => {
+      const shown = controller.show(id).task;
+      if (shown.runner_pid === process.pid) {
+        return origReconcile(id, opts);
+      }
+      if (simulateVerifiedOnReconcile) {
+        controller.update(id, 'verified', { platform_note_id: shown.source_note_id || orphanNoteId }, 'platform_readback');
+        return { ok: true, taskId: id, state: 'verified', platformNoteId: shown.source_note_id || orphanNoteId };
+      }
+      // Unapplied edit readback transitions task to needs_review without baseline
+      if (!opts.absent && shown.state === 'running') {
+        controller.update(id, 'needs_review', { last_error: 'Submission located; some requested fields still need review' }, 'platform_readback');
+        return { ok: false, taskId: id, state: 'needs_review' };
+      }
+      throw new Error('The edit target changed or its baseline is incomplete');
+    };
+
+    const origExecute = controller.execute.bind(controller);
+    controller.execute = async (taskId, opts = {}) => {
+      const cur = controller.show(taskId).task;
+      // Enforce real db.mjs blocking check so any unhealed blocker would throw "Account is blocked by ..."!
+      const checkDb = openDatabase(path.join(stewardHome, 'xhs-ops.sqlite'));
+      const blk = checkDb.prepare(
+        "SELECT id, state FROM tasks WHERE id <> ? AND account = ? AND state IN ('running','submitted','needs_review') LIMIT 1",
+      ).get(taskId, cur.account);
+      checkDb.close();
+      if (blk) {
+        throw new Error(`Account is blocked by ${blk.id} (${blk.state}); reconcile that attempt first`);
+      }
+      const readback = {
+        noteId: cur.source_note_id,
+        title: cur.title,
+        body: cur.body,
+        cover: { url: `${HTTPS_PROTO}${CDN_HOST}/spectrum/1040g0k0_ok_${cur.source_note_id}.jpg` },
+      };
+      controller.update(
+        taskId,
+        'verified',
+        { platform_note_id: cur.source_note_id, readback_json: JSON.stringify(readback) },
+        'platform_readback',
+      );
+      return { ok: true, taskId, state: 'verified', platformNoteId: cur.source_note_id, readback };
+    };
+
+    const provider = new MatrixHttpTaskProvider({
+      apiUrl: servers.hubUrl,
+      artifactGatewayUrl: servers.gatewayUrl,
+      bearerToken,
+      outboxDbPath: path.join(tmp, 'outbox.sqlite'),
+      stageRoot,
+    });
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite'), maxContentFailures: 2 });
+    const sessionState = { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} };
+
+    // Cycle 1: Auto-heals dead-PID running task orphanId, cancels stale ghost queued task, and verifies lease_after_dead_orphan_01!
+    const c1 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider,
+      guardMachine: guard,
+      controller,
+      runtimeDir: path.join(tmp, 'rt'),
+      stateDir: path.join(tmp, 'st'),
+      lockDir,
+      accountFilter: 'dr-mie',
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      verifyCoverSsimFn: async () => ({ method: 'image-ssim', score: 0.981, matched: true }),
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+
+    assert.equal(c1.executions.length, 1);
+    assert.equal(c1.executions[0].ok, true);
+    assert.equal(c1.executions[0].leaseId, 'lease_after_dead_orphan_01');
+    assert.equal(c1.quarantined_episodes, 0);
+    assert.equal(controller.show(orphanId).task.state, 'failed');
+    assert.equal(controller.show(ghostIng.taskId).task.state, 'cancelled');
+    assert.equal(controller.checkpoint({ account: 'medical' }).blockers.length, 0);
+
+    // 1b) SM-R3: Dead worker that crashed AFTER submission landed on platform promotes monotonically to 'verified'
+    const landedPkgDir = path.join(tmp, 'landed-pkg');
+    await fsp.mkdir(landedPkgDir, { recursive: true });
+    await fsp.writeFile(path.join(landedPkgDir, 'cover.png'), coverBuf);
+    await fsp.writeFile(path.join(landedPkgDir, 'post.json'), JSON.stringify({
+      schemaVersion: 1,
+      account: 'medical',
+      kind: 'edit',
+      sourceNoteId: orphanNoteId,
+      title: '已落地死进程回读晋升验证',
+      body: '提交已生效后进程崩溃时必须回读晋升为 verified 杜绝重复发帖。',
+      topics: ['医学科普'],
+      cover: 'cover.png',
+    }));
+    const landedIng = await controller.ingest(path.join(landedPkgDir, 'post.json'));
+    const heldLanded = acquireAccountWrite({
+      accountUserId: '650000000000000000000077',
+      browserProfile: 'prof-med-orphan',
+      home: stewardHome,
+      taskId: landedIng.taskId,
+      attemptId: 'attempt_dead_landed_01',
+    });
+    heldLanded.release({ unresolved: true });
+    const db1b = openDatabase(path.join(stewardHome, 'xhs-ops.sqlite'));
+    db1b.prepare(`
+      UPDATE tasks
+      SET state = 'running', runner_pid = 99999993, adapter_pid = NULL,
+          attempt_id = 'attempt_dead_landed_01', phase = 'submit_attempted',
+          write_started_at = ?, phase_at = ?, updated_at = ?
+      WHERE id = ?
+    `).run(new Date().toISOString(), new Date().toISOString(), new Date().toISOString(), landedIng.taskId);
+    db1b.close();
+
+    simulateVerifiedOnReconcile = true;
+    const healLandedRes = await controller.healAccountBlockersLive({ account: 'medical', reconcileDeadRunning: true });
+    simulateVerifiedOnReconcile = false;
+    assert.equal(healLandedRes.healedCount, 1);
+    assert.equal(healLandedRes.healed[0].reason, 'dead_worker_verified_by_readback');
+    assert.equal(controller.show(landedIng.taskId).task.state, 'verified');
+    assert.equal(controller.checkpoint({ account: 'medical' }).blockers.length, 0);
+
+    // 2) SM-R4(a) Live-PID protection: if a LIVE worker (runner_pid = process.pid) is running,
+    // healAccountBlockersLive MUST NOT kill/fail it; instead, lease_while_live_pid_02 classifies as
+    // soft_block account_blocker_unresolved, cancels its own unstarted queued task, releases the :18950 lease,
+    // and leaves 0 episodes quarantined!
+    const livePkgDir = path.join(tmp, 'live-pkg');
+    await fsp.mkdir(livePkgDir, { recursive: true });
+    await fsp.writeFile(path.join(livePkgDir, 'cover.png'), coverBuf);
+    await fsp.writeFile(path.join(livePkgDir, 'post.json'), JSON.stringify({
+      schemaVersion: 1,
+      account: 'medical',
+      kind: 'edit',
+      sourceNoteId: orphanNoteId,
+      title: '活跃进程保护测试',
+      body: '真实运行中的进程绝不可被误杀对账。',
+      topics: ['医学科普'],
+      cover: 'cover.png',
+    }));
+    const liveIng = await controller.ingest(path.join(livePkgDir, 'post.json'));
+    const db2 = openDatabase(path.join(stewardHome, 'xhs-ops.sqlite'));
+    db2.prepare(`
+      UPDATE tasks
+      SET state = 'running', runner_pid = ?, attempt_id = 'attempt_live_01',
+          phase = 'uploading', write_started_at = ?, updated_at = ?
+      WHERE id = ?
+    `).run(process.pid, new Date().toISOString(), new Date().toISOString(), liveIng.taskId);
+    db2.close();
+
+    const c2 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider,
+      guardMachine: guard,
+      controller,
+      runtimeDir: path.join(tmp, 'rt'),
+      stateDir: path.join(tmp, 'st'),
+      lockDir,
+      accountFilter: 'dr-mie',
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      verifyCoverSsimFn: async () => ({ method: 'image-ssim', score: 0.981, matched: true }),
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+
+    assert.equal(controller.show(liveIng.taskId).task.state, 'running');
+    assert.equal(c2.executions.length, 1);
+    assert.equal(c2.executions[0].ok, false);
+    assert.equal(c2.executions[0].classification.kind, 'soft_block');
+    assert.equal(c2.executions[0].classification.category, 'account_blocker_unresolved');
+    assert.equal(c2.quarantined_episodes, 0);
+    assert.equal(guard.getEpisodeState('dr-mie:lipids:03_two_people', 'dr-mie').state, 'eligible');
+    assert.equal(servers.hubState.releases.some((r) => r.lease_id === 'lease_while_live_pid_02'), true);
+    // Zero stranded queued tasks left behind!
+    assert.equal(controller.checkpoint({ account: 'medical' }).counts.queued || 0, 0);
+    void origExecute;
+  } finally {
+    await servers.close();
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
+    if (prevOwnerHome === undefined) delete process.env.XHS_OPS_OWNER_HOME; else process.env.XHS_OPS_OWNER_HOME = prevOwnerHome;
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});

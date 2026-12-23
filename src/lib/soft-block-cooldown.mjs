@@ -190,6 +190,23 @@ export function classifyPublishFailure(errorOrMessage) {
       pauseAccountOnly: false,
     };
   }
+  if (
+    ['account_write_unresolved', 'account_write_active', 'state_owner_conflict', 'flock_busy', 'account_blocker_unresolved', 'queue_paused'].includes(code)
+    || /account is blocked by\s+xhs_[a-z0-9_]+/i.test(raw)
+    || /reconcile (?:that|an unresolved|the) attempt/i.test(raw)
+    || low.includes('task queue is paused:')
+    || low.includes('belongs to another state owner')
+    || low.includes('different task owns the account write lease')
+    || low.includes('task worker or browser writer is still running')
+    || /cover edit task\s+xhs_[a-z0-9_]+\s+is still running/i.test(raw)
+  ) {
+    return {
+      kind: 'soft_block',
+      category: 'account_blocker_unresolved',
+      quarantineEpisode: false,
+      pauseAccountOnly: false,
+    };
+  }
   return {
     kind: 'content_defect',
     category: 'content_or_package_defect',
@@ -605,6 +622,25 @@ export class AccountSoftBlockStateMachine {
             accountState: 'cooldown',
             cooldownUntil: untilIso,
             triggerOpencliHeal: true,
+            episodeQuarantined: false,
+            quarantinedCount: this._countQuarantined(db),
+          };
+        }
+
+        if (cls.category === 'account_blocker_unresolved') {
+          const untilIso = new Date(nowMs + 30_000).toISOString();
+          db.prepare(`
+            UPDATE account_runtime_states
+            SET state = 'cooldown', epoch = ?, cooldown_until = ?, cooldown_reason = 'account_blocker_unresolved', updated_at = ?
+            WHERE account_id = ? AND epoch = ?
+          `).run(nextEpoch, untilIso, nowIso, String(accountId), acct.epoch);
+          return {
+            ok: false,
+            classification: cls,
+            accountAction: 'cooldown_30s_account_blocker_reconcile',
+            accountState: 'cooldown',
+            cooldownUntil: untilIso,
+            triggerBlockerHeal: true,
             episodeQuarantined: false,
             quarantinedCount: this._countQuarantined(db),
           };

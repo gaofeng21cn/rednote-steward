@@ -11,7 +11,7 @@ import { publishArgs, editArgs, readInventory, readNote, readMetrics, runOpencli
 import { auditRows, reviewCandidates } from './audit.mjs';
 import { videoSourceChanged, videoSourceIdentity } from './media.mjs';
 import { createCoverEvidence, verifyCoverEvidence, verifyRemoteCoverMatchesLocal } from './cover-evidence.mjs';
-import { acquireAccountWrite, resolveAccountWrite } from './owner.mjs';
+import { acquireAccountWrite, inspectAccountOwner, resolveAccountWrite } from './owner.mjs';
 import { classifyExecutionBreakpoint } from './breakpoint.mjs';
 import { auditDrafts, pruneDrafts } from './drafts.mjs';
 import { assertPackageCompliance, normalizeComplianceProfile, preflightPackageCompliance } from './compliance.mjs';
@@ -768,9 +768,115 @@ export class Controller {
     }
     return { ok: true, account: account ?? null, healedCount: healed.length, healed };
   }
-  async healAccountBlockersLive({ account = null, reconcileQuotaBlockers = false, window = 'background' } = {}) {
+  async healAccountBlockersLive({
+    account = null,
+    reconcileQuotaBlockers = false,
+    reconcileDeadRunning = true,
+    window = 'background',
+  } = {}) {
     const syncRes = this.healAccountBlockers({ account });
     const healed = [...syncRes.healed];
+    if (reconcileDeadRunning) {
+      const runningCandidates = this.withReadDatabase(db => {
+        const where = ["state = 'running'"];
+        const params = [];
+        if (account) { where.push('account = ?'); params.push(account); }
+        return db.prepare(`SELECT * FROM tasks WHERE ${where.join(' AND ')} ORDER BY updated_at ASC`).all(...params).map(rowToTask);
+      }, []);
+      for (const candidate of (Array.isArray(runningCandidates) ? runningCandidates : [])) {
+        if (activeProcess(candidate.runner_pid) || activeProcess(candidate.adapter_pid)) continue;
+        try {
+          const ownerSnap = inspectAccountOwner({
+            accountUserId: candidate.account_user_id,
+            browserProfile: candidate.browser_profile,
+            home: this.root,
+            alias: candidate.account,
+          });
+          if (ownerSnap.leases.some(l => l.task_id === candidate.id && l.process_active)) continue;
+        } catch {}
+
+        let latest;
+        try { latest = this.show(candidate.id); } catch { continue; }
+        const latestTask = latest.task;
+        const events = latest.events || [];
+        if (latestTask.state !== 'running') continue;
+        if (activeProcess(latestTask.runner_pid) || activeProcess(latestTask.adapter_pid)) continue;
+
+        const reachedSubmit = Boolean(latestTask.platform_note_id) || events.some(ev =>
+          ev.event === 'phase'
+          && ['submit_attempted', 'platform_accepted'].includes(ev.payload?.phase)
+          && (!latestTask.attempt_id || !ev.payload?.detail?.attemptId || ev.payload.detail.attemptId === latestTask.attempt_id),
+        );
+
+        let rec = null;
+        let recErr = null;
+        try {
+          rec = await this.reconcile(latestTask.id, { window });
+        } catch (err) {
+          recErr = err;
+        }
+        if (rec?.state === 'verified') {
+          healed.push({
+            taskId: latestTask.id,
+            account: latestTask.account,
+            previousState: 'running',
+            newState: 'verified',
+            reason: 'dead_worker_verified_by_readback',
+          });
+          continue;
+        }
+
+        const errSignal = `${recErr?.code || ''} ${recErr?.message || ''}`;
+        const deletedTargetErr = Boolean(
+          recErr
+          && /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在|原笔记不可用|code=-9129|原内容已删除|笔记已删除|笔记不存在/i.test(errSignal),
+        );
+        const canSafelyFailDeadAttempt = !reachedSubmit
+          || (latestTask.kind === 'edit' && (Boolean(rec) || deletedTargetErr))
+          || (latestTask.kind === 'publish' && Boolean(rec) && !(Array.isArray(rec.candidates) && rec.candidates.length > 0));
+        if (!canSafelyFailDeadAttempt) continue;
+
+        try {
+          const cur = this.show(latestTask.id).task;
+          if (!['running', 'submitted', 'needs_review'].includes(cur.state)) continue;
+          if (activeProcess(cur.runner_pid) || activeProcess(cur.adapter_pid)) continue;
+          const reasonCode = !reachedSubmit ? 'dead_worker_pre_submit_aborted' : 'dead_worker_readback_unapplied';
+          const reasonMsg = !reachedSubmit
+            ? 'Worker exited after preflight/upload began but before platform submission (auto-reconciled)'
+            : 'Worker exited mid-attempt and platform readback confirmed package was not applied (auto-reconciled)';
+          this.update(
+            cur.id,
+            'failed',
+            {
+              last_error: reasonMsg,
+              last_error_code: reasonCode,
+              adapter_pid: null,
+              phase: reasonCode,
+              phase_at: now(),
+            },
+            reasonCode,
+            { autoHealed: true, reachedSubmit },
+            { expectedStates: ['running', 'submitted', 'needs_review'], expectedAttemptId: cur.attempt_id },
+          );
+          try {
+            resolveAccountWrite({
+              accountUserId: cur.account_user_id,
+              browserProfile: cur.browser_profile,
+              home: this.root,
+              taskId: cur.id,
+              reason: reasonMsg,
+            });
+          } catch {}
+          healed.push({
+            taskId: cur.id,
+            account: cur.account,
+            previousState: 'running',
+            newState: 'failed',
+            reason: reasonCode,
+          });
+        } catch {}
+      }
+    }
     if (reconcileQuotaBlockers) {
       const candidates = this.withReadDatabase(db => {
         const where = ["state = 'needs_review'", 'platform_note_id IS NULL'];
