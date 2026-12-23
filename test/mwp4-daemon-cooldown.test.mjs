@@ -451,3 +451,38 @@ test('summarizePublishError strips noisy media telemetry JSON and surfaces real 
   assert.match(summary, /Pre-submit body mismatch/);
   assert.doesNotMatch(summary, /Replacement media:/);
 });
+
+test('tag_id 79559549 improper medical compliance guard blocks and sanitizes both real incident samples', () => {
+  const psychTitle = '抗抑郁药起效时间窗与规范用药常识';
+  const psychBody = [
+    '鼓起勇气吃上抗抑郁药才三五天，心情没好转，胃里反倒有点泛恶心。',
+    '其实这不是开错药，轻微反胃随餐吃几天大多能适应，通常要连续吃两到四周才显效。',
+  ].join('\n\n');
+  assert.ok(auditTextCompliance(psychTitle, { profile: 'medical-science', surface: 'post.title' }).some(v => v.code === 'improper_medical_psych_rx_coaching'));
+  assert.ok(auditTextCompliance(psychBody, { profile: 'medical-science', surface: 'post.body' }).some(v => v.code === 'improper_medical_psych_rx_coaching'));
+  const cleanPsychTitle = sanitizeMedicalComplianceText(psychTitle);
+  const cleanPsychBody = sanitizeMedicalComplianceText(psychBody, { contextHint: cleanPsychTitle });
+  assert.equal(auditTextCompliance(cleanPsychTitle, { profile: 'medical-science', surface: 'post.title' }).length, 0);
+  assert.equal(auditTextCompliance(cleanPsychBody, { profile: 'medical-science', surface: 'post.body' }).length, 0);
+
+  const hemBody = [
+    '老有人问：大夫我把痔疮割了，是不是一辈子永不复发？三年保证催出新痔疮！',
+    '只要超过五分钟，重力加腹压就会，让痔静脉丛像扎紧橡，皮筋一样急剧充血拉断悬韧带！',
+    '防复发头号免钱神方：早晚，做提肛运动，停，三秒、呼气彻底放松，活血防下垂。',
+    '用纯水湿厕纸温柔，按干，肛门一辈子清清爽爽。',
+    '',
+    '参考资料',
+    '',
+    '',
+    '医学科普仅供参考，具体诊疗请以正规医院面诊为准。',
+  ].join('\n');
+  const hemHits = auditTextCompliance(hemBody, { profile: 'medical-science', surface: 'post.body' });
+  assert.ok(hemHits.some(v => v.code === 'uncertified_doctor_persona_claim'));
+  assert.ok(hemHits.some(v => v.code === 'medical_efficacy_or_drug_absolute'));
+  assert.ok(hemHits.some(v => v.code === 'empty_reference_section'));
+
+  const cleanHem = sanitizeMedicalComplianceText(hemBody);
+  assert.equal(auditTextCompliance(cleanHem, { profile: 'medical-science', surface: 'post.body' }).length, 0);
+  assert.doesNotMatch(cleanHem, /就会，让|橡，皮筋|早晚，做|停，三秒|温柔，按干/);
+  assert.doesNotMatch(cleanHem, /参考资料/);
+});

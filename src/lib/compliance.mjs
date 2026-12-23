@@ -100,6 +100,8 @@ export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint
     out = out.replace(/中国干眼临床诊疗专家共识（\d{4}年）[、，,]?\s*/g, '');
     out = out.replace(/[、，,]\s*中国干眼临床诊疗专家共识（\d{4}年）/g, '');
   }
+  out = out.replace(/参考资料[ \t]*\n(?:[ \t]*\n)+(?=(?:医学科普|健康科普|本内容|$))/g, '');
+  out = out.replace(/\n{3,}/g, '\n\n');
   out = out.replace(/[ \t]{2,}/g, ' ').trim();
   if (maxLen != null && unicodeLength(out) > maxLen) {
     out = [...out].slice(0, maxLen).join('');
@@ -250,6 +252,9 @@ export function auditTextCompliance(text, {
     const fullEyeCtx = `${contextHint || ''}\n${cleaned}`;
     if (DRY_EYE_CONSENSUS_RE.test(cleaned) && !EYE_TOPIC_CONTEXT_RE.test(fullEyeCtx.replaceAll(GUIDELINE_GUARD.citation_term, ''))) {
       record(GUIDELINE_GUARD.code, GUIDELINE_GUARD.citation_term, GUIDELINE_GUARD.citation_term);
+    }
+    if (surface === 'post.body' && /参考资料[ \t]*\n(?:[ \t]*\n)+(?=(?:医学科普|健康科普|本内容|$))/.test(cleaned)) {
+      record('empty_reference_section', '参考资料', '参考资料（空）');
     }
   }
 
