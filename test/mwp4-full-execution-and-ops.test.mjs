@@ -114,8 +114,8 @@ async function startLocalJsonAndArtifactServers({ token, bundles, leasesQueue })
         },
         overview: {
           accounts_meta: {
-            'dr-mie': { status: 'active', publish_station_id: 'PUB-03', display_name: 'Dr.咩🐑' },
-            'traveling-anthropologist': { status: 'active', publish_station_id: 'PUB-03', display_name: '旅行中的人类学家' },
+            'dr-mie': { status: 'active', account_alias: 'medical', compliance_profile: 'medical-science', publish_station_id: 'PUB-03', display_name: 'Dr.咩🐑', banned_topics: ['dr咩', 'dr.咩', 'dr咩纸剧场', '咩医生'] },
+            'traveling-anthropologist': { status: 'active', account_alias: 'anthropologist', compliance_profile: 'humanities-editorial', publish_station_id: 'PUB-03', display_name: '旅行中的人类学家' },
           },
         },
       }));
@@ -653,7 +653,7 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     await fsp.mkdir(diagDir, { recursive: true });
     await fsp.writeFile(path.join(diagDir, 'subtitles.srt'), '1\n00:00:00,000 --> 00:00:02,000\n心，脏与咩医生提醒\n', 'utf8');
     await fsp.writeFile(path.join(diagDir, '小红书文案.txt'), '咩医生科普：提出了。', 'utf8');
-    const diag = await diagnoseEpisodeProsodyAndTypos({ account: 'dr-mie', noteId: '6b1ecea7000000002903c066', bundleDir: diagDir });
+    const diag = await diagnoseEpisodeProsodyAndTypos({ account: 'medical', noteId: '6b1ecea7000000002903c066', bundleDir: diagDir, brandRules: { forbidden_aliases: ['咩医生'] } });
     assert.equal(diag.ok, true);
     assert.equal(diag.needs_revoice_and_reseal, true);
     assert.ok(diag.srt_mid_word_commas.length >= 1);
@@ -712,10 +712,10 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
         return { receipts: [{ label: 'P2-01', status: 'verified', comment_id: '6b1ecea7000000002903c088' }] };
       },
     };
-    const auditRep = await runPatientCommentAudit(mockCommentCtrl, { account: 'dr-mie' });
+    const auditRep = await runPatientCommentAudit(mockCommentCtrl, { account: 'medical' });
     assert.equal(auditRep.summary.unreplied_actionable_count, 1);
     const applyRep = await runPatientCommentApply(mockCommentCtrl, {
-      account: 'dr-mie',
+      account: 'medical',
       plan: {
         account_id: 'dr-mie',
         items: [{
@@ -731,6 +731,25 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     });
     assert.equal(applyRep.ok, true);
     assert.equal(applyRep.status_counts.verified, 1);
+    const deferredBacklog = path.join(tmp, 'deferred-replies.json');
+    const holdRep = await runPatientCommentApply(mockCommentCtrl, {
+      account: 'medical',
+      accountPolicy: { comment_reply_hold_until: '2099-12-31', comment_reply_hold_reason: 'platform_mute_window' },
+      deferredBacklogPath: deferredBacklog,
+      plan: {
+        account_id: 'medical',
+        items: [{
+          label: 'P2-02',
+          note_id: '6b1ecea7000000002903c066',
+          comment_id: '6b1ecea7000000002903c089',
+          xsec_token: 'xsec-tok-2',
+          expected_snippet: '术后随访',
+          reply_text: '术后随访计划需结合病理分期与检验指标由主诊医生综合评估。',
+        }],
+      },
+    });
+    assert.equal(holdRep.status, 'deferred_hold');
+    assert.equal(holdRep.archived.totalDeferred, 1);
 
     // --- 2. original_backfill (original-backfill) ---
     const nowSec = 1_800_000_000;
@@ -753,9 +772,9 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     ]);
 
     const obStateDir = path.join(tmp, 'ob-state');
-    await fsp.mkdir(path.join(obStateDir, 'ledgers', 'dr-mie'), { recursive: true });
+    await fsp.mkdir(path.join(obStateDir, 'ledgers', 'medical'), { recursive: true });
     await fsp.writeFile(
-      path.join(obStateDir, 'ledgers', 'dr-mie', 'content_ledger.json'),
+      path.join(obStateDir, 'ledgers', 'medical', 'content_ledger.json'),
       JSON.stringify({ rows: [{ note_id: '6b1ecea70000000029030001', upgraded_at: '2026-12-22T00:00:00Z' }] }),
     );
     await fsp.rm(pub03UrgentVideoFlagPath('dr-mie'), { force: true }).catch(() => {});
@@ -784,7 +803,7 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
       },
     };
     const obRes = await runOriginalBackfill(mockOrigCtrl, {
-      accounts: 'dr-mie',
+      accounts: 'medical',
       once: true,
       batchSize: 2,
       stateDir: obStateDir,
@@ -793,8 +812,8 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
       useSharedPub03Lock: false,
     });
     assert.equal(obRes.ok, true);
-    assert.equal(obRes.accounts['dr-mie'].session_declared_verified, 1);
-    const stampedLed = JSON.parse(await fsp.readFile(path.join(obStateDir, 'ledgers', 'dr-mie', 'content_ledger.json'), 'utf8'));
+    assert.equal(obRes.accounts['medical'].session_declared_verified, 1);
+    const stampedLed = JSON.parse(await fsp.readFile(path.join(obStateDir, 'ledgers', 'medical', 'content_ledger.json'), 'utf8'));
     assert.equal(stampedLed.rows[0].declared_original, true);
 
     // --- 3 & 4. collection_sync & board_sync (bundled 20-domain taxonomy) ---
@@ -840,7 +859,7 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     };
 
     const colAssign = await runCollectionSync(mockTaxCtrl, {
-      account: 'dr-mie',
+      account: 'medical',
       assignNote: activeNid,
       seriesId: 'thyroid_nodule_theatre',
       ledgerPath: taxLedgerPath,
@@ -850,7 +869,7 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     assert.equal(colAssign.results[0].domainId, 'endocrine_renal_urology');
 
     const brdSync = await runBoardSync(mockTaxCtrl, {
-      account: 'dr-mie',
+      account: 'medical',
       ensureBoards: true,
       backfill: true,
       reorderTouch: true,
@@ -895,7 +914,7 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     // Verify CLI help & dry-run subcommands work via spawned CLI process
     const env = { ...process.env, XHS_OPS_HOME: stewardHome, XHS_OPS_OWNER_HOME: path.join(tmp, 'owners') };
     const { stdout: colCliOut } = await execFileAsync(process.execPath, [
-      CLI_PATH, 'collection-sync', '--account', 'dr-mie', '--dry-run', '--ledger', taxLedgerPath,
+      CLI_PATH, 'collection-sync', '--account', 'medical', '--dry-run', '--ledger', taxLedgerPath,
     ], { env });
     assert.equal(JSON.parse(colCliOut).results[0].domainCount, 10);
   } finally {
@@ -983,18 +1002,18 @@ test('M-WP4 SM-R4 adversarial regression: concurrent lock/CAS contention, interr
     await fsp.mkdir(stg, { recursive: true });
     await fsp.writeFile(
       path.join(stg, '小红书文案.txt'),
-      '【标题】咩医生讲心，脏保健\n【正文】深度改编自Obsidian个人思考笔记，稳赚不赔神药#Dr咩纸剧场\n【话题】#医学科普 #Dr咩纸剧场',
+      '【标题】本医生讲心，脏保健\n【正文】深度改编自Obsidian个人思考笔记，稳赚不赔神药\n【话题】#医学科普 #禁用测试话题',
       'utf8',
     );
     const cleanedCopy = await extractAndSanitizeStagedCopy({
       stageDir: stg,
       staged: { copyFileName: '小红书文案.txt', subtitleFileName: null, bundleDoc: {} },
       lease: { input_payload: { item_id: '01_heart' } },
-      accountMeta: { account_id: 'dr-mie', complianceProfile: 'medical-science' },
+      accountMeta: { account_id: 'demo-med', complianceProfile: 'medical-science', bannedTopics: ['禁用测试话题'] },
     });
-    assert.ok(!cleanedCopy.title.includes('咩医生'));
+    assert.ok(!cleanedCopy.title.includes('本医生'));
     assert.ok(!cleanedCopy.body.includes('Obsidian'));
-    assert.ok(!cleanedCopy.topics.includes('Dr咩纸剧场'));
+    assert.ok(!cleanedCopy.topics.includes('禁用测试话题'));
   } finally {
     await fsp.rm(tmp, { recursive: true, force: true });
   }

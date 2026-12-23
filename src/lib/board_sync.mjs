@@ -120,7 +120,7 @@ export async function runBoardSyncForAccount(controller, accountInput, options =
     const ensuredRes = await controller.boardsEnsure(ident.alias, {
       specs,
       privatizeUnlisted: true,
-      deleteEmptyUnlisted: ident.accountId === 'traveling-anthropologist',
+      deleteEmptyUnlisted: Boolean(options.deleteEmptyUnlisted),
       window: windowMode,
     });
     liveBoards = ensuredRes?.boards || [];

@@ -18,7 +18,7 @@ const DEFAULT_TAXONOMY_URL = new URL('../../assets/topic-domains.v1.json', impor
 const BUNDLED_TAXONOMY = Object.freeze(JSON.parse(readFileSync(DEFAULT_TAXONOMY_URL, 'utf8')));
 
 const CHINESE_DOMAIN_FALLBACK_RULES = {
-  'dr-mie': [
+  medical: [
     ['pediatrics_youth_family', /新生儿|儿童|儿科|宝宝|婴幼儿|川崎病|抽动|性早熟|骨龄|近视防控|OK镜|青少年/i],
     ['womens_perinatal_breast', /妊娠|孕期|产后|备孕|产检|哺乳|乳腺|宫颈|HPV|月经|痛经|多囊|PCOS|围绝经|更年期|盆底|子宫|卵巢/i],
     ['endocrine_renal_urology', /甲状|甲亢|甲减|桥本|优甲乐|垂体|肾上腺|慢性肾|CKD|蛋白尿|血尿|肌酐|肾结石|前列腺|泌尿|尿路感染/i],
@@ -30,7 +30,7 @@ const CHINESE_DOMAIN_FALLBACK_RULES = {
     ['cardio_vascular_metabolic', /肥胖|减肥|减重|司美格鲁肽|替尔泊肽|GLP-1|体重|糖尿病|血糖|胰岛素|高血压|血压|血脂|胆固醇|他汀|痛风|尿酸|冠心病|心梗|支架|房颤|早搏|心电图|心衰|血栓|静脉曲张|抗凝/i],
     ['checkup_onco_firstaid_aging', /体检|防癌|肿瘤标志物|贫血|血常规|药箱|急救|烧烫伤|狂犬|破伤风|中暑|食物中毒|登革热|老年|多重用药|麻醉|围术期/i],
   ],
-  'traveling-anthropologist': [
+  anthropologist: [
     ['ai_tech_engineering', /AI|智能体|Agent|大模型|LLM|数据科学|编程|代码|工作流|算力/i],
     ['mobility_aviation_systems', /航空|民航|飞机|航班|机场|航司|常旅客|明珠|高铁|铁路|新干线|航天|战机/i],
     ['mythology_civilization_history', /神话|山海经|希腊|奥林匹斯|埃及|两河|上古/i],
@@ -41,37 +41,39 @@ const CHINESE_DOMAIN_FALLBACK_RULES = {
     ['gastronomy_hospitality_culture', /酒店|吃吃喝喝|美食|早茶|法餐|咖啡|精酿|饮食|影院|掼蛋|生活小知识/i],
     ['urban_history_fieldwork', /城市史|日本|东京|京都|温泉|旅行|田野/i],
   ],
-  'clinician-pro': [
+  clinician: [
     ['clinical_evidence_ai', /指南|RCT|ctDNA|MRD|dMMR|围术期|GLP-1|SGLT2i|大模型|外部验证|临床|循证/i],
   ],
 };
 
-const ALIAS_TO_CANONICAL_ID = Object.freeze({
-  medical: 'dr-mie',
-  'dr-mie': 'dr-mie',
-  anthropologist: 'traveling-anthropologist',
-  'traveling-anthropologist': 'traveling-anthropologist',
-  clinician: 'clinician-pro',
-  'clinician-pro': 'clinician-pro',
-});
-
-export function resolveAccountIdentity(accountInput, boundAccounts = listAccounts()) {
+export function resolveAccountIdentity(accountInput, boundAccounts = listAccounts(), { accountsConfig = null } = {}) {
   const raw = String(accountInput || '').trim();
-  const canonicalId = ALIAS_TO_CANONICAL_ID[raw] || raw;
-  const preferredAlias = raw === 'dr-mie'
-    ? 'medical'
-    : raw === 'traveling-anthropologist'
-      ? 'anthropologist'
-      : raw === 'clinician-pro'
-        ? 'clinician'
-        : raw;
+  const cfgMap = accountsConfig && typeof accountsConfig === 'object'
+    ? (accountsConfig.accounts && typeof accountsConfig.accounts === 'object' ? accountsConfig.accounts : accountsConfig)
+    : {};
+  let mappedAlias = raw;
+  let canonicalId = raw;
+  if (cfgMap[raw] && typeof cfgMap[raw] === 'object') {
+    mappedAlias = String(cfgMap[raw]?.platforms?.xiaohongshu?.account_alias || cfgMap[raw]?.alias || raw).trim();
+  } else {
+    for (const [cid, entry] of Object.entries(cfgMap)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const entryAlias = String(entry?.platforms?.xiaohongshu?.account_alias || entry?.alias || '').trim();
+      if (entryAlias && entryAlias === raw) {
+        canonicalId = cid;
+        mappedAlias = entryAlias;
+        break;
+      }
+    }
+  }
   const bound = boundAccounts.find((a) => a.alias === raw)
-    || boundAccounts.find((a) => a.alias === preferredAlias)
+    || boundAccounts.find((a) => a.alias === mappedAlias)
     || boundAccounts.find((a) => a.alias === canonicalId)
+    || boundAccounts.find((a) => a.accountId && (a.accountId === raw || a.accountId === canonicalId))
     || null;
   return {
-    accountId: canonicalId,
-    alias: bound?.alias || preferredAlias || canonicalId,
+    accountId: bound?.accountId || canonicalId,
+    alias: bound?.alias || mappedAlias || canonicalId,
     userId: bound?.userId || '',
     profile: bound?.profile || '',
     bound,
@@ -87,8 +89,13 @@ export async function readJsonFileSafe(filePath, fallback = null) {
   }
 }
 
-export function inferDomainFromChineseHint(accountId, noteTitle, legacyCollectionName = '') {
-  const rules = CHINESE_DOMAIN_FALLBACK_RULES[accountId] || [];
+export function inferDomainFromChineseHint(accountIdOrAlias, noteTitle, legacyCollectionName = '') {
+  const key = String(accountIdOrAlias || '').trim().toLowerCase();
+  const rules = CHINESE_DOMAIN_FALLBACK_RULES[key]
+    || (key.includes('clinician') ? CHINESE_DOMAIN_FALLBACK_RULES.clinician : null)
+    || (key.includes('anthropolog') || key.includes('humanities') ? CHINESE_DOMAIN_FALLBACK_RULES.anthropologist : null)
+    || (key.includes('med') ? CHINESE_DOMAIN_FALLBACK_RULES.medical : null)
+    || [...CHINESE_DOMAIN_FALLBACK_RULES.medical, ...CHINESE_DOMAIN_FALLBACK_RULES.anthropologist, ...CHINESE_DOMAIN_FALLBACK_RULES.clinician];
   const combined = `${String(noteTitle || '')} ${String(legacyCollectionName || '')}`.trim();
   if (!combined) return null;
   for (const [domainId, regex] of rules) {
@@ -171,7 +178,7 @@ export async function collectEligibleDomainNotes({
     const nid = String(r.note_id || '').trim().toLowerCase();
     if (!/^[a-f0-9]{24}$/.test(nid)) continue;
     const sid = String(r.series_id || '').trim();
-    const isDead = sid === 'drmie_early_personal_archive'
+    const isDead = sid.endsWith('_personal_archive')
       || Boolean(r.replaced_by_note_id)
       || inactiveStates.has(String(r.status || ''))
       || inactiveStates.has(String(r.platform_note_status || ''))
@@ -215,7 +222,7 @@ export async function collectEligibleDomainNotes({
         if (!/^[a-f0-9]{24}$/.test(nid) || excludedNoteIds.has(nid) || noteToDomain.has(nid)) continue;
         if (String(it.maintenance_status || '') === 'superseded') continue;
         const sid = String(it.series_id || it.seriesId || '').trim();
-        if (sid === 'drmie_early_personal_archive') {
+        if (sid.endsWith('_personal_archive')) {
           excludedNoteIds.add(nid);
           continue;
         }

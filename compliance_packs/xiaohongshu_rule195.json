@@ -71,7 +71,7 @@
       {
         "code": "uncertified_doctor_persona_claim",
         "capture_group": 1,
-        "pattern": "(?:^|[^A-Za-z])(咩医生|本医生|作为(?:一名)?医生|医生亲授|医生级(?:指南|科普|解析)?|大夫我|本大夫|大夫亲授|(?<![住出医])本院|(?<![看找正规科主治])大夫(?:您|说|提醒|建议))",
+        "pattern": "(?:^|[^A-Za-z])(本医生|作为(?:一名)?医生|医生亲授|医生级(?:指南|科普|解析)?|大夫我|本大夫|大夫亲授|(?<![住出医])本院|(?<![看找正规科主治])大夫(?:您|说|提醒|建议))",
         "flags": "gi"
       },
       {
@@ -1610,28 +1610,16 @@
       "replacement_py": "针对性方案"
     },
     {
-      "pattern": "#Dr\\.?\\s*咩纸剧场(?:\\[话题\\]#)?(?=\\s|$)",
-      "flags": "gi",
-      "replacement": "#医学科普",
-      "replacement_py": "#医学科普"
+      "pattern": "(?<!科普)纯英文配音＋中英双语字幕特辑",
+      "flags": "g",
+      "replacement": "{{BRAND_NAME}}纯英文配音＋中英双语字幕特辑",
+      "replacement_py": "{{BRAND_NAME}}纯英文配音＋中英双语字幕特辑"
     },
     {
-      "pattern": "(?<!Dr\\.咩)(?<!Dr咩)纯英文配音＋中英双语字幕特辑",
+      "pattern": "本医生(?:劝|提醒|建议|说)",
       "flags": "g",
-      "replacement": "Dr.咩纯英文配音＋中英双语字幕特辑",
-      "replacement_py": "Dr.咩纯英文配音＋中英双语字幕特辑"
-    },
-    {
-      "pattern": "咩医生(?:劝|提醒|建议|说)",
-      "flags": "g",
-      "replacement": "健康科普提示：",
-      "replacement_py": "健康科普提示："
-    },
-    {
-      "pattern": "咩医生",
-      "flags": "g",
-      "replacement": "循证科普",
-      "replacement_py": "循证科普"
+      "replacement": "{{BRAND_NAME}}健康提示：",
+      "replacement_py": "{{BRAND_NAME}}健康提示："
     },
     {
       "pattern": "消化科医生亲授",

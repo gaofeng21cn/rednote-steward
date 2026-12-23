@@ -50,36 +50,33 @@ const DELETED_NOTE_SIGNAL_RE = /deleted_manuscript_requires_republish|此笔记�
 const NOTE_EDIT_CAP_100024_RE = /note_edit_cap_100024|code=100024|修改次数已达上限|不可继续修改/i;
 const INVALID_TOPIC_PUNCT_RE = /[、，,。！？?｜|：:；;（）()【】[\]+/\\\s]/;
 const MEDIA_KIND_MISMATCH_RE = /media_kind_mismatch|Video notes cannot replace media with images|Video replacement and custom covers require an existing video note|not an image note/i;
-const BANNED_DRMIE_TOPICS = new Set(['dr咩', 'dr.咩', 'dr咩纸剧场', '咩医生', '健康科普提示：']);
+const DEFAULT_BANNED_TOPICS = new Set(['健康科普提示：']);
 
-const DEFAULT_PERSONA_DEFAULTS = Object.freeze({
-  'dr-mie': {
-    alias: 'medical',
-    displayName: 'Dr.咩🐑',
-    complianceProfile: 'medical-science',
+const PROFILE_DEFAULTS = Object.freeze({
+  'medical-science': {
     defaultDeclarations: {},
     dailyQuotaGuard: 50,
+    anchorTopic: '医学科普',
+    fallbackTopics: ['医学科普', '健康科普', '循证医学'],
   },
-  'traveling-anthropologist': {
-    alias: 'anthropologist',
-    displayName: '旅行中的人类学家',
-    complianceProfile: 'humanities-editorial',
+  'humanities-editorial': {
     defaultDeclarations: { original: true },
     dailyQuotaGuard: 50,
+    anchorTopic: '历史人类学',
+    fallbackTopics: ['历史人类学'],
   },
-  'clinician-pro': {
-    alias: 'clinician',
-    displayName: 'Dr.咩Pro',
-    complianceProfile: 'medical-science',
+  'clinical-peer': {
     defaultDeclarations: {},
     dailyQuotaGuard: 5,
+    anchorTopic: '循证医学',
+    fallbackTopics: ['循证医学', '临床指南', '医学科研'],
   },
-});
-
-const ALIAS_TO_ACCOUNT_ID = Object.freeze({
-  medical: 'dr-mie',
-  anthropologist: 'traveling-anthropologist',
-  clinician: 'clinician-pro',
+  general: {
+    defaultDeclarations: {},
+    dailyQuotaGuard: 50,
+    anchorTopic: '科普',
+    fallbackTopics: ['科普'],
+  },
 });
 
 export function resolveWarmupStagePolicy(accountConfig = {}, nowMs = Date.now()) {
@@ -263,15 +260,18 @@ export async function resolveManagedAccountsMetadata({
   ]);
   for (const b of boundList) {
     if (!b?.alias) continue;
-    discoveredIds.add(ALIAS_TO_ACCOUNT_ID[b.alias] || b.alias);
-  }
-  if (discoveredIds.size === 0) {
-    for (const k of Object.keys(DEFAULT_PERSONA_DEFAULTS)) discoveredIds.add(k);
+    const mappedId = b.accountId
+      || Object.keys(cfgAccounts || {}).find((cid) => {
+        const entry = cfgAccounts[cid];
+        return entry && typeof entry === 'object' && (entry.alias === b.alias || entry?.platforms?.xiaohongshu?.account_alias === b.alias);
+      })
+      || Object.keys(hubMeta || {}).find((cid) => hubMeta[cid]?.account_alias === b.alias || hubMeta[cid]?.alias === b.alias)
+      || b.alias;
+    discoveredIds.add(mappedId);
   }
 
   const out = {};
   for (const aid of discoveredIds) {
-    const preset = DEFAULT_PERSONA_DEFAULTS[aid] || {};
     const cEntry = (cfgAccounts && typeof cfgAccounts[aid] === 'object') ? cfgAccounts[aid] : {};
     const hAcct = hubAccounts[aid] || {};
     const hMeta = hubMeta[aid] || {};
@@ -280,7 +280,8 @@ export async function resolveManagedAccountsMetadata({
     const alias = String(
       cEntry?.platforms?.xiaohongshu?.account_alias
       || cEntry?.alias
-      || preset.alias
+      || hMeta.account_alias
+      || hMeta.alias
       || aid,
     ).trim();
     const bound = boundList.find((b) => b.alias === alias)
@@ -299,26 +300,27 @@ export async function resolveManagedAccountsMetadata({
       || hAcct.display_name
       || hMeta.display_name
       || bound?.name
-      || preset.displayName
       || aid,
     ).trim();
 
     const inferCompliance = () => {
       if (cEntry.compliance_profile) return String(cEntry.compliance_profile);
-      if (preset.complianceProfile) return preset.complianceProfile;
-      if (aid.includes('mie') || aid.includes('clinician') || alias === 'medical' || alias === 'clinician') {
+      if (hMeta.compliance_profile) return String(hMeta.compliance_profile);
+      if (alias === 'medical' || alias === 'clinician' || aid.includes('clinician') || aid.includes('med')) {
         return 'medical-science';
       }
-      if (aid.includes('anthropologist') || alias === 'anthropologist') {
+      if (alias === 'anthropologist' || aid.includes('anthropolog') || aid.includes('humanities')) {
         return 'humanities-editorial';
       }
       return 'general';
     };
+    const complianceProfile = inferCompliance();
+    const profilePreset = PROFILE_DEFAULTS[complianceProfile] || PROFILE_DEFAULTS.general;
 
     const baseCap = Number(
       cEntry?.platforms?.xiaohongshu?.daily_publish_quota_guard
       ?? cEntry?.daily_quota_guard
-      ?? preset.dailyQuotaGuard
+      ?? profilePreset.dailyQuotaGuard
       ?? 50,
     );
     const warmupPolicy = cEntry.warmup_policy || (hWarm
@@ -343,10 +345,17 @@ export async function resolveManagedAccountsMetadata({
       status,
       publish_station_id: stationId,
       display_name: displayName,
-      complianceProfile: inferCompliance(),
+      complianceProfile,
+      bannedTopics: Array.isArray(cEntry.banned_topics)
+        ? cEntry.banned_topics
+        : (Array.isArray(hMeta.banned_topics) ? hMeta.banned_topics : []),
+      anchorTopic: String(cEntry.anchor_topic || hMeta.anchor_topic || profilePreset.anchorTopic || '').trim(),
+      defaultTopics: Array.isArray(cEntry.default_topics)
+        ? cEntry.default_topics
+        : (Array.isArray(hMeta.default_topics) ? hMeta.default_topics : profilePreset.fallbackTopics),
       defaultDeclarations: cEntry?.platforms?.xiaohongshu?.default_declarations
         || cEntry.default_declarations
-        || preset.defaultDeclarations
+        || profilePreset.defaultDeclarations
         || {},
       dailyQuotaGuard: hAcct.warmup_daily_cap != null ? Number(hAcct.warmup_daily_cap) : baseCap,
       warmup_policy: warmupPolicy,
@@ -371,27 +380,27 @@ export function parseEpisodeNumber(itemId, title = '') {
   return 1;
 }
 
-function filterDrMieTopics(rawList) {
+function filterBannedTopics(rawList, bannedTopics = [], fallbackTopics = ['医学科普']) {
+  const bannedSet = new Set([
+    ...DEFAULT_BANNED_TOPICS,
+    ...(bannedTopics || []).map((x) => String(x || '').trim().toLowerCase().replace(/\./g, '').replace(/\s+/g, '')),
+  ]);
   const cleaned = (rawList || [])
     .map((x) => String(x || '').trim().replace(/^#+/, ''))
-    .filter((x) => x && !BANNED_DRMIE_TOPICS.has(x.toLowerCase().replace(/\./g, '').replace(/\s+/g, '')));
-  return cleaned.length ? cleaned : ['医学科普', '健康科普', '循证医学'];
+    .filter((x) => x && !bannedSet.has(x.toLowerCase().replace(/\./g, '').replace(/\s+/g, '')));
+  return cleaned.length ? cleaned : [...fallbackTopics];
 }
 
-export function splitTieredTopics(accountId, rawTopics = []) {
+export function splitTieredTopics(accountId, rawTopics = [], { complianceProfile = '', anchorTopic = '', bannedTopics = [], fallbackTopics = null } = {}) {
+  const profile = complianceProfile
+    || (String(accountId || '').includes('clinician') ? 'clinical-peer'
+      : (String(accountId || '').includes('humanities') || String(accountId || '').includes('anthropolog') ? 'humanities-editorial' : 'general'));
+  const pDef = PROFILE_DEFAULTS[profile] || PROFILE_DEFAULTS.general;
   let cleaned = (rawTopics || [])
     .map((x) => String(x || '').trim().replace(/^#+/, ''))
     .filter((x) => x && !INVALID_TOPIC_PUNCT_RE.test(x) && [...x].length <= 14);
-
-  let anchor;
-  if (accountId === 'dr-mie') {
-    cleaned = filterDrMieTopics(cleaned);
-    anchor = '医学科普';
-  } else if (accountId.includes('clinician')) {
-    anchor = '循证医学';
-  } else {
-    anchor = cleaned.includes('历史人类学') || !cleaned.length ? '历史人类学' : cleaned[0];
-  }
+  cleaned = filterBannedTopics(cleaned, bannedTopics, fallbackTopics || pDef.fallbackTopics);
+  const anchor = String(anchorTopic || pDef.anchorTopic || cleaned[0] || '科普').trim();
   if (!cleaned.includes(anchor)) cleaned.unshift(anchor);
   const dedup = [...new Set(cleaned)].slice(0, 10);
   return {
@@ -469,15 +478,11 @@ export async function extractAndSanitizeStagedCopy({
     rawTopics = fallbackNote.topics.map((t) => (typeof t === 'object' ? t.name : t)).filter(Boolean);
   }
 
-  if (accountId === 'dr-mie') {
-    body = body.replace(/(?:\s+|^)#(?:Dr\.?\s*咩纸剧场)(?:\[话题\]#)?\s*$/i, '').trimEnd();
-    rawTopics = filterDrMieTopics(rawTopics);
-  } else if (accountId === 'clinician-pro') {
-    body = body.replace(/(?:\s+|^)#(?:Dr咩Pro|Dr咩纸剧场)(?:\[话题\]#)?\s*$/i, '').trimEnd();
-    if (!rawTopics.length) rawTopics = ['循证医学', '临床指南', '医学科研'];
-  } else if (!rawTopics.length) {
-    rawTopics = ['历史人类学'];
-  }
+  const bannedTopics = Array.isArray(accountMeta?.bannedTopics) ? accountMeta.bannedTopics : [];
+  const defaultTopics = Array.isArray(accountMeta?.defaultTopics) && accountMeta.defaultTopics.length
+    ? accountMeta.defaultTopics
+    : (PROFILE_DEFAULTS[profile]?.fallbackTopics || ['科普']);
+  rawTopics = filterBannedTopics(rawTopics, bannedTopics, defaultTopics);
 
   body = body
     .replace(/Obsidian个人思考笔记/gi, '田野思考笔记')
@@ -518,7 +523,12 @@ export async function extractAndSanitizeStagedCopy({
   if (!title.trim()) title = '科普笔记';
   if (!body.trim()) body = title;
 
-  const tiered = splitTieredTopics(accountId, rawTopics);
+  const tiered = splitTieredTopics(accountId, rawTopics, {
+    complianceProfile: profile,
+    anchorTopic: accountMeta?.anchorTopic || '',
+    bannedTopics,
+    fallbackTopics: defaultTopics,
+  });
   const copySha256 = createHash('sha256')
     .update(`${title}\n${body}\n${tiered.topics.join(',')}`, 'utf8')
     .digest('hex');
