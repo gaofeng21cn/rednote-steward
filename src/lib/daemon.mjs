@@ -1546,7 +1546,22 @@ export async function runPrimaryMatrixHttpCycle({
   };
   activeSession.liveEditsVerified = activeSession.liveEditsVerified || {};
   activeSession.publishesVerified = activeSession.publishesVerified || {};
+  activeSession.prefetchHits = activeSession.prefetchHits || {};
   activeSession.lastWriteAtMs = activeSession.lastWriteAtMs || {};
+
+  function triggerAccountPrefetch(aid, allowedKinds) {
+    if (dryRun || !matrixProvider?.peekPublishLeases || !matrixProvider?.artifacts?.prefetchLeaseBundle) return;
+    if (!Array.isArray(allowedKinds) || !allowedKinds.length) return;
+    matrixProvider.peekPublishLeases({ accountId: aid, actionKinds: allowedKinds, limit: 1 })
+      .then((cands) => {
+        const next = cands?.[0];
+        if (!next?.artifact_uri) return;
+        matrixProvider.artifacts.prefetchLeaseBundle(next, {
+          includeVideo: next.action_kind !== 'swap_cover',
+        });
+      })
+      .catch(() => {});
+  }
 
   if (!dryRun && !skipOpencliHealthCheck) {
     await ensureOpencliBridgeHealthy().catch(() => {});
@@ -1663,6 +1678,7 @@ export async function runPrimaryMatrixHttpCycle({
               : 'idle_ready'))),
       live_edits_verified_in_session: Number(activeSession.liveEditsVerified[aid] || 0),
       publishes_verified_in_session: Number(activeSession.publishesVerified[aid] || 0),
+      prefetch_hits_in_session: Number(activeSession.prefetchHits[aid] || 0),
     };
 
     if (
@@ -1693,16 +1709,18 @@ export async function runPrimaryMatrixHttpCycle({
         ? Number(minWriteIntervalMs)
         : (45_000 + Math.floor(Math.random() * 10_000));
       const lastWrite = Number(activeSession.lastWriteAtMs[aid] || 0);
-      if (pacingTargetMs > 0 && lastWrite > 0 && (Date.now() - lastWrite) < pacingTargetMs) {
-        accountsStatus[aid].dispatch_state = 'anti_risk_pacing_45_55s';
-        return null;
-      }
-
       const allowedKinds = baseKinds.filter((k) => {
         if ((k === 'publish_new' || k === 'republish_deleted') && !canPublishNew) return false;
         if (guardMachine.isActionCircuitOpen(k).open) return false;
         return true;
       });
+      if (pacingTargetMs > 0 && lastWrite > 0 && (Date.now() - lastWrite) < pacingTargetMs) {
+        accountsStatus[aid].dispatch_state = 'anti_risk_pacing_45_55s';
+        // Overlap next episode bundle download from :18926 during the natural 45–55s anti-risk pacing window.
+        triggerAccountPrefetch(aid, allowedKinds);
+        return null;
+      }
+
       if (!allowedKinds.length) {
         accountsStatus[aid].dispatch_state = canPublishNew ? 'all_actions_circuit_open' : 'warmup_or_daily_cap_edits_only_idle';
         return null;
@@ -1751,11 +1769,16 @@ export async function runPrimaryMatrixHttpCycle({
           verifyCoverSsimFn,
           enablePostPublishHooks,
         });
+        if (res?.prefetchHit) {
+          activeSession.prefetchHits[aid] = Number(activeSession.prefetchHits[aid] || 0) + 1;
+        }
         accountsStatus[aid].live_edits_verified_in_session = Number(activeSession.liveEditsVerified[aid] || 0);
         accountsStatus[aid].publishes_verified_in_session = Number(activeSession.publishesVerified[aid] || 0);
+        accountsStatus[aid].prefetch_hits_in_session = Number(activeSession.prefetchHits[aid] || 0);
         accountsStatus[aid].dispatch_state = res.ok
           ? (res.fastFailedDeletedNote ? `sealed_deleted:${res.noteId}` : `verified:${lease.action_kind}:${res.noteId || 'dry_run'}`)
           : `error:${lease.action_kind}:${String(res.error || '').slice(0, 100)}`;
+        triggerAccountPrefetch(aid, allowedKinds);
         return res;
       } finally {
         await multiLock.release();

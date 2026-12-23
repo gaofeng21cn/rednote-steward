@@ -900,6 +900,21 @@ export class MatrixHttpTaskProvider {
     return leases[0] || null;
   }
 
+  async peekPublishLeases({ accountId = null, actionKinds = ['republish_deleted', 'swap_video', 'swap_cover', 'publish_new'], limit = 2 } = {}) {
+    if (!this.client.configured) return [];
+    try {
+      const qs = new URLSearchParams();
+      if (accountId) qs.set('account_id', String(accountId));
+      if (Array.isArray(actionKinds) && actionKinds.length) qs.set('action_kinds', actionKinds.join(','));
+      qs.set('limit', String(Math.max(1, Math.min(8, Number(limit) || 2))));
+      const res = await this.client.requestJson('GET', `/v1/leases/peek?${qs.toString()}`, null, { timeoutMs: 4000 });
+      if (res.status !== 200 || !Array.isArray(res.body?.leases)) return [];
+      return res.body.leases;
+    } catch {
+      return [];
+    }
+  }
+
   async heartbeatLease(leaseId, claimToken, { extendSec = 300 } = {}) {
     if (!this.client.configured || !leaseId || !claimToken) return { ok: false };
     const res = await this.client.requestJson('POST', '/v1/leases/heartbeat', {
