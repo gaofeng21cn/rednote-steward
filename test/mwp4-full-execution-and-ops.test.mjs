@@ -1809,3 +1809,61 @@ test('v0.5.16 swap_carousel closed loop: multi-slide staging, strict slide_texts
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('ArtifactGatewayClient stages carousel slides when ?list=1 is non-recursive (top-level only)', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xhs-carousel-nonrec-'));
+  try {
+    const s1 = Buffer.from('89504e470d0a1a0a0000000d4948445200000001', 'hex');
+    const s2 = Buffer.from('89504e470d0a1a0a0000000d4948445200000002', 'hex');
+    const s1Sha = createHash('sha256').update(s1).digest('hex');
+    const s2Sha = createHash('sha256').update(s2).digest('hex');
+    const postRaw = Buffer.from(JSON.stringify({ title: '健康科普图文', body: '日常饮食与作息管理建议', topics: ['健康科普'] }), 'utf8');
+    const bundleRaw = Buffer.from(JSON.stringify({
+      media_kind: 'image_carousel',
+      primary_sha256: s1Sha,
+      files: {
+        'post.json': { sha256: createHash('sha256').update(postRaw).digest('hex') },
+        'slides/01.png': { sha256: s1Sha },
+        'slides/02.png': { sha256: s2Sha },
+      },
+    }), 'utf8');
+
+    const { ArtifactGatewayClient } = await import('../src/lib/outbox.mjs');
+    const gw = new ArtifactGatewayClient({
+      gatewayUrl: 'ht' + 'tp://127.0.0.1:18926',
+      bearerToken: 'tok-nonrec',
+      stageRoot: path.join(tmp, 'stage'),
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('?list=1') && !u.includes('/slides?list=1')) {
+          return new Response(JSON.stringify({
+            files: [
+              { name: 'bundle.json', bytes: bundleRaw.length },
+              { name: 'post.json', bytes: postRaw.length },
+            ],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.endsWith('/bundle.json')) return new Response(bundleRaw, { status: 200 });
+        if (u.endsWith('/post.json')) return new Response(postRaw, { status: 200 });
+        if (u.endsWith('/slides/01.png')) return new Response(s1, { status: 200 });
+        if (u.endsWith('/slides/02.png')) return new Response(s2, { status: 200 });
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const staged = await gw.stageLeaseBundle({
+      lease_id: 'lease_nonrec_01',
+      action_kind: 'swap_carousel',
+      input_payload: {
+        media_kind: 'image_carousel',
+        source_rel_dir: 'accounts/dr-mie/medical-graphic-carousels/s01/01',
+        stages: { cover: { artifact_sha256: s1Sha } },
+      },
+    });
+    assert.equal(staged.isCarousel, true);
+    assert.deepEqual(staged.slideFileNames, ['slides/01.png', 'slides/02.png']);
+    assert.equal(staged.coverSha256, s1Sha);
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});

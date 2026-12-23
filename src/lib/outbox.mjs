@@ -540,6 +540,34 @@ export class ArtifactGatewayClient {
         bytesDownloaded += dl.bytes;
         filesDownloaded.push({ name: entry.name, bytes: dl.bytes, sha256: dl.sha256, relUri });
       }
+      if (carouselMode && !filesDownloaded.some((f) => /^slides\/[^/]+\.(?:png|jpg|jpeg|webp)$/i.test(f.name))) {
+        let slideEntries = [];
+        try {
+          const bDoc = JSON.parse(await fsp.readFile(path.join(tmpBuildDir, 'bundle.json'), 'utf8'));
+          const fMap = bDoc?.files || {};
+          const relKeys = Object.keys(fMap)
+            .filter((k) => /^slides\/[^/]+\.(?:png|jpg|jpeg|webp)$/i.test(k))
+            .sort();
+          slideEntries = relKeys.map((k) => ({ name: k, rel_uri: `${bundleRelDir}/${k}` }));
+        } catch {}
+        if (!slideEntries.length) {
+          try {
+            const sub = await this.listBundleFiles(`${bundleRelDir}/slides`);
+            slideEntries = (sub.files || [])
+              .filter((f) => f?.name && !f.name.includes('/') && /\.(?:png|jpg|jpeg|webp)$/i.test(f.name))
+              .sort((a, b) => a.name.localeCompare(b.name))
+              .map((f) => ({
+                name: `slides/${f.name}`,
+                rel_uri: f.rel_uri || `${bundleRelDir}/slides/${f.name}`,
+              }));
+          } catch {}
+        }
+        for (const sEntry of slideEntries) {
+          const dl = await this._downloadArtifactToFile(baseUrl, sEntry.rel_uri, path.join(tmpBuildDir, sEntry.name));
+          bytesDownloaded += dl.bytes;
+          filesDownloaded.push({ name: sEntry.name, bytes: dl.bytes, sha256: dl.sha256, relUri: sEntry.rel_uri });
+        }
+      }
       const verified = await this._verifyStagedDirectory(tmpBuildDir, lease, {
         includeVideo: carouselMode ? false : includeVideo,
         isCarousel: carouselMode,
