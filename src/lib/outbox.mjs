@@ -543,7 +543,7 @@ export class ArtifactGatewayClient {
       if (carouselMode && !filesDownloaded.some((f) => /^slides\/[^/]+\.(?:png|jpg|jpeg|webp)$/i.test(f.name))) {
         let slideEntries = [];
         try {
-          const bDoc = JSON.parse(await fsp.readFile(path.join(tmpBuildDir, bundle.json), utf8));
+          const bDoc = JSON.parse(await fsp.readFile(path.join(tmpBuildDir, 'bundle.json'), 'utf8'));
           const fMap = bDoc?.files || {};
           const relKeys = Object.keys(fMap)
             .filter((k) => /^slides\/[^/]+\.(?:png|jpg|jpeg|webp)$/i.test(k))
@@ -554,7 +554,7 @@ export class ArtifactGatewayClient {
           try {
             const sub = await this.listBundleFiles(`${bundleRelDir}/slides`);
             slideEntries = (sub.files || [])
-              .filter((f) => f?.name && !f.name.includes(/) && /\.(?:png|jpg|jpeg|webp)$/i.test(f.name))
+              .filter((f) => f?.name && !f.name.includes('/') && /\.(?:png|jpg|jpeg|webp)$/i.test(f.name))
               .sort((a, b) => a.name.localeCompare(b.name))
               .map((f) => ({
                 name: `slides/${f.name}`,

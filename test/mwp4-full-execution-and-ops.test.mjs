@@ -1828,6 +1828,7 @@ test('ArtifactGatewayClient stages carousel slides when ?list=1 is non-recursive
       },
     }), 'utf8');
 
+    const { ArtifactGatewayClient } = await import('../src/lib/outbox.mjs');
     const gw = new ArtifactGatewayClient({
       gatewayUrl: 'ht' + 'tp://127.0.0.1:18926',
       bearerToken: 'tok-nonrec',
