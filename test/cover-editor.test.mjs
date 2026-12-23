@@ -377,3 +377,157 @@ test('verifyCoverPreview rejects first-frame fallback mismatch and passes when C
   });
   assert.equal(ok.matched, true);
 });
+
+test('applyCover recovers when cover-edit-entry and its wrapper start hidden until synthetic hover reveal', async () => {
+  const { page, observed } = advancedCoverPage({ fixedModal: true, requireTabSwitch: true, mojito: false });
+  const originalEvaluate = page.evaluate;
+  const wrapperStyle = { display: 'none', visibility: 'hidden', opacity: '0' };
+  const entryStyle = { display: 'none', visibility: 'hidden', opacity: '0' };
+  let hoverCalls = 0;
+  let revealApplied = false;
+  page.hover = async () => {
+    hoverCalls += 1;
+  };
+  page.evaluate = async source => {
+    if (source.includes('return { count: entries.length, visible };')) {
+      const visible = revealApplied || (entryStyle.display !== 'none' && entryStyle.visibility !== 'hidden' && entryStyle.opacity !== '0'
+        && wrapperStyle.display !== 'none' && wrapperStyle.visibility !== 'hidden' && wrapperStyle.opacity !== '0');
+      return { count: 1, visible: [visible] };
+    }
+    if (source.includes('let anc = entry?.parentElement;')) {
+      entryStyle.display = 'flex';
+      entryStyle.visibility = 'visible';
+      entryStyle.opacity = '1';
+      wrapperStyle.display = 'block';
+      wrapperStyle.visibility = 'visible';
+      wrapperStyle.opacity = '1';
+      revealApplied = true;
+      return true;
+    }
+    return originalEvaluate(source);
+  };
+  const result = await applyCover(page, '/synthetic/cover.png', { verifyPreview: false });
+  assert.ok(hoverCalls >= 2);
+  assert.equal(revealApplied, true);
+  assert.equal(wrapperStyle.display, 'block');
+  assert.equal(wrapperStyle.visibility, 'visible');
+  assert.equal(entryStyle.display, 'flex');
+  assert.equal(observed.uploads, 1);
+  assert.equal(result.editorMode, 'legacy');
+});
+
+test('applyCover reveals hidden ancestor style nodes via real vm evaluation', async () => {
+  let opened = false;
+  let closed = false;
+  let uploadedReady = false;
+  const node = props => Object.defineProperties({
+    attributes: {},
+    style: { display: 'block', visibility: 'visible', opacity: '1' },
+    classList: { contains: () => false },
+    setAttribute(k, v) { this.attributes[k] = v; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    hasAttribute(k) { return Object.hasOwn(this.attributes, k); },
+    getAttribute(k) { return this.attributes[k] ?? null; },
+    getBoundingClientRect() { return { left: 10, top: 20, width: 80, height: 30 }; },
+  }, Object.getOwnPropertyDescriptors(props));
+
+  const preview = node({
+    className: 'default',
+    classList: { contains: name => name === 'default' },
+    style: { display: 'block', visibility: 'visible', opacity: '1', backgroundImage: 'url("https://example.invalid/before.jpg")' },
+    dispatchEvent() {},
+    scrollIntoView() {},
+  });
+  const previewBox = node({
+    className: 'cover-plugin-preview',
+    classList: { contains: name => name === 'cover-plugin-preview' },
+  });
+  const hiddenWrap = node({
+    style: { display: 'none', visibility: 'hidden', opacity: '0' },
+    parentElement: previewBox,
+  });
+  const entry = node({
+    style: { display: 'none', visibility: 'hidden', opacity: '0' },
+    parentElement: hiddenWrap,
+    querySelector: () => null,
+    dispatchEvent() { opened = true; },
+  });
+  const input = node({
+    accept: 'image/png,image/jpeg',
+    files: [],
+    closest: sel => sel?.includes('dialog') || sel?.includes('modal') ? dialog : null,
+  });
+  const clearBtn = node({
+    attributes: { 'aria-label': '清除已上传封面' },
+    getBoundingClientRect: () => (uploadedReady ? { left: 10, top: 10, width: 24, height: 24 } : { width: 0, height: 0 }),
+  });
+  const confirmBtn = node({
+    innerText: '完成',
+    disabled: false,
+    click() {
+      closed = true;
+      preview.style.backgroundImage = 'url("https://sns-img-bd.xhscdn.com/custom-cover.jpg")';
+    },
+  });
+  const dialog = node({
+    className: 'd-modal',
+    getBoundingClientRect: () => (opened && !closed ? { left: 0, top: 0, width: 600, height: 500 } : { width: 0, height: 0 }),
+    contains: el => el === input,
+    querySelector: sel => sel === '[aria-label="清除已上传封面"]' && uploadedReady ? clearBtn : null,
+    querySelectorAll(sel) {
+      if (sel === 'input[type="file"]') return [input];
+      if (sel === 'img') return [];
+      if (sel === '[class*="loading"], [class*="uploading"]') return [];
+      if (sel === 'button, [role="button"]') return [...(uploadedReady ? [clearBtn] : []), confirmBtn];
+      return [];
+    },
+  });
+  const all = [preview, previewBox, hiddenWrap, entry, input, clearBtn, confirmBtn, dialog];
+  const document = {
+    querySelector(sel) {
+      if (sel.startsWith('.cover-plugin-preview .default[style')) return preview;
+      if (sel === '[data-steward-cover-preview="true"]') return preview;
+      if (sel === '.cover-plugin-preview .cover-edit-entry') return entry;
+      if (sel === 'input[data-rednote-cover-input="true"]') return input.attributes['data-rednote-cover-input'] ? input : null;
+      if (sel === '[data-rednote-cover-dialog="true"]') return dialog.attributes['data-rednote-cover-dialog'] ? dialog : null;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.startsWith('[data-steward-cover-preview]')) return all;
+      if (sel.includes('.cover-plugin-preview .default')) return [preview];
+      if (sel === '.cover-plugin-preview .cover-edit-entry') return [entry];
+      if (sel === 'input[type="file"]') return [input];
+      if (sel.startsWith('[role="dialog"]')) return opened && !closed ? [dialog] : [];
+      if (sel === 'button, [role="button"]') return [confirmBtn];
+      return [];
+    },
+  };
+  const page = {
+    evaluate: async source => {
+      const result = vm.runInNewContext(`(${source})`, {
+        document,
+        window: {},
+        getComputedStyle: el => {
+          if (el === entry && (hiddenWrap.style.display === 'none' || hiddenWrap.style.visibility === 'hidden' || hiddenWrap.style.opacity === '0')) {
+            return { display: 'none', visibility: 'hidden', opacity: '0' };
+          }
+          return el.style || { display: 'block', visibility: 'visible', opacity: '1' };
+        },
+        MouseEvent: class { constructor(t, o) { this.type = t; this.options = o; } },
+      });
+      return typeof result === 'function' ? result() : result;
+    },
+    hover: async () => {},
+    setFileInput: async (files) => {
+      input.files = [{ name: path.basename(files[0]) }];
+      uploadedReady = true;
+    },
+    wait: async () => {},
+  };
+  const result = await applyCover(page, '/synthetic/cover.png', { verifyPreview: false });
+  assert.equal(hiddenWrap.style.display, 'block');
+  assert.equal(hiddenWrap.style.visibility, 'visible');
+  assert.equal(hiddenWrap.style.opacity, '1');
+  assert.equal(entry.style.display, 'flex');
+  assert.equal(result.editorMode, 'mojito');
+});

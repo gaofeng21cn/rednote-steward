@@ -295,6 +295,26 @@ test('classifyPublishFailure routes inventory DOM load errors to selector_drift 
   assert.equal(res2.quarantineEpisode, false);
 });
 
+test('classifyPublishFailure routes custom cover unavailable errors to selector_drift without quarantining episodes', () => {
+  const res1 = classifyPublishFailure('The custom cover control is unavailable; the cover stage remains unsubmitted ({"count":1,"visible":[false]})');
+  assert.deepEqual(res1, {
+    kind: 'selector_drift',
+    category: 'selector_failure',
+    selectorKey: 'creator_cover_edit_entry',
+    quarantineEpisode: false,
+    pauseAccountOnly: false,
+  });
+
+  const res2 = classifyPublishFailure(new Error('The custom cover preview is unavailable; the cover stage remains unsubmitted'));
+  assert.deepEqual(res2, {
+    kind: 'selector_drift',
+    category: 'selector_failure',
+    selectorKey: 'creator_cover_edit_entry',
+    quarantineEpisode: false,
+    pauseAccountOnly: false,
+  });
+});
+
 test('deleted_on_platform allows only republish_deleted and promotes solely with allowRepublishPromotion', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-repub-'));
   try {

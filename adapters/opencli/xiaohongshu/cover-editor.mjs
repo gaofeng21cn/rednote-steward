@@ -339,7 +339,7 @@ export async function applyCover(page, cover, {
         card.scrollIntoView({ block: 'center', behavior: 'instant' });
       }
       for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
-        const EventType = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+        const EventType = (type.startsWith('pointer') && typeof PointerEvent === 'function') ? PointerEvent : MouseEvent;
         card.dispatchEvent(new EventType(type, { bubbles: true, view: window }));
       }
       const entry = document.querySelector('.cover-plugin-preview .cover-edit-entry');
@@ -347,6 +347,18 @@ export async function applyCover(page, cover, {
         entry.style.display = 'flex';
         entry.style.visibility = 'visible';
         entry.style.opacity = '1';
+      }
+      let anc = entry?.parentElement;
+      for (let depth = 0; anc && depth < 6 && anc !== card && !(anc.classList?.contains?.('cover-plugin-preview')); depth += 1) {
+        if (anc.style && typeof getComputedStyle === 'function') {
+          const cs = getComputedStyle(anc);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) {
+            if (cs.display === 'none') anc.style.display = 'block';
+            anc.style.visibility = 'visible';
+            anc.style.opacity = '1';
+          }
+        }
+        anc = anc.parentElement;
       }
       return true;
     })()`).catch(() => {});
@@ -358,20 +370,22 @@ export async function applyCover(page, cover, {
     await fireSyntheticCoverHover();
   }
   console.error('Cover stage: hover completed');
-  let hoverFallbackFired = false;
+  let hoverFallbackAttempts = 0;
+  let lastHoverFallbackAt = 0;
   try {
     await waitFor(page, async () => {
       const entry = await page.evaluate(coverEntry);
       if (entry?.count === 1 && entry.visible?.[0] === true) return true;
-      if (!hoverFallbackFired && entry?.count === 1) {
-        hoverFallbackFired = true;
+      if (entry?.count === 1 && hoverFallbackAttempts < 3 && (hoverFallbackAttempts === 0 || Date.now() - lastHoverFallbackAt >= 2_000)) {
+        hoverFallbackAttempts += 1;
+        lastHoverFallbackAt = Date.now();
         try { await page.hover(previewSelector, { nth: 0, firstOnMulti: false }); } catch {}
         await fireSyntheticCoverHover();
         const entryAfter = await page.evaluate(coverEntry);
         return entryAfter?.count === 1 && entryAfter.visible?.[0] === true;
       }
       return false;
-    }, 8_000, 400, 'visible custom cover control');
+    }, 12_000, 400, 'visible custom cover control');
   } catch {
     const state = await page.evaluate(coverEntry);
     throw new CommandExecutionError(`The custom cover control is unavailable; the cover stage remains unsubmitted (${JSON.stringify(state)})`);
