@@ -4,12 +4,12 @@
   "product": "rednote-steward",
   "version": "0.5.11",
   "sourceRevision": "87198b44cc9089a6df9cdf0478a55804edca6a71",
-  "sourceDirty": false,
-  "generatedAt": "2026-12-22T23:34:55.321Z",
+  "sourceDirty": true,
+  "generatedAt": "2026-12-23T00:17:56.799Z",
   "content": {
     "algorithm": "sha256",
     "canonicalization": "ordered_path_length_file_length_bytes",
-    "digest": "sha256:9239021dc6601703d08259311a691a9c546d006c452c2486ea1986bd9728a548",
+    "digest": "sha256:eb92ec4113810d245d735c0c9e26683b2160c02683510b48ddb4367232204e74",
     "files": 108
   },
   "dependencies": {

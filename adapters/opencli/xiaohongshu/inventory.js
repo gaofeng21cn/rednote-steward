@@ -71,6 +71,18 @@ function inventoryTotalScript() {
   })()`;
 }
 
+export function emptyStateScript() {
+  return `(() => {
+    const pattern = /暂无笔记|还没有.*笔记|没有发布.*笔记|没有找到相关笔记/;
+    const elements = Array.from(document.querySelectorAll('[class*="empty"]'));
+    if (elements.some(element => element.offsetParent !== null && pattern.test(element.innerText || ''))) {
+      return true;
+    }
+    const bodyText = document.body?.innerText || '';
+    return /笔记管理/.test(bodyText) && pattern.test(bodyText);
+  })()`;
+}
+
 cli({
   site: 'xiaohongshu',
   name: 'inventory',
@@ -94,11 +106,7 @@ cli({
 
     await page.goto(MANAGER_URL);
     await page.wait({ time: 2 });
-    const checkEmpty = async () => Boolean(await page.evaluate(`(() => {
-      const elements = Array.from(document.querySelectorAll('[class*="empty"]'));
-      return elements.some(element => element.offsetParent !== null &&
-        /暂无笔记|还没有.*笔记|没有发布.*笔记/.test(element.innerText || ''));
-    })()`));
+    const checkEmpty = async () => Boolean(await page.evaluate(emptyStateScript()));
     const readShellAndNotes = async () => {
       const currentUrl = String(await page.evaluate('location.href'));
       if (/login|passport/i.test(currentUrl)) throw new AuthRequiredError('creator.xiaohongshu.com');
