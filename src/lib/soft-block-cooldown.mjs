@@ -251,6 +251,7 @@ CREATE TABLE IF NOT EXISTS episode_guard_states (
   epoch INTEGER NOT NULL DEFAULT 1,
   fail_count INTEGER NOT NULL DEFAULT 0,
   quarantined_digest TEXT,
+  verified_digest TEXT,
   cooldown_until TEXT,
   last_error TEXT,
   updated_at TEXT NOT NULL
@@ -274,6 +275,8 @@ CREATE INDEX IF NOT EXISTS idx_selector_breaker_state
   ON selector_circuit_breakers(state, action_name);
 `;
 
+const IN_PLACE_SWAP_ACTIONS = new Set(['swap_video', 'swap_cover', 'swap_carousel']);
+
 function openGuardDb(dbPath) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(dbPath, { timeout: 5000 });
@@ -282,6 +285,10 @@ function openGuardDb(dbPath) {
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec(GUARD_DDL);
+  const cols = db.prepare('PRAGMA table_info(episode_guard_states);').all();
+  if (!cols.some((c) => c.name === 'verified_digest')) {
+    db.exec('ALTER TABLE episode_guard_states ADD COLUMN verified_digest TEXT;');
+  }
   return db;
 }
 
@@ -363,9 +370,18 @@ export class AccountSoftBlockStateMachine {
           eligible: true,
         };
       }
-      // Terminal monotonicity (SM-R1): published_verified is permanent; deleted_on_platform
-      // allows ONLY explicit republish_deleted leases to proceed without self-locking.
-      if (row.state === 'published_verified' || row.state === 'deleted_on_platform') {
+      // Terminal monotonicity (SM-R1): published_verified is permanent for publish_new and same-digest
+      // callbacks; when a newer master bundle digest arrives for an in-place swap (swap_video / swap_cover /
+      // swap_carousel), advance epoch and re-open eligibility for that upgraded digest only.
+      if (row.state === 'published_verified' && IN_PLACE_SWAP_ACTIONS.has(String(actionKind || '')) && inputDigest && row.verified_digest !== String(inputDigest)) {
+        const nextEpoch = Number(row.epoch) + 1;
+        db.prepare(`
+          UPDATE episode_guard_states
+          SET state = 'eligible', epoch = ?, fail_count = 0, quarantined_digest = NULL, cooldown_until = NULL, updated_at = ?
+          WHERE episode_key = ? AND epoch = ?
+        `).run(nextEpoch, nowIso, String(episodeKey), row.epoch);
+        row = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
+      } else if (row.state === 'published_verified' || row.state === 'deleted_on_platform') {
         const allowRepublish = row.state === 'deleted_on_platform' && actionKind === 'republish_deleted';
         return {
           episodeKey: row.episode_key,
@@ -374,6 +390,7 @@ export class AccountSoftBlockStateMachine {
           epoch: Number(row.epoch),
           failCount: Number(row.fail_count),
           quarantinedDigest: row.quarantined_digest,
+          verifiedDigest: row.verified_digest || null,
           eligible: allowRepublish,
         };
       }
@@ -412,12 +429,13 @@ export class AccountSoftBlockStateMachine {
     episodeKey,
     accountId,
     terminalState = 'published_verified',
-    { expectedEpoch = null, allowRepublishPromotion = false, nowMs = Date.now() } = {},
+    { expectedEpoch = null, allowRepublishPromotion = false, verifiedDigest = null, nowMs = Date.now() } = {},
   ) {
     if (!['published_verified', 'deleted_on_platform'].includes(terminalState)) {
       throw new Error(`Invalid terminal state: ${terminalState}`);
     }
     const nowIso = new Date(nowMs).toISOString();
+    const cleanVerifiedDigest = terminalState === 'published_verified' && verifiedDigest ? String(verifiedDigest) : null;
     return this._withImmediateTx((db) => {
       const existing = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
       const canPromoteDeleted = Boolean(
@@ -434,17 +452,21 @@ export class AccountSoftBlockStateMachine {
       }
       const nextEpoch = existing ? Number(existing.epoch) + 1 : 1;
       db.prepare(`
-        INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, updated_at)
-        VALUES (?, ?, ?, ?, 0, ?)
+        INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, verified_digest, updated_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?)
         ON CONFLICT(episode_key) DO UPDATE SET
           state = excluded.state,
           epoch = excluded.epoch,
           fail_count = 0,
           quarantined_digest = NULL,
+          verified_digest = CASE
+            WHEN excluded.state = 'published_verified' THEN COALESCE(excluded.verified_digest, episode_guard_states.verified_digest)
+            ELSE NULL
+          END,
           cooldown_until = NULL,
           updated_at = excluded.updated_at
-      `).run(String(episodeKey), String(accountId), terminalState, nextEpoch, nowIso);
-      return { sealed: true, promotedFromDeleted: canPromoteDeleted, state: terminalState, epoch: nextEpoch };
+      `).run(String(episodeKey), String(accountId), terminalState, nextEpoch, cleanVerifiedDigest, nowIso);
+      return { sealed: true, promotedFromDeleted: canPromoteDeleted, state: terminalState, epoch: nextEpoch, verifiedDigest: cleanVerifiedDigest };
     });
   }
 
@@ -489,6 +511,7 @@ export class AccountSoftBlockStateMachine {
       const sealed = this.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
         expectedEpoch: expectedEpisodeEpoch,
         allowRepublishPromotion,
+        verifiedDigest: inputDigest ? String(inputDigest) : null,
         nowMs,
       });
       this.resetSelectorBreaker(actionName, { nowMs });

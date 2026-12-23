@@ -600,3 +600,82 @@ test('account-level blocker errors classify as soft_block account_blocker_unreso
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('SM-R1/SM-R4: published_verified unlocks ONLY for in-place swaps with a newer bundle digest while blocking publish_new and duplicate digests', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-mwp4-digest-unlock-'));
+  try {
+    const dbPath = path.join(tmp, 'guard.sqlite');
+
+    // Simulate a legacy DB created before verified_digest column existed
+    const { DatabaseSync } = await import('node:sqlite');
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE episode_guard_states (
+        episode_key TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'eligible',
+        epoch INTEGER NOT NULL DEFAULT 1,
+        fail_count INTEGER NOT NULL DEFAULT 0,
+        quarantined_digest TEXT,
+        cooldown_until TEXT,
+        last_error TEXT,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, updated_at)
+      VALUES ('dr-mie:hypertension:07_keep_the_medicine', 'dr-mie', 'published_verified', 1, 0, '2026-12-23T00:00:00.000Z');
+    `);
+    legacyDb.close();
+
+    const guard = new AccountSoftBlockStateMachine({ dbPath });
+    const epKey = 'dr-mie:hypertension:07_keep_the_medicine';
+
+    // 1. publish_new MUST remain permanently blocked even on legacy NULL verified_digest or new digest
+    const pubAttempt = guard.getEpisodeState(epKey, 'dr-mie', {
+      inputDigest: 'sha-std27-v1',
+      actionKind: 'publish_new',
+    });
+    assert.equal(pubAttempt.state, 'published_verified');
+    assert.equal(pubAttempt.eligible, false);
+
+    // 2. swap_video with upgraded Std 2.7 digest unlocks cleanly and advances epoch
+    const swapUnlock = guard.getEpisodeState(epKey, 'dr-mie', {
+      inputDigest: 'sha-std27-v1',
+      actionKind: 'swap_video',
+    });
+    assert.equal(swapUnlock.state, 'eligible');
+    assert.equal(swapUnlock.eligible, true);
+    assert.equal(swapUnlock.epoch, 2);
+
+    // 3. Completing swap_video seals verified_digest = 'sha-std27-v1'
+    const sealed = guard.recordOutcome({
+      accountId: 'dr-mie',
+      episodeKey: epKey,
+      inputDigest: 'sha-std27-v1',
+      actionName: 'swap_video',
+      expectedEpisodeEpoch: 2,
+      error: null,
+    });
+    assert.equal(sealed.ok, true);
+    assert.equal(sealed.state, 'published_verified');
+    assert.equal(sealed.epoch, 3);
+
+    // 4. Duplicate swap_video with the SAME 'sha-std27-v1' digest stays blocked
+    const dupSwap = guard.getEpisodeState(epKey, 'dr-mie', {
+      inputDigest: 'sha-std27-v1',
+      actionKind: 'swap_video',
+    });
+    assert.equal(dupSwap.state, 'published_verified');
+    assert.equal(dupSwap.eligible, false);
+
+    // 5. Future Std 2.8 swap_video with a newer digest unlocks again
+    const nextSwap = guard.getEpisodeState(epKey, 'dr-mie', {
+      inputDigest: 'sha-std28-v2',
+      actionKind: 'swap_video',
+    });
+    assert.equal(nextSwap.state, 'eligible');
+    assert.equal(nextSwap.eligible, true);
+    assert.equal(nextSwap.epoch, 4);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

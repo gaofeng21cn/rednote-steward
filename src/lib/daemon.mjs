@@ -869,7 +869,10 @@ export async function runLocalQueueCycle({
       });
       continue;
     }
-    const epState = guardMachine.getEpisodeState(task.episodeKey, task.accountId, { inputDigest: task.inputDigest });
+    const epState = guardMachine.getEpisodeState(task.episodeKey, task.accountId, {
+      inputDigest: task.inputDigest,
+      actionKind: task.actionKind,
+    });
     if (!epState.eligible) {
       results.push({
         episodeKey: task.episodeKey,
