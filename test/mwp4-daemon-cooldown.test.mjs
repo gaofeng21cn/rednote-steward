@@ -13,7 +13,7 @@ import {
   sanitizeMedicalComplianceText,
 } from '../src/lib/compliance.mjs';
 import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError } from '../src/lib/flock.mjs';
-import { AccountSoftBlockStateMachine } from '../src/lib/soft-block-cooldown.mjs';
+import { AccountSoftBlockStateMachine, classifyPublishFailure } from '../src/lib/soft-block-cooldown.mjs';
 import { LocalQueueTaskProvider, TransactionalOutbox } from '../src/lib/outbox.mjs';
 import { resolveWarmupStagePolicy } from '../src/lib/daemon.mjs';
 
@@ -279,4 +279,18 @@ test('M-WP4 Evidence 6.4: standalone xhs-ops daemon --provider local-queue dry-r
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('classifyPublishFailure routes inventory DOM load errors to selector_drift without quarantining episodes', () => {
+  const res1 = classifyPublishFailure('No creator note cards loaded');
+  assert.equal(res1.kind, 'selector_drift');
+  assert.equal(res1.category, 'selector_failure');
+  assert.equal(res1.selectorKey, 'creator_note_manager_inventory');
+  assert.equal(res1.quarantineEpisode, false);
+  assert.equal(res1.pauseAccountOnly, false);
+
+  const res2 = classifyPublishFailure(new Error('Creator note manager returned an unexpected card list'));
+  assert.equal(res2.kind, 'selector_drift');
+  assert.equal(res2.selectorKey, 'creator_note_manager_inventory');
+  assert.equal(res2.quarantineEpisode, false);
 });

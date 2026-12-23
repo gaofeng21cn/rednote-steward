@@ -119,6 +119,18 @@ export function classifyPublishFailure(errorOrMessage) {
       pauseAccountOnly: false,
     };
   }
+  if (
+    low.includes('no creator note cards loaded')
+    || low.includes('creator note manager returned an unexpected card list')
+  ) {
+    return {
+      kind: 'selector_drift',
+      category: 'selector_failure',
+      selectorKey: 'creator_note_manager_inventory',
+      quarantineEpisode: false,
+      pauseAccountOnly: false,
+    };
+  }
   const selectorMatch = raw.match(/selector[=:_\s]+([A-Za-z0-9_.:#[\]="'*-]{2,80})/i);
   if (code === 'selector_failed' || selectorMatch || low.includes('selector_drift') || low.includes('waiting for selector')) {
     return {

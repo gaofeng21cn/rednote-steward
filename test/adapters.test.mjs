@@ -12,7 +12,7 @@ import { PROGRESS_PREFIX } from '../src/lib/progress.mjs';
 import { assertCreatorLocation } from '../adapters/opencli/xiaohongshu/page-check.mjs';
 import { __test__ as deleteNoteTest } from '../adapters/opencli/xiaohongshu/delete-note.js';
 import { getRegistry } from '@jackwener/opencli/registry';
-import '../adapters/opencli/xiaohongshu/inventory.js';
+import { emptyStateScript } from '../adapters/opencli/xiaohongshu/inventory.js';
 import '../adapters/opencli/xiaohongshu/edit-note.js';
 
 function evaluate(source, context = {}) {
@@ -326,6 +326,32 @@ test('inventory preserves metadata for a confirmed empty account and rejects con
       });
     }
   }
+});
+
+test('emptyStateScript detects real empty note-manager text without [class*="empty"] nodes and ignores login/blank pages', () => {
+  const liveEmptyDoc = {
+    body: { innerText: '创作服务平台\nDr.咩Pro\n发布笔记\n首页\n笔记管理\n全部 0\n已发布\n审核中\n未通过\n没有找到相关笔记' },
+    querySelectorAll: () => [],
+  };
+  assert.equal(evaluate(emptyStateScript(), { document: liveEmptyDoc }), true);
+
+  const loginDoc = {
+    body: { innerText: '请先登录\n扫码登录' },
+    querySelectorAll: () => [],
+  };
+  assert.equal(evaluate(emptyStateScript(), { document: loginDoc }), false);
+
+  const blankDoc = {
+    body: { innerText: '' },
+    querySelectorAll: () => [],
+  };
+  assert.equal(evaluate(emptyStateScript(), { document: blankDoc }), false);
+
+  const classEmptyDoc = {
+    body: { innerText: '加载中' },
+    querySelectorAll: () => [{ offsetParent: {}, innerText: '暂无笔记' }],
+  };
+  assert.equal(evaluate(emptyStateScript(), { document: classEmptyDoc }), true);
 });
 
 function videoEditor({ inputCount = 1, uploadError = null, image = false, durationAfterUpload = 65.13 } = {}) {
