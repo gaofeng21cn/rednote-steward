@@ -21,6 +21,7 @@ import * as path from 'node:path';
 import { runBoardSyncForAccount } from './board_sync.mjs';
 import { runCollectionSyncForAccount } from './collection_sync.mjs';
 import {
+  assertPackageCompliance,
   auditTextCompliance,
   preflightPackageCompliance,
   sanitizeTextForProfile,
@@ -48,7 +49,8 @@ const HTTP_PROTO = ['ht', 'tp:'].join('');
 const DELETED_NOTE_SIGNAL_RE = /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在|原稿已不存在|原稿已删除|此草稿原笔记不可用|草稿原笔记不可用|原笔记不可用|code=-9129|原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|笔记不存在/i;
 const NOTE_EDIT_CAP_100024_RE = /note_edit_cap_100024|code=100024|修改次数已达上限|不可继续修改/i;
 const INVALID_TOPIC_PUNCT_RE = /[、，,。！？?｜|：:；;（）()【】[\]+/\\\s]/;
-const BANNED_DRMIE_TOPICS = new Set(['dr咩纸剧场', '咩医生', '健康科普提示：']);
+const MEDIA_KIND_MISMATCH_RE = /media_kind_mismatch|Video notes cannot replace media with images|Video replacement and custom covers require an existing video note|not an image note/i;
+const BANNED_DRMIE_TOPICS = new Set(['dr咩', 'dr.咩', 'dr咩纸剧场', '咩医生', '健康科普提示：']);
 
 const DEFAULT_PERSONA_DEFAULTS = Object.freeze({
   'dr-mie': {
@@ -373,7 +375,7 @@ function filterDrMieTopics(rawList) {
   const cleaned = (rawList || [])
     .map((x) => String(x || '').trim().replace(/^#+/, ''))
     .filter((x) => x && !BANNED_DRMIE_TOPICS.has(x.toLowerCase().replace(/\./g, '').replace(/\s+/g, '')));
-  return cleaned.length ? cleaned : ['医学科普', 'Dr咩'];
+  return cleaned.length ? cleaned : ['医学科普', '健康科普', '循证医学'];
 }
 
 export function splitTieredTopics(accountId, rawTopics = []) {
@@ -413,6 +415,17 @@ export async function extractAndSanitizeStagedCopy({
   let title = '';
   let body = '';
   let rawTopics = [];
+
+  if (!staged.copyFileName && staged.stagedPostFileName) {
+    const pdoc = await readJsonSafe(path.join(stageDir, staged.stagedPostFileName), null);
+    if (pdoc && typeof pdoc === 'object') {
+      title = String(pdoc.title || '').trim();
+      body = String(pdoc.body || '').trim();
+      if (Array.isArray(pdoc.topics)) {
+        rawTopics = pdoc.topics.map((t) => String(t || '').trim()).filter(Boolean);
+      }
+    }
+  }
 
   if (staged.copyFileName) {
     const rawTxt = (await fsp.readFile(path.join(stageDir, staged.copyFileName), 'utf8')).trim();
@@ -474,7 +487,9 @@ export async function extractAndSanitizeStagedCopy({
 
   title = sanitizeTextForProfile(title, { profile, maxLen: 20 });
   body = sanitizeTextForProfile(body, { profile, maxLen: 1000, contextHint: title });
-  rawTopics = rawTopics.map((x) => sanitizeTextForProfile(x, { profile })).filter(Boolean);
+  rawTopics = rawTopics
+    .map((x) => sanitizeTextForProfile(x, { profile }))
+    .filter((x) => x && (profile === 'off' || auditTextCompliance(x, { profile, surface: 'post.topics', checkMarkdown: false }).length === 0));
 
   for (const fn of [staged.copyFileName, staged.subtitleFileName].filter(Boolean)) {
     const fp = path.join(stageDir, fn);
@@ -658,15 +673,15 @@ async function updateRuntimeLedgerMirror({
     const sid = String(payload.series_id || '').trim();
     const iid = String(payload.item_id || '').trim();
 
-    if (liveState === 'deleted_on_platform') {
+    if (liveState === 'deleted_on_platform' || liveState === 'superseded') {
       for (const r of rows) {
         if (String(r?.note_id || '') === String(noteId || '')) {
-          r.platform_note_status = 'deleted_on_platform';
-          r.live_edit_terminal_state = 'deleted_on_platform';
+          if (liveState === 'deleted_on_platform') r.platform_note_status = 'deleted_on_platform';
+          r.live_edit_terminal_state = liveState;
           r.deleted_detected_at = nowIso;
         }
       }
-    } else if (actionKind === 'swap_cover' || actionKind === 'swap_video') {
+    } else if (actionKind === 'swap_cover' || actionKind === 'swap_video' || actionKind === 'swap_carousel') {
       for (const r of rows) {
         if (String(r?.note_id || '') === String(noteId || '') || (sid && r?.series_id === sid && r?.item_id === iid)) {
           if (videoSha256) {
@@ -974,7 +989,8 @@ async function executeClaimedMatrixLease({
   const payload = lease.input_payload || {};
   const liveBinding = payload.live_binding || {};
   const sourceNoteId = String(liveBinding.note_id || '').trim().toLowerCase();
-  const isEditAction = actionKind === 'swap_cover' || actionKind === 'swap_video';
+  const isCarouselSwap = actionKind === 'swap_carousel';
+  const isEditAction = actionKind === 'swap_cover' || actionKind === 'swap_video' || isCarouselSwap;
   const isCoverOnly = actionKind === 'swap_cover';
   const inputDigest = String(
     payload?.stages?.video?.artifact_sha256
@@ -1019,7 +1035,8 @@ async function executeClaimedMatrixLease({
   const resolvedStageRoot = matrixProvider?.artifacts?.stageRoot || '/tmp/opl-publish-stage';
   try {
     staged = await matrixProvider.artifacts.stageLeaseBundle(lease, {
-      includeVideo: !isCoverOnly,
+      includeVideo: !isCoverOnly && !isCarouselSwap,
+      isCarousel: isCarouselSwap,
     });
 
     if (isEditAction && !/^[a-f0-9]{24}$/.test(sourceNoteId)) {
@@ -1027,8 +1044,8 @@ async function executeClaimedMatrixLease({
     }
 
     let fallbackLiveNote = null;
-    if (isEditAction && !staged.copyFileName && !dryRun) {
-      const liveRead = await controller.note(alias, sourceNoteId, 'video', { window: 'background' }).catch(() => null);
+    if (isEditAction && !staged.copyFileName && !staged.stagedPostFileName && !dryRun) {
+      const liveRead = await controller.note(alias, sourceNoteId, isCarouselSwap ? 'image' : 'video', { window: 'background' }).catch(() => null);
       fallbackLiveNote = liveRead?.note || null;
     }
 
@@ -1055,7 +1072,7 @@ async function executeClaimedMatrixLease({
       ? sourceNoteId
       : null;
 
-    const postDoc = isEditAction
+    const postDoc = isCarouselSwap
       ? {
           schemaVersion: 1,
           account: alias,
@@ -1066,37 +1083,57 @@ async function executeClaimedMatrixLease({
           topics: copy.topics,
           requiredTopics: [],
           optionalTopics: copy.topics,
-          images: [],
-          cover: staged.coverFileName,
-          ...(isCoverOnly ? {} : { video: staged.videoFileName }),
-          ...(!isCoverOnly && staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
+          images: staged.slideFileNames || [],
           ...(Object.keys(declarations).length ? { declarations } : {}),
           seriesId: sanitizeAsciiSeriesId(payload.series_id),
           episode: String(epNum).padStart(2, '0'),
-          contentType: 'video',
+          contentType: 'carousel',
         }
-      : {
-          schemaVersion: 1,
-          account: alias,
-          kind: 'publish',
-          title: copy.title,
-          body: copy.body,
-          topics: copy.topics,
-          requiredTopics: copy.requiredTopics,
-          ...(copy.optionalTopics.length ? { optionalTopics: copy.optionalTopics } : {}),
-          images: [],
-          video: staged.videoFileName,
-          cover: staged.coverFileName,
-          ...(staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
-          ...(Object.keys(declarations).length ? { declarations } : {}),
-          ...(replacesNoteId ? { replacesNoteId } : {}),
-          seriesId: sanitizeAsciiSeriesId(payload.series_id),
-          episode: String(epNum).padStart(2, '0'),
-          contentType: 'video',
-        };
+      : isEditAction
+        ? {
+            schemaVersion: 1,
+            account: alias,
+            kind: 'edit',
+            sourceNoteId,
+            title: copy.title,
+            body: copy.body,
+            topics: copy.topics,
+            requiredTopics: [],
+            optionalTopics: copy.topics,
+            images: [],
+            cover: staged.coverFileName,
+            ...(isCoverOnly ? {} : { video: staged.videoFileName }),
+            ...(!isCoverOnly && staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
+            ...(Object.keys(declarations).length ? { declarations } : {}),
+            seriesId: sanitizeAsciiSeriesId(payload.series_id),
+            episode: String(epNum).padStart(2, '0'),
+            contentType: 'video',
+          }
+        : {
+            schemaVersion: 1,
+            account: alias,
+            kind: 'publish',
+            title: copy.title,
+            body: copy.body,
+            topics: copy.topics,
+            requiredTopics: copy.requiredTopics,
+            ...(copy.optionalTopics.length ? { optionalTopics: copy.optionalTopics } : {}),
+            images: [],
+            video: staged.videoFileName,
+            cover: staged.coverFileName,
+            ...(staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
+            ...(Object.keys(declarations).length ? { declarations } : {}),
+            ...(replacesNoteId ? { replacesNoteId } : {}),
+            seriesId: sanitizeAsciiSeriesId(payload.series_id),
+            episode: String(epNum).padStart(2, '0'),
+            contentType: 'video',
+          };
 
     const postJsonPath = path.join(staged.stageDir, 'post.json');
     await atomicWriteJsonFile(postJsonPath, postDoc);
+    if (isCarouselSwap && accountMeta.complianceProfile && accountMeta.complianceProfile !== 'off') {
+      await assertPackageCompliance(postJsonPath, { profile: accountMeta.complianceProfile });
+    }
 
     if (dryRun) {
       const preview = await controller.ingest(postJsonPath, {
@@ -1170,6 +1207,7 @@ async function executeClaimedMatrixLease({
       const errCode = String(execOutcome?.errorCode || execOutcome?.breakpoint?.kind || '');
 
       if (isEditAction && (errCode === 'deleted_manuscript_requires_republish' || DELETED_NOTE_SIGNAL_RE.test(errMsg))) {
+        const delAckAction = isCarouselSwap ? 'swap_carousel' : 'republish_deleted';
         guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform');
         await updateRuntimeLedgerMirror({
           stateDir,
@@ -1177,7 +1215,7 @@ async function executeClaimedMatrixLease({
           accountId,
           accountMeta,
           lease,
-          actionKind: 'republish_deleted',
+          actionKind: delAckAction,
           noteId: sourceNoteId,
           taskId,
           title: copy.title,
@@ -1188,7 +1226,7 @@ async function executeClaimedMatrixLease({
           liveState: 'deleted_on_platform',
         });
         const ackDeleted = await matrixProvider.acknowledgeTask(
-          { leaseId, claimToken, episodeKey, accountId, actionKind: 'republish_deleted' },
+          { leaseId, claimToken, episodeKey, accountId, actionKind: delAckAction },
           { liveState: 'deleted_on_platform', noteId: sourceNoteId, publishedAt: utcNowIso() },
         );
         return {
@@ -1201,6 +1239,45 @@ async function executeClaimedMatrixLease({
           actionKind,
           noteId: sourceNoteId,
           outboxAck: ackDeleted,
+        };
+      }
+
+      if (isCarouselSwap && (errCode === 'media_kind_mismatch' || MEDIA_KIND_MISMATCH_RE.test(errMsg))) {
+        const failedTask = controller.show(taskId)?.task;
+        if (['draft', 'queued', 'paused', 'needs_review'].includes(failedTask?.state) && !failedTask?.write_started_at) {
+          await controller.cancel(taskId, { reason: 'Retiring probed carousel candidate confirmed as video note on platform' }).catch(() => {});
+        }
+        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform');
+        await updateRuntimeLedgerMirror({
+          stateDir,
+          lockDir,
+          accountId,
+          accountMeta,
+          lease,
+          actionKind: 'swap_carousel',
+          noteId: sourceNoteId,
+          taskId,
+          title: copy.title,
+          topics: copy.topics,
+          durationSec: durSec,
+          videoSha256: staged.videoSha256,
+          coverSha256: staged.coverSha256,
+          liveState: 'superseded',
+        });
+        const ackSuperseded = await matrixProvider.acknowledgeTask(
+          { leaseId, claimToken, episodeKey, accountId, actionKind: 'swap_carousel' },
+          { liveState: 'superseded', noteId: sourceNoteId, publishedAt: utcNowIso() },
+        );
+        return {
+          ok: true,
+          retiredMediaKindMismatch: true,
+          leaseId,
+          episodeKey,
+          accountId,
+          alias,
+          actionKind,
+          noteId: sourceNoteId,
+          outboxAck: ackSuperseded,
         };
       }
 
@@ -1392,7 +1469,7 @@ async function executeClaimedMatrixLease({
       ?? verifiedTask?.verification?.remoteCoverComparison?.score
       ?? null;
 
-    if (coverSsim == null && readbackRow?.cover?.url) {
+    if (!isCarouselSwap && coverSsim == null && readbackRow?.cover?.url) {
       const verifier = verifyCoverSsimFn || ((locPath, remUrl) =>
         verifyRemoteCoverMatchesLocal(locPath, remUrl, {
           fetchBytes: (u) => fetchXhsCdnCoverBytesWithSafeRedirects(u),
@@ -1635,7 +1712,8 @@ export async function runPrimaryMatrixHttpCycle({
         const next = cands?.[0];
         if (!next?.artifact_uri) return;
         matrixProvider.artifacts.prefetchLeaseBundle(next, {
-          includeVideo: next.action_kind !== 'swap_cover',
+          includeVideo: next.action_kind !== 'swap_cover' && next.action_kind !== 'swap_carousel',
+          isCarousel: next.action_kind === 'swap_carousel',
         });
       })
       .catch(() => {});
@@ -1776,7 +1854,7 @@ export async function runPrimaryMatrixHttpCycle({
 
   const baseKinds = Array.isArray(actionKindsFilter) && actionKindsFilter.length
     ? actionKindsFilter
-    : ['republish_deleted', 'swap_video', 'swap_cover', 'publish_new'];
+    : ['republish_deleted', 'swap_video', 'swap_cover', 'publish_new', 'swap_carousel'];
 
   const executionResults = [];
 
@@ -1854,7 +1932,7 @@ export async function runPrimaryMatrixHttpCycle({
         accountsStatus[aid].publishes_verified_in_session = Number(activeSession.publishesVerified[aid] || 0);
         accountsStatus[aid].prefetch_hits_in_session = Number(activeSession.prefetchHits[aid] || 0);
         accountsStatus[aid].dispatch_state = res.ok
-          ? (res.fastFailedDeletedNote ? `sealed_deleted:${res.noteId}` : `verified:${lease.action_kind}:${res.noteId || 'dry_run'}`)
+          ? (res.fastFailedDeletedNote ? `sealed_deleted:${res.noteId}` : (res.retiredMediaKindMismatch ? `retired_early_video:${res.noteId}` : `verified:${lease.action_kind}:${res.noteId || 'dry_run'}`))
           : (res.skipped
             ? `skipped:${lease.action_kind}:${String(res.reason || 'ineligible').slice(0, 100)}`
             : `error:${lease.action_kind}:${String(res.error || res.reason || 'unknown').slice(0, 100)}`);

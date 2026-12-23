@@ -2,14 +2,14 @@
   "schemaVersion": 1,
   "packageFormat": "opl.package.v2",
   "product": "rednote-steward",
-  "version": "0.5.15",
-  "sourceRevision": "5e144923e7db8acb7eda448cf72c3b7e064c0f45",
+  "version": "0.5.16",
+  "sourceRevision": "cb0f5c8edf06cbede62f38eb21d43b1de039b087",
   "sourceDirty": true,
-  "generatedAt": "2026-12-23T11:40:56.834Z",
+  "generatedAt": "2026-12-23T13:12:15.499Z",
   "content": {
     "algorithm": "sha256",
     "canonicalization": "ordered_path_length_file_length_bytes",
-    "digest": "sha256:5b869489ab7d1bec46e70951c9373a667a228238b0c492cfec456c1876223eb7",
+    "digest": "sha256:c3cbcd43f8e0a4425ffd3cb4c10c8f2c89f5140022407804e0bfdcc9e8fa2a33",
     "files": 108
   },
   "dependencies": {

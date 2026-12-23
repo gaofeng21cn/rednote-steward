@@ -31,6 +31,7 @@ const DEFAULT_PUBLISHER_ACTION_KINDS = Object.freeze([
   'swap_video',
   'swap_cover',
   'publish_new',
+  'swap_carousel',
 ]);
 
 export function utcNowIso(nowMs = Date.now()) {
@@ -157,7 +158,17 @@ export function deriveLeaseBundleRelDir(lease) {
     const base = path.posix.basename(cand);
     if (/\.(mp4|jpg|jpeg|png|webp|json|srt|txt|md|flac|wav)$/i.test(base)) {
       const parent = path.posix.dirname(cand);
-      if (parent && parent !== '.') return parent;
+      if (parent && parent !== '.') {
+        if (path.posix.basename(parent) === 'slides') {
+          const grand = path.posix.dirname(parent);
+          if (grand && grand !== '.') return grand;
+        }
+        return parent;
+      }
+    }
+    if (path.posix.basename(cand) === 'slides') {
+      const grand = path.posix.dirname(cand);
+      if (grand && grand !== '.') return grand;
     }
     return cand;
   }
@@ -375,17 +386,74 @@ export class ArtifactGatewayClient {
     return { sha256: hash.digest('hex'), bytes };
   }
 
-  async _verifyStagedDirectory(dirPath, lease, { includeVideo = true } = {}) {
+  _isCarouselLease(lease, { isCarousel = false } = {}) {
+    return Boolean(
+      isCarousel
+      || lease?.action_kind === 'swap_carousel'
+      || lease?.input_payload?.media_kind === 'image_carousel',
+    );
+  }
+
+  async _verifyStagedDirectory(dirPath, lease, { includeVideo = true, isCarousel = false } = {}) {
+    const carouselMode = this._isCarouselLease(lease, { isCarousel });
     const bundlePath = path.join(dirPath, 'bundle.json');
     const bundleDoc = JSON.parse(await fsp.readFile(bundlePath, 'utf8'));
     const filesMap = bundleDoc?.files || {};
     const expectedStages = lease?.input_payload?.stages || {};
 
     const entries = await fsp.readdir(dirPath);
+    const copyFileName = entries.find((n) => n === '小红书文案.txt' || n === 'copy.txt') || null;
+    const stagedPostFileName = entries.includes('post.json') ? 'post.json' : null;
+
+    if (carouselMode || bundleDoc?.media_kind === 'image_carousel') {
+      let slideFileNames = Object.keys(filesMap)
+        .filter((k) => /^slides\/[^/]+\.(?:png|jpg|jpeg|webp)$/i.test(k))
+        .sort();
+      if (!slideFileNames.length && entries.includes('slides')) {
+        const sEntries = await fsp.readdir(path.join(dirPath, 'slides'));
+        slideFileNames = sEntries
+          .filter((n) => /\.(?:png|jpg|jpeg|webp)$/i.test(n))
+          .sort()
+          .map((n) => `slides/${n}`);
+      }
+      if (!slideFileNames.length) {
+        throw new Error(`Missing staged carousel slides in ${dirPath}`);
+      }
+      let firstSlideSha = '';
+      for (let idx = 0; idx < slideFileNames.length; idx += 1) {
+        const rel = slideFileNames[idx];
+        const actualSha = await sha256FileHex(path.join(dirPath, rel));
+        if (idx === 0) firstSlideSha = actualSha;
+        const expectedSlideSha = String(filesMap[rel]?.sha256 || '').trim();
+        if (expectedSlideSha && actualSha !== expectedSlideSha) {
+          throw new Error(`SM-R3 carousel slide SHA-256 mismatch for ${rel} (${actualSha} !== ${expectedSlideSha})`);
+        }
+      }
+      const expectedPrimarySha = String(
+        bundleDoc?.primary_sha256
+        || expectedStages?.cover?.artifact_sha256
+        || '',
+      ).trim();
+      if (expectedPrimarySha && firstSlideSha !== expectedPrimarySha) {
+        throw new Error(`SM-R3 carousel primary SHA-256 mismatch (${firstSlideSha} !== ${expectedPrimarySha})`);
+      }
+      return {
+        bundleDoc,
+        isCarousel: true,
+        slideFileNames,
+        stagedPostFileName,
+        coverFileName: slideFileNames[0],
+        videoFileName: null,
+        subtitleFileName: null,
+        copyFileName,
+        coverSha256: firstSlideSha,
+        videoSha256: firstSlideSha,
+      };
+    }
+
     const coverFileName = entries.find((n) => n === '封面.jpg' || n === 'cover.jpg' || n === 'cover.png') || null;
     const videoFileName = entries.find((n) => n === 'video.mp4') || null;
     const subtitleFileName = entries.find((n) => n === 'subtitles.srt' || n === '字幕.srt') || null;
-    const copyFileName = entries.find((n) => n === '小红书文案.txt' || n === 'copy.txt') || null;
 
     if (!coverFileName) {
       throw new Error(`Missing staged cover image in ${dirPath}`);
@@ -424,6 +492,9 @@ export class ArtifactGatewayClient {
 
     return {
       bundleDoc,
+      isCarousel: false,
+      slideFileNames: [],
+      stagedPostFileName,
       coverFileName,
       videoFileName: includeVideo ? videoFileName : null,
       subtitleFileName,
@@ -433,17 +504,25 @@ export class ArtifactGatewayClient {
     };
   }
 
-  async _pullBundleIntoTempDir(lease, targetDir, { includeVideo = true } = {}) {
+  async _pullBundleIntoTempDir(lease, targetDir, { includeVideo = true, isCarousel = false } = {}) {
+    const carouselMode = this._isCarouselLease(lease, { isCarousel });
     const bundleRelDir = deriveLeaseBundleRelDir(lease);
     if (!bundleRelDir) {
       throw new Error(`Cannot derive bundle relative URI for lease ${lease?.lease_id || 'unknown'}`);
     }
     const t0 = Date.now();
     const { baseUrl, files } = await this.listBundleFiles(bundleRelDir);
-    const wantedNames = new Set(['bundle.json', '封面.jpg', 'cover.jpg', 'cover.png', '小红书文案.txt', 'copy.txt', 'subtitles.srt', '字幕.srt']);
-    if (includeVideo) wantedNames.add('video.mp4');
+    const wantedNames = carouselMode
+      ? new Set(['bundle.json', 'post.json', '小红书文案.txt', 'copy.txt'])
+      : new Set(['bundle.json', '封面.jpg', 'cover.jpg', 'cover.png', '小红书文案.txt', 'copy.txt', 'subtitles.srt', '字幕.srt']);
+    if (!carouselMode && includeVideo) wantedNames.add('video.mp4');
 
-    const selected = files.filter((f) => f?.name && !f.name.includes('/') && wantedNames.has(f.name));
+    const selected = files.filter((f) => {
+      if (!f?.name) return false;
+      if (!f.name.includes('/') && wantedNames.has(f.name)) return true;
+      if (carouselMode && /^slides\/[^/]+\.(?:png|jpg|jpeg|webp)$/i.test(f.name)) return true;
+      return false;
+    });
     if (!selected.some((f) => f.name === 'bundle.json')) {
       throw new Error(`Remote bundle ${bundleRelDir} on ${baseUrl} is missing bundle.json`);
     }
@@ -461,7 +540,10 @@ export class ArtifactGatewayClient {
         bytesDownloaded += dl.bytes;
         filesDownloaded.push({ name: entry.name, bytes: dl.bytes, sha256: dl.sha256, relUri });
       }
-      const verified = await this._verifyStagedDirectory(tmpBuildDir, lease, { includeVideo });
+      const verified = await this._verifyStagedDirectory(tmpBuildDir, lease, {
+        includeVideo: carouselMode ? false : includeVideo,
+        isCarousel: carouselMode,
+      });
       await fsp.rm(targetDir, { recursive: true, force: true });
       await fsp.mkdir(path.dirname(targetDir), { recursive: true, mode: 0o700 });
       await fsp.rename(tmpBuildDir, targetDir);
@@ -482,12 +564,13 @@ export class ArtifactGatewayClient {
     }
   }
 
-  _prefetchSlotKey(lease, includeVideo) {
+  _prefetchSlotKey(lease, includeVideo, isCarousel = false) {
     const rel = deriveLeaseBundleRelDir(lease);
     const vSha = lease?.input_payload?.stages?.video?.artifact_sha256 || '';
     const cSha = lease?.input_payload?.stages?.cover?.artifact_sha256 || '';
+    const mode = this._isCarouselLease(lease, { isCarousel }) ? 'carousel' : (includeVideo ? 'full' : 'cover');
     return createHash('sha256')
-      .update(`${rel}|${includeVideo ? 'full' : 'cover'}|${vSha}|${cSha}`, 'utf8')
+      .update(`${rel}|${mode}|${vSha}|${cSha}`, 'utf8')
       .digest('hex')
       .slice(0, 16);
   }
@@ -511,9 +594,9 @@ export class ArtifactGatewayClient {
     } catch {}
   }
 
-  prefetchLeaseBundle(lease, { includeVideo = true } = {}) {
+  prefetchLeaseBundle(lease, { includeVideo = true, isCarousel = false } = {}) {
     if (!lease || !this.configured) return null;
-    const key = this._prefetchSlotKey(lease, includeVideo);
+    const key = this._prefetchSlotKey(lease, includeVideo, isCarousel);
     if (this._prefetchPromises.has(key)) return this._prefetchPromises.get(key);
     if (this._prefetchPromises.size >= this.maxPrefetchSlots * 2) {
       const oldest = this._prefetchPromises.keys().next().value;
@@ -523,7 +606,7 @@ export class ArtifactGatewayClient {
     const p = (async () => {
       try {
         await this._evictOldPrefetchDirs();
-        return await this._pullBundleIntoTempDir(lease, prefDir, { includeVideo });
+        return await this._pullBundleIntoTempDir(lease, prefDir, { includeVideo, isCarousel });
       } finally {
         this._prefetchPromises.delete(key);
       }
@@ -533,10 +616,10 @@ export class ArtifactGatewayClient {
     return p;
   }
 
-  async stageLeaseBundle(lease, { includeVideo = true } = {}) {
+  async stageLeaseBundle(lease, { includeVideo = true, isCarousel = false } = {}) {
     const safeLeaseId = String(lease?.lease_id || `lease_${Date.now()}`).replace(/[^A-Za-z0-9_.-]/g, '_');
     const finalDir = path.join(this.stageRoot, safeLeaseId);
-    const prefKey = this._prefetchSlotKey(lease, includeVideo);
+    const prefKey = this._prefetchSlotKey(lease, includeVideo, isCarousel);
     const prefDir = path.join(this.prefetchRoot, prefKey);
 
     const inflight = this._prefetchPromises.get(prefKey);
@@ -546,7 +629,7 @@ export class ArtifactGatewayClient {
 
     if (fs.existsSync(path.join(prefDir, 'bundle.json'))) {
       try {
-        const verified = await this._verifyStagedDirectory(prefDir, lease, { includeVideo });
+        const verified = await this._verifyStagedDirectory(prefDir, lease, { includeVideo, isCarousel });
         await fsp.rm(finalDir, { recursive: true, force: true });
         await fsp.mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
         await fsp.rename(prefDir, finalDir);
@@ -566,7 +649,7 @@ export class ArtifactGatewayClient {
       }
     }
 
-    return this._pullBundleIntoTempDir(lease, finalDir, { includeVideo });
+    return this._pullBundleIntoTempDir(lease, finalDir, { includeVideo, isCarousel });
   }
 
   async cleanupStageDir(stageDir) {
@@ -900,7 +983,7 @@ export class MatrixHttpTaskProvider {
     return leases[0] || null;
   }
 
-  async peekPublishLeases({ accountId = null, actionKinds = ['republish_deleted', 'swap_video', 'swap_cover', 'publish_new'], limit = 2 } = {}) {
+  async peekPublishLeases({ accountId = null, actionKinds = DEFAULT_PUBLISHER_ACTION_KINDS, limit = 2 } = {}) {
     if (!this.client.configured) return [];
     try {
       const qs = new URLSearchParams();
