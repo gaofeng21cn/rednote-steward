@@ -46,6 +46,7 @@ const HTTPS_PROTO = ['ht', 'tps:'].join('');
 const HTTP_PROTO = ['ht', 'tp:'].join('');
 
 const DELETED_NOTE_SIGNAL_RE = /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在|原稿已不存在|原稿已删除|此草稿原笔记不可用|草稿原笔记不可用|原笔记不可用|code=-9129|原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|笔记不存在/i;
+const NOTE_EDIT_CAP_100024_RE = /note_edit_cap_100024|code=100024|修改次数已达上限|不可继续修改/i;
 const INVALID_TOPIC_PUNCT_RE = /[、，,。！？?｜|：:；;（）()【】[\]+/\\\s]/;
 const BANNED_DRMIE_TOPICS = new Set(['dr咩纸剧场', '咩医生', '健康科普提示：']);
 
@@ -576,6 +577,43 @@ async function healAccountQueueBeforeDispatch(controller, alias) {
   } catch {}
 }
 
+export async function lookupMetricsForEditCap({ stateDir, accountId, noteId, matrixRoot = process.env.OPL_MATRIX_ROOT || null } = {}) {
+  const targetId = String(noteId || '').trim().toLowerCase();
+  if (!accountId || !/^[a-f0-9]{24}$/.test(targetId)) return null;
+  const candidates = [];
+  if (stateDir) {
+    candidates.push(path.join(stateDir, 'ledgers', accountId, 'metrics', 'xhs_metrics_snapshot.json'));
+    candidates.push(path.join(stateDir, 'ledgers', accountId, 'xhs_metrics_snapshot.json'));
+  }
+  if (matrixRoot) {
+    candidates.push(path.join(matrixRoot, 'accounts', accountId, 'publish', 'metrics', 'xhs_metrics_snapshot.json'));
+  }
+  const seen = new Set();
+  for (const metPath of candidates) {
+    if (seen.has(metPath) || !fs.existsSync(metPath)) continue;
+    seen.add(metPath);
+    const doc = await readJsonSafe(metPath, null);
+    if (!doc || typeof doc !== 'object') continue;
+    const rawRows = doc.rows ?? doc.notes ?? doc.items ?? [];
+    const rows = Array.isArray(rawRows) ? rawRows : (rawRows && typeof rawRows === 'object' ? Object.values(rawRows) : []);
+    for (const r of rows) {
+      if (!r || typeof r !== 'object') continue;
+      if (String(r.note_id || r.id || '').trim().toLowerCase() !== targetId) continue;
+      const toInt = (val) => {
+        const n = Number(val ?? 0);
+        return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
+      };
+      return {
+        views: toInt(r.views ?? r.view_count ?? r.read_count),
+        likes: toInt(r.likes ?? r.liked_count ?? r.like_count),
+        collects: toInt(r.collects ?? r.collected_count ?? r.collect_count),
+        comments: toInt(r.comments ?? r.comment_count),
+      };
+    }
+  }
+  return null;
+}
+
 async function updateRuntimeLedgerMirror({
   stateDir,
   lockDir,
@@ -931,7 +969,7 @@ async function executeClaimedMatrixLease({
     || 'matrix-v3-digest',
   );
 
-  const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, { inputDigest });
+  const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, { inputDigest, actionKind });
   if (!epGuard.eligible) {
     // Extend lease TTL on :18950 so head-of-line backoff/quarantined items yield immediately to sibling episodes
     await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
@@ -1143,6 +1181,118 @@ async function executeClaimedMatrixLease({
         };
       }
 
+      if (isEditAction && (errCode === 'note_edit_cap_100024' || NOTE_EDIT_CAP_100024_RE.test(errMsg))) {
+        const failedTask = controller.show(taskId)?.task;
+        if (['needs_review', 'submitted'].includes(failedTask?.state) && failedTask?.write_started_at) {
+          await controller.reconcile(taskId, {
+            absent: true,
+            reason: 'Clearing failed edit task on code=100024 edit cap',
+            window: 'background',
+          }).catch(() => {});
+        } else if (['draft', 'queued', 'paused', 'needs_review'].includes(failedTask?.state) && !failedTask?.write_started_at) {
+          await controller.cancel(taskId, { reason: 'Aborting edit task on code=100024 edit cap' }).catch(() => {});
+        }
+
+        const metrics = await lookupMetricsForEditCap({ stateDir, accountId, noteId: sourceNoteId });
+        const boundProfile = accountMeta?.profile || accountMeta?.bound?.profile || null;
+        const canAutoDelete = Boolean(
+          !dryRun
+          && metrics
+          && metrics.likes <= 20
+          && metrics.collects <= 20
+          && metrics.comments === 0
+          && boundProfile
+          && /^[a-f0-9]{24}$/.test(sourceNoteId),
+        );
+        if (!canAutoDelete) {
+          guardMachine.quarantineEpisode(episodeKey, accountId, {
+            inputDigest,
+            reason: 'note_edit_cap_100024_preserve_high_engagement',
+          });
+          if (leaseId && claimToken) {
+            await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+          }
+          return {
+            ok: false,
+            skipped: true,
+            preservedEditCap100024: true,
+            classification: {
+              kind: 'soft_block',
+              category: 'note_edit_cap_100024',
+              quarantineEpisode: false,
+              pauseAccountOnly: false,
+            },
+            reason: 'note_edit_cap_100024_preserve_high_engagement',
+            metrics,
+            leaseId,
+            episodeKey,
+            accountId,
+            alias,
+            actionKind,
+            noteId: sourceNoteId,
+          };
+        }
+
+        const queryKw = String(copy.title || '').replace(/\s+/g, ' ').trim().slice(0, 12);
+        const delArgs = [
+          'xiaohongshu',
+          'delete-note',
+          sourceNoteId,
+          ...(queryKw ? ['--query', queryKw] : []),
+          '--execute',
+          '--max-scrolls',
+          '30',
+          '--window',
+          windowMode,
+          '-f',
+          'json',
+        ];
+        const delRes = await runOpencli(delArgs, { timeoutMs: 120_000, profile: boundProfile });
+        const delRow = Array.isArray(delRes?.json) ? delRes.json[0] : delRes?.json;
+        const deletedConfirmed = delRes?.exitCode === 0 && String(delRow?.status || '').toLowerCase() === 'deleted';
+        if (!deletedConfirmed) {
+          const delErr = new Error(
+            `note_edit_cap_100024 auto-delete unconfirmed for ${sourceNoteId}: exit=${delRes?.exitCode} status=${delRow?.status || 'unknown'}`,
+          );
+          delErr.code = 'note_edit_cap_100024';
+          throw delErr;
+        }
+
+        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform');
+        await updateRuntimeLedgerMirror({
+          stateDir,
+          lockDir,
+          accountId,
+          accountMeta,
+          lease,
+          actionKind: 'republish_deleted',
+          noteId: sourceNoteId,
+          taskId,
+          title: copy.title,
+          topics: copy.topics,
+          durationSec: durSec,
+          videoSha256: staged.videoSha256,
+          coverSha256: staged.coverSha256,
+          liveState: 'deleted_on_platform',
+        });
+        const ackDeleted = await matrixProvider.acknowledgeTask(
+          { leaseId, claimToken, episodeKey, accountId, actionKind: 'republish_deleted' },
+          { liveState: 'deleted_on_platform', noteId: sourceNoteId, publishedAt: utcNowIso() },
+        );
+        return {
+          ok: true,
+          autoDeletedEditCap100024: true,
+          metrics,
+          leaseId,
+          episodeKey,
+          accountId,
+          alias,
+          actionKind,
+          noteId: sourceNoteId,
+          outboxAck: ackDeleted,
+        };
+      }
+
       // Check live reconcile before declaring failure if write had already started (`SM-R3`)
       const currentTask = controller.show(taskId).task;
       if (['needs_review', 'submitted'].includes(currentTask?.state) && currentTask?.write_started_at) {
@@ -1215,6 +1365,7 @@ async function executeClaimedMatrixLease({
       episodeKey,
       inputDigest,
       actionName: actionKind,
+      allowRepublishPromotion: actionKind === 'republish_deleted',
       error: null,
     });
 
