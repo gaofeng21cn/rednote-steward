@@ -346,9 +346,13 @@ export async function resolveManagedAccountsMetadata({
       publish_station_id: stationId,
       display_name: displayName,
       complianceProfile,
-      bannedTopics: Array.isArray(cEntry.banned_topics) ? cEntry.banned_topics : [],
-      anchorTopic: String(cEntry.anchor_topic || profilePreset.anchorTopic || '').trim(),
-      defaultTopics: Array.isArray(cEntry.default_topics) ? cEntry.default_topics : profilePreset.fallbackTopics,
+      bannedTopics: Array.isArray(cEntry.banned_topics)
+        ? cEntry.banned_topics
+        : (Array.isArray(hMeta.banned_topics) ? hMeta.banned_topics : []),
+      anchorTopic: String(cEntry.anchor_topic || hMeta.anchor_topic || profilePreset.anchorTopic || '').trim(),
+      defaultTopics: Array.isArray(cEntry.default_topics)
+        ? cEntry.default_topics
+        : (Array.isArray(hMeta.default_topics) ? hMeta.default_topics : profilePreset.fallbackTopics),
       defaultDeclarations: cEntry?.platforms?.xiaohongshu?.default_declarations
         || cEntry.default_declarations
         || profilePreset.defaultDeclarations

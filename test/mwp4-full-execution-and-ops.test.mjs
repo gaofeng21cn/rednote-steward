@@ -114,7 +114,7 @@ async function startLocalJsonAndArtifactServers({ token, bundles, leasesQueue })
         },
         overview: {
           accounts_meta: {
-            'dr-mie': { status: 'active', account_alias: 'medical', compliance_profile: 'medical-science', publish_station_id: 'PUB-03', display_name: 'Dr.咩🐑' },
+            'dr-mie': { status: 'active', account_alias: 'medical', compliance_profile: 'medical-science', publish_station_id: 'PUB-03', display_name: 'Dr.咩🐑', banned_topics: ['dr咩', 'dr.咩', 'dr咩纸剧场', '咩医生'] },
             'traveling-anthropologist': { status: 'active', account_alias: 'anthropologist', compliance_profile: 'humanities-editorial', publish_station_id: 'PUB-03', display_name: '旅行中的人类学家' },
           },
         },
