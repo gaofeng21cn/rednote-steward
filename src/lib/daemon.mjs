@@ -37,7 +37,7 @@ import {
   MatrixHttpTaskProvider,
   utcNowIso,
 } from './outbox.mjs';
-import { AccountSoftBlockStateMachine, cstDateString } from './soft-block-cooldown.mjs';
+import { AccountSoftBlockStateMachine, cstDateString, summarizePublishError } from './soft-block-cooldown.mjs';
 
 const CST_OFFSET_MS = 8 * 3600 * 1000;
 const COVER_SSIM_MIN_THRESHOLD = 0.92;
@@ -1302,12 +1302,12 @@ async function executeClaimedMatrixLease({
         } else {
           await controller.reconcile(taskId, {
             absent: true,
-            reason: `Matrix daemon post-failure absence check: ${errMsg.slice(0, 120)}`,
+            reason: `Matrix daemon post-failure absence check: ${summarizePublishError(errMsg, 180)}`,
             window: 'background',
           }).catch(() => {});
         }
       } else if (['draft', 'queued', 'paused', 'needs_review'].includes(currentTask?.state) && !currentTask?.write_started_at) {
-        await controller.cancel(taskId, { reason: `Matrix daemon abort before write: ${errMsg.slice(0, 120)}` }).catch(() => {});
+        await controller.cancel(taskId, { reason: `Matrix daemon abort before write: ${summarizePublishError(errMsg, 180)}` }).catch(() => {});
       }
 
       if (!execOutcome?.ok || execOutcome.state !== 'verified') {
@@ -1492,7 +1492,7 @@ async function executeClaimedMatrixLease({
       await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
     } else if (leaseId && claimToken && outcome?.classification?.kind !== 'content_defect') {
       await matrixProvider.releaseLease(leaseId, claimToken, {
-        reason: `${outcome?.classification?.category || 'soft_block'}:${String(err?.message || err).slice(0, 140)}`,
+        reason: `${outcome?.classification?.category || 'soft_block'}:${summarizePublishError(err, 180)}`,
       }).catch(() => {});
     }
     return {

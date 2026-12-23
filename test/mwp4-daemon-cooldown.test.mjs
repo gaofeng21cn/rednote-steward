@@ -13,7 +13,7 @@ import {
   sanitizeMedicalComplianceText,
 } from '../src/lib/compliance.mjs';
 import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError } from '../src/lib/flock.mjs';
-import { AccountSoftBlockStateMachine, classifyPublishFailure } from '../src/lib/soft-block-cooldown.mjs';
+import { AccountSoftBlockStateMachine, classifyPublishFailure, summarizePublishError } from '../src/lib/soft-block-cooldown.mjs';
 import { LocalQueueTaskProvider, TransactionalOutbox } from '../src/lib/outbox.mjs';
 import { lookupMetricsForEditCap, resolveWarmupStagePolicy } from '../src/lib/daemon.mjs';
 
@@ -391,4 +391,63 @@ test('lookupMetricsForEditCap reads stateDir metrics snapshot rows and fails clo
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('TransactionalOutbox.flushPending serializes concurrent flushes and survives errors without poisoning queue', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-sf-'));
+  try {
+    const seenKeys = [];
+    let failFirst = true;
+    const mockClient = {
+      configured: true,
+      async requestJson(_method, _path, payload, { idempotencyKey }) {
+        await new Promise((r) => setTimeout(r, 35));
+        if (failFirst) {
+          failFirst = false;
+          throw new Error('transient_network_blip');
+        }
+        seenKeys.push(idempotencyKey || payload.idempotency_key);
+        return { status: 200, body: { ok: true } };
+      },
+    };
+    const outbox = new TransactionalOutbox({ dbPath: path.join(tmp, 'outbox.sqlite'), client: mockClient });
+    const makeAck = (idx) => ({
+      account_id: idx % 2 === 0 ? 'dr-mie' : 'traveling-anthropologist',
+      episode_key: `ep:sf:${idx}`,
+      action_kind: 'swap_video',
+      note_id: `${String(idx).padStart(24, '0')}`,
+      live_video_sha256: `sha_${idx}`,
+    });
+    const [r1, r2, r3] = await Promise.all([
+      outbox.enqueueAndFlush(makeAck(1)),
+      outbox.enqueueAndFlush(makeAck(2)),
+      outbox.enqueueAndFlush(makeAck(3)),
+    ]);
+    assert.ok(r1.deferred >= 1 || r2.delivered >= 1 || r3.delivered >= 1);
+    await outbox.flushPending({ ignoreRetrySchedule: true });
+    assert.equal(seenKeys.length, 3);
+    assert.equal(new Set(seenKeys).size, 3);
+    assert.equal(outbox.pendingCount(), 0);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('summarizePublishError strips noisy media telemetry JSON and surfaces real OpenCLI failure message', () => {
+  const noisyLines = Array.from({ length: 12 }, (_, i) =>
+    `Replacement media: {"videoPresent":true,"changed":false,"errors":[],"netActive":true,"netCompleted":${i},"pending":true}`
+  );
+  const fullErr = [
+    ...noisyLines,
+    'ok: false',
+    'error:',
+    '  code: COMMAND_EXEC',
+    '  message: >-',
+    '    Pre-submit body mismatch (expected 296 chars, got 323;',
+    '    actual="...#长途飞行必看#踝泵运动#特邀旅行中的人类学家#纸剧场")',
+    '  exitCode: 1',
+  ].join('\n');
+  const summary = summarizePublishError(fullErr, 360);
+  assert.match(summary, /Pre-submit body mismatch/);
+  assert.doesNotMatch(summary, /Replacement media:/);
 });

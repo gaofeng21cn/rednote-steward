@@ -186,6 +186,124 @@ test('three empty searches leave the existing body and native topics intact', as
   assert.deepEqual(fixture.paragraphs.map(p => p.textContent).filter(Boolean), ['Frozen body', 'Prior topic']);
 });
 
+test('skipped secondary topics are stripped cleanly when Enter does not add a new paragraph', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const makeTextNode = (initial) => {
+    const node = {
+      nodeType: 3,
+      nodeValue: initial,
+      isConnected: true,
+      deleteData(start, count) {
+        node.nodeValue = node.nodeValue.slice(0, start) + node.nodeValue.slice(start + count);
+      },
+    };
+    return node;
+  };
+  const tailText = makeTextNode('科普仅供参考，不替代线下面诊。');
+  const lastP = {
+    childNodes: [tailText],
+    get textContent() { return lastP.childNodes.map(n => n.nodeValue ?? '').join(''); },
+    set textContent(v) { tailText.nodeValue = v; },
+    querySelector: () => null,
+  };
+  const paragraphs = [lastP];
+  const editor = {
+    offsetParent: {},
+    focus: () => {},
+    dispatchEvent: () => true,
+    querySelectorAll: () => paragraphs,
+    get lastElementChild() { return paragraphs.at(-1); },
+  };
+  let activeRange = null;
+  let currentTopicQuery = '';
+  const page = {
+    wait: async ({ time }) => { now += time * 1000; },
+    pressKey: async (key) => {
+      // Simulate Enter failing to create a new <p>, and Backspace succeeding only on exact range.
+      if (key === 'Backspace' && activeRange?.node === tailText) {
+        tailText.deleteData(activeRange.start, activeRange.end - activeRange.start);
+        activeRange = null;
+      }
+    },
+    insertText: async (text) => {
+      currentTopicQuery = text;
+      tailText.nodeValue += `#${text}`;
+    },
+    evaluate: async (source) => {
+      if (source.includes("document.querySelectorAll('button')")) return true;
+      if (source.includes('creator-editor-topic-container')) {
+        if (currentTopicQuery === '医学科普') {
+          tailText.nodeValue = tailText.nodeValue.replace(/#医学科普$/, '');
+          return { ok: true, chosenName: '医学科普', items: ['#医学科普'] };
+        }
+        return { ok: false, items: [] };
+      }
+      if (source.includes('range.selectNodeContents')) {
+        return vm.runInNewContext(source, {
+          document: {
+            querySelectorAll: () => [editor],
+            createRange: () => ({
+              selectNodeContents: () => {},
+              collapse: () => {},
+              setStart: (node, start) => { activeRange = { node, start, end: start }; },
+              setEnd: (_node, end) => { if (activeRange) activeRange.end = end; },
+            }),
+          },
+          window: { getSelection: () => ({ removeAllRanges: () => {}, addRange: () => {} }) },
+        });
+      }
+      throw new Error('Unexpected browser operation');
+    },
+  };
+  const chosen = await replaceTopics(page, ['医学科普', '长途飞行必看', '纸剧场'], { requiredTopics: ['医学科普'] });
+  assert.deepEqual(chosen, ['医学科普']);
+  assert.equal(tailText.nodeValue, '科普仅供参考，不替代线下面诊。');
+});
+
+test('skipped topic cleanup falls back to DOM deletion when Backspace is ignored', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const paragraph = (textContent) => ({
+    textContent,
+    isConnected: true,
+    querySelector: () => null,
+  });
+  const paragraphs = [paragraph('Frozen body')];
+  const editor = {
+    offsetParent: {},
+    focus: () => {},
+    dispatchEvent: () => true,
+    querySelectorAll: () => paragraphs,
+    get lastElementChild() { return paragraphs.at(-1); },
+  };
+  const page = {
+    wait: async ({ time }) => { now += time * 1000; },
+    pressKey: async (key) => {
+      if (key === 'Enter') paragraphs.push(paragraph(''));
+      // Intentionally ignore Backspace to simulate unfocused Chrome window.
+    },
+    insertText: async (text) => { paragraphs.at(-1).textContent = '#' + text; },
+    evaluate: async (source) => {
+      if (source.includes("document.querySelectorAll('button')")) return true;
+      if (source.includes('creator-editor-topic-container')) return { ok: false, items: [] };
+      if (source.includes('range.selectNodeContents')) {
+        return vm.runInNewContext(source, {
+          document: {
+            querySelectorAll: () => [editor],
+            createRange: () => ({ selectNodeContents: () => {}, collapse: () => {} }),
+          },
+          window: { getSelection: () => ({ removeAllRanges: () => {}, addRange: () => {} }) },
+        });
+      }
+      throw new Error('Unexpected browser operation');
+    },
+  };
+  const chosen = await replaceTopics(page, ['纸剧场'], { requiredTopics: [] });
+  assert.deepEqual(chosen, []);
+  assert.deepEqual(paragraphs.map(p => p.textContent).filter(Boolean), ['Frozen body']);
+});
+
 test('failed topic selection restores the frozen body before returning', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-topic-restore-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
