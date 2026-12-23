@@ -305,3 +305,18 @@ test('hydrateOriginalStatementPermission hydrates both Vuex 10532 and Pinia publ
   assert.ok(cfgRes.data.permission.includes('ORIGINAL_STATEMENT'));
 });
 
+
+test("already-checked original declaration returns idempotently even when ambient image-editor dialog exists", async () => {
+  const f = creatorSwitchFixture({ checked: true });
+  const origEval = f.page.evaluate.bind(f.page);
+  f.page.evaluate = (source) => {
+    const res = origEval(source);
+    if (res?.capability === "supported") {
+      return { ...res, dialogs: ["图片编辑预览抽屉"] };
+    }
+    return res;
+  };
+  const applied = await applyDeclarations(f.page, { original: true });
+  assert.equal(applied.confirmed, true);
+  assert.equal(applied.observed.original, true);
+});
