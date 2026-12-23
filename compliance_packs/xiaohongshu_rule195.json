@@ -1,7 +1,7 @@
 {
   "schema": "opl.compliance_pack.xiaohongshu.v1",
   "pack_id": "xiaohongshu_rule195",
-  "version": "2026.12.23-rev1.5",
+  "version": "2026.12.23-rev1.6",
   "profiles": [
     "off",
     "general",
@@ -81,14 +81,14 @@
       },
       {
         "code": "rule30_specific_rx_or_device_name",
-        "pattern": "阿司匹林|他克莫司|特拉唑嗪|坦索罗辛|哌甲酯|依折麦布|阿托伐他汀|瑞舒伐他汀|辛伐他汀|非布司他|苯溴马隆|秋水仙碱|别嘌醇|依托考昔|氢氯噻嗪|氯沙坦|硝苯地平|二甲双胍|优甲乐|聚乙二醇|PEG\\s*3350|西甲硅油|乳果糖|番泻叶|大黄(?!鱼|蜂|鸭|米|狗|猫)|决明子|何首乌|水胶体敷料|医用硅酮凝胶|硅酮疤痕贴|钛夹止血|内镜下钛夹",
+        "pattern": "阿司匹林|他克莫司|特拉唑嗪|坦索罗辛|哌甲酯|依折麦布|阿托伐他汀|瑞舒伐他汀|辛伐他汀|非布司他|苯溴马隆|秋水仙碱|别嘌醇|依托考昔|氢氯噻嗪|氯沙坦|硝苯地平|二甲双胍|优甲乐|聚乙二醇|PEG\\s*3350|西甲硅油|乳果糖|番泻叶|(?<![一二三四五六七八九十两百千万\\d])大黄(?!金|鱼|蜂|鸭|米|狗|猫|瓜|豆|牛|山|河)|决明子|何首乌|水胶体敷料|医用硅酮凝胶|硅酮疤痕贴|钛夹止血|内镜下钛夹|对乙酰氨基酚|扑热息痛|布洛芬|甲氨蝶呤|来氟米特|考来烯胺|霉酚酸酯|吗替麦考酚酯|羟氯喹|地塞米松|泼尼松|甲泼尼龙|阿仑膦酸(?:钠)?|唑来膦酸|地舒单抗|司美[-\\s]*格鲁肽|利拉[-\\s]*鲁肽|度拉[-\\s]*糖肽|替尔[-\\s]*泊肽|奥利司他|芬特明|阿卡波糖|甲巯咪唑|赛治(?!疗)|丙硫氧嘧啶|西地那非|他达拉非|硝酸甘油|氯吡格雷|替格瑞洛|利伐沙班|阿哌沙班|达比加群|华法林|拉贝洛尔|奥美拉唑|雷贝拉唑|泮托拉唑|艾司奥美拉唑|兰索拉唑|甲硝唑|替硝唑|蒙脱石(?:散)?|异维A酸|阿达帕林|他扎罗汀|肉毒毒素|肉毒素|玻尿酸",
         "flags": "gi"
       }
     ],
     "all_surface_rules": [
       {
         "code": "medical_efficacy_or_drug_absolute",
-        "pattern": "立竿见影|神药|免钱神方|神方|特效方|偏方|三年保证|保证催出|保证不复发|保证有效|一辈子清清爽爽|一辈子不复发|一辈子远离|一辈子(?:没事|都不会得|不被啃坏|都是健康人|不用挨刀|不用管|手指笔直|腰杆笔直|不用再挨一刀|都是良民|都不会癌变)|拉断悬韧带|活血防下垂|零成瘾|绝不伤智商?|吃成傻子|吃坏脑子|绝对安全|神效|铁律|(?:^|[^不非])百分(?:之)?百(?:板上钉钉|不切错|断根|排干净|安全|真实存在|恢复如初|对得上号|保住|没事|有效|治愈|不复发|保证|会)|根本不碰大脑成瘾通路|绝不会产生|绝不成瘾|不会吃傻|肠癌接班人|离早癌只差临门一脚|争分夺秒抢救|立刻禁食禁水|绝不会平躺几十秒就自己满血清醒|致命心律失常",
+        "pattern": "立竿见影|神药|免钱神方|神方|特效方|偏方|三年保证|保证催出|保证不复发|保证有效|一辈子清清爽爽|一辈子不复发|一辈子远离|一辈子(?:没事|都不会得|不被啃坏|都是健康人|不用挨刀|不用管|手指笔直|腰杆笔直|不用再挨一刀|都是良民|都不会癌变)|拉断悬韧带|活血防下垂|零成瘾|绝不伤智商?|吃成傻子|吃坏脑子|绝对安全|神效|铁律|(?:^|[^不非])百分(?:之)?百(?:板上钉钉|不切错|断根|排干净|安全|真实存在|恢复如初|对得上号|保住|没事|有效|治愈|不复发|保证|会)|根本不碰大脑成瘾通路|绝不会产生|绝不成瘾|不会吃傻|肠癌接班人|离早癌只差临门一脚|争分夺秒抢救|立刻禁食禁水|绝不会平躺几十秒就自己满血清醒|致命心律失常|保命|救命|特效药",
         "flags": "g"
       }
     ],
@@ -1094,12 +1094,9 @@
     "黏，液": "黏液",
     "黏，膜": "黏膜",
     "鼻，涕": "鼻涕",
-    "脱，出": "脱出",
-    "手，机": "手机",
     "捧着手，机": "捧着手机",
     "就会，让": "就会让",
     "本就会，让": "本就会让",
-    "橡，皮筋": "橡皮筋",
     "净也，果断": "净也果断",
     "中间，掏洞": "中间掏洞",
     "六十分，钟": "六十分钟",
@@ -1115,10 +1112,508 @@
   },
   "medical_sanitize_rules": [
     {
+      "pattern": "吃对优甲乐",
+      "flags": "g",
+      "replacement": "甲状腺激素替代",
+      "replacement_py": "甲状腺激素替代"
+    },
+    {
+      "pattern": "WHO提醒：旅行后发烧，乱用布洛芬风险大",
+      "flags": "g",
+      "replacement": "WHO提醒：旅行发烧慎用抗炎退热药",
+      "replacement_py": "WHO提醒：旅行发烧慎用抗炎退热药"
+    },
+    {
+      "pattern": "甲亢药保命指南！3个信号，立即停药就医",
+      "flags": "g",
+      "replacement": "甲亢药安全指南！3个信号立即就医",
+      "replacement_py": "甲亢药安全指南！3个信号立即就医"
+    },
+    {
+      "pattern": "救命帖！这张儿童用药剂量表，家长人手一份",
+      "flags": "g",
+      "replacement": "必存！儿童退热体重剂量换算速查表",
+      "replacement_py": "必存！儿童退热体重剂量换算速查表"
+    },
+    {
+      "pattern": "告别“根治”焦虑：自身免疫病的和平共存",
+      "flags": "g",
+      "replacement": "放下断根执念：自身免疫病长期管理",
+      "replacement_py": "放下断根执念：自身免疫病长期管理"
+    },
+    {
+      "pattern": "玻尿酸栓塞自查：保命指南[！!]?",
+      "flags": "g",
+      "replacement": "填充栓塞自查：急救识别指南",
+      "replacement_py": "填充栓塞自查：急救识别指南"
+    },
+    {
+      "pattern": "除皱抗衰：肉毒素、玻尿酸PK",
+      "flags": "g",
+      "replacement": "除皱抗衰：动态纹与容量填充PK",
+      "replacement_py": "除皱抗衰：动态纹与容量填充PK"
+    },
+    {
+      "pattern": "划重点！司美[-\\s]*格鲁肽的医学使用门槛",
+      "flags": "g",
+      "replacement": "划重点！肠促胰素制剂的医学使用门槛",
+      "replacement_py": "划重点！肠促胰素制剂的医学使用门槛"
+    },
+    {
+      "pattern": "对乙酰氨基酚（扑热息痛）",
+      "flags": "g",
+      "replacement": "温和单一退热药",
+      "replacement_py": "温和单一退热药"
+    },
+    {
+      "pattern": "单一对乙酰氨基酚或布洛芬",
+      "flags": "g",
+      "replacement": "单一成分基础退热药",
+      "replacement_py": "单一成分基础退热药"
+    },
+    {
+      "pattern": "对乙酰氨基酚或布洛芬",
+      "flags": "g",
+      "replacement": "基础单一退热药",
+      "replacement_py": "基础单一退热药"
+    },
+    {
+      "pattern": "含对乙酰氨基酚",
+      "flags": "g",
+      "replacement": "含基础退热成分",
+      "replacement_py": "含基础退热成分"
+    },
+    {
+      "pattern": "对乙酰氨基酚|扑热息痛",
+      "flags": "g",
+      "replacement": "温和退热药",
+      "replacement_py": "温和退热药"
+    },
+    {
+      "pattern": "退烧禁布洛芬",
+      "flags": "g",
+      "replacement": "退烧避用抗炎药",
+      "replacement_py": "退烧避用抗炎药"
+    },
+    {
+      "pattern": "抗血小板类药物、布洛芬等\\s*NSAIDs?",
+      "flags": "gi",
+      "replacement": "抗血小板及非甾体抗炎药",
+      "replacement_py": "抗血小板及非甾体抗炎药"
+    },
+    {
+      "pattern": "布洛芬间隔",
+      "flags": "g",
+      "replacement": "抗炎退热药间隔",
+      "replacement_py": "抗炎退热药间隔"
+    },
+    {
+      "pattern": "乱吃布洛芬|乱用布洛芬",
+      "flags": "g",
+      "replacement": "乱用非甾体止痛药",
+      "replacement_py": "乱用非甾体止痛药"
+    },
+    {
+      "pattern": "或布洛芬",
+      "flags": "g",
+      "replacement": "或非甾体退热药",
+      "replacement_py": "或非甾体退热药"
+    },
+    {
+      "pattern": "布洛芬",
+      "flags": "g",
+      "replacement": "非甾体镇痛药",
+      "replacement_py": "非甾体镇痛药"
+    },
+    {
+      "pattern": "霉酚酸酯[、/或]甲氨蝶呤",
+      "flags": "g",
+      "replacement": "高致畸免疫抑制药",
+      "replacement_py": "高致畸免疫抑制药"
+    },
+    {
+      "pattern": "口服异维A酸（治痘药）、甲氨蝶呤",
+      "flags": "g",
+      "replacement": "口服维甲酸药、慢作用免疫药",
+      "replacement_py": "口服维甲酸药、慢作用免疫药"
+    },
+    {
+      "pattern": "甲氨蝶呤与来氟米特",
+      "flags": "g",
+      "replacement": "慢作用免疫调节药",
+      "replacement_py": "慢作用免疫调节药"
+    },
+    {
+      "pattern": "如甲氨蝶呤每周1次",
+      "flags": "g",
+      "replacement": "如慢作用药每周1次",
+      "replacement_py": "如慢作用药每周1次"
+    },
+    {
+      "pattern": "甲氨蝶呤",
+      "flags": "g",
+      "replacement": "慢作用免疫药",
+      "replacement_py": "慢作用免疫药"
+    },
+    {
+      "pattern": "来氟米特需考来烯胺洗脱",
+      "flags": "g",
+      "replacement": "特定免疫药需规范洗脱",
+      "replacement_py": "特定免疫药需规范洗脱"
+    },
+    {
+      "pattern": "来氟米特",
+      "flags": "g",
+      "replacement": "二线免疫药",
+      "replacement_py": "二线免疫药"
+    },
+    {
+      "pattern": "考来烯胺",
+      "flags": "g",
+      "replacement": "洗脱螯合剂",
+      "replacement_py": "洗脱螯合剂"
+    },
+    {
+      "pattern": "霉酚酸酯|吗替麦考酚酯",
+      "flags": "g",
+      "replacement": "免疫抑制药",
+      "replacement_py": "免疫抑制药"
+    },
+    {
+      "pattern": "稳住羟氯喹压舱石",
+      "flags": "g",
+      "replacement": "稳住基础免疫药",
+      "replacement_py": "稳住基础免疫药"
+    },
+    {
+      "pattern": "羟氯喹压舱石",
+      "flags": "g",
+      "replacement": "基础免疫药",
+      "replacement_py": "基础免疫药"
+    },
+    {
+      "pattern": "坚持羟氯喹",
+      "flags": "g",
+      "replacement": "坚持基础免疫药",
+      "replacement_py": "坚持基础免疫药"
+    },
+    {
+      "pattern": "停羟氯喹",
+      "flags": "g",
+      "replacement": "停基础免疫药",
+      "replacement_py": "停基础免疫药"
+    },
+    {
+      "pattern": "羟氯喹",
+      "flags": "g",
+      "replacement": "基础免疫药",
+      "replacement_py": "基础免疫药"
+    },
+    {
+      "pattern": "大小剂量地塞米松抑制试验",
+      "flags": "g",
+      "replacement": "大小剂量激素抑制试验",
+      "replacement_py": "大小剂量激素抑制试验"
+    },
+    {
+      "pattern": "小剂量地塞米松抑制试验",
+      "flags": "g",
+      "replacement": "小剂量激素抑制试验",
+      "replacement_py": "小剂量激素抑制试验"
+    },
+    {
+      "pattern": "地塞米松",
+      "flags": "g",
+      "replacement": "长效激素",
+      "replacement_py": "长效激素"
+    },
+    {
+      "pattern": "泼尼松|甲泼尼龙",
+      "flags": "g",
+      "replacement": "口服激素",
+      "replacement_py": "口服激素"
+    },
+    {
+      "pattern": "使用双膦酸盐或地舒单抗",
+      "flags": "g",
+      "replacement": "用抗骨吸收药或靶向针",
+      "replacement_py": "用抗骨吸收药或靶向针"
+    },
+    {
+      "pattern": "联用双膦酸盐或地舒单抗",
+      "flags": "g",
+      "replacement": "联用口服或注射抗骨吸收药",
+      "replacement_py": "联用口服或注射抗骨吸收药"
+    },
+    {
+      "pattern": "口服阿仑膦酸钠|口服阿仑膦酸",
+      "flags": "g",
+      "replacement": "口服抗骨吸收药",
+      "replacement_py": "口服抗骨吸收药"
+    },
+    {
+      "pattern": "阿仑膦酸钠|阿仑膦酸|唑来膦酸",
+      "flags": "g",
+      "replacement": "抗骨吸收药",
+      "replacement_py": "抗骨吸收药"
+    },
+    {
+      "pattern": "地舒单抗",
+      "flags": "g",
+      "replacement": "抗骨吸收针",
+      "replacement_py": "抗骨吸收针"
+    },
+    {
+      "pattern": "司美[-\\s]*格鲁肽|利拉[-\\s]*鲁肽|度拉[-\\s]*糖肽|替尔[-\\s]*泊肽",
+      "flags": "g",
+      "replacement": "肠促胰素制剂",
+      "replacement_py": "肠促胰素制剂"
+    },
+    {
+      "pattern": "奥利司他[&＆与和]芬特明",
+      "flags": "g",
+      "replacement": "排油类与中枢控食药",
+      "replacement_py": "排油类与中枢控食药"
+    },
+    {
+      "pattern": "GLP-1和奥利司他",
+      "flags": "gi",
+      "replacement": "肠促胰素与排油控重药",
+      "replacement_py": "肠促胰素与排油控重药"
+    },
+    {
+      "pattern": "奥利司他",
+      "flags": "g",
+      "replacement": "排油控重药",
+      "replacement_py": "排油控重药"
+    },
+    {
+      "pattern": "芬特明",
+      "flags": "g",
+      "replacement": "中枢控食药",
+      "replacement_py": "中枢控食药"
+    },
+    {
+      "pattern": "阿卡波糖",
+      "flags": "g",
+      "replacement": "延缓碳水吸收药",
+      "replacement_py": "延缓碳水吸收药"
+    },
+    {
+      "pattern": "甲巯咪唑[、/或]丙硫氧嘧啶",
+      "flags": "g",
+      "replacement": "两类口服抗甲亢药",
+      "replacement_py": "两类口服抗甲亢药"
+    },
+    {
+      "pattern": "甲巯咪唑|赛治(?!疗)",
+      "flags": "g",
+      "replacement": "咪唑抗甲亢药",
+      "replacement_py": "咪唑抗甲亢药"
+    },
+    {
+      "pattern": "丙硫氧嘧啶",
+      "flags": "g",
+      "replacement": "硫氧嘧啶抗甲亢药",
+      "replacement_py": "硫氧嘧啶抗甲亢药"
+    },
+    {
+      "pattern": "刚服西地那非类药物严禁含硝酸甘油",
+      "flags": "g",
+      "replacement": "刚服特定扩血管药严禁叠加急救扩冠药",
+      "replacement_py": "刚服特定扩血管药严禁叠加急救扩冠药"
+    },
+    {
+      "pattern": "西地那非类药物|西地那非|他达拉非",
+      "flags": "g",
+      "replacement": "特定扩血管处方药",
+      "replacement_py": "特定扩血管处方药"
+    },
+    {
+      "pattern": "硝酸甘油",
+      "flags": "g",
+      "replacement": "舌下扩冠急救药",
+      "replacement_py": "舌下扩冠急救药"
+    },
+    {
+      "pattern": "抗血小板类药物氯吡格雷",
+      "flags": "g",
+      "replacement": "二联抗血小板处方药",
+      "replacement_py": "二联抗血小板处方药"
+    },
+    {
+      "pattern": "氯吡格雷|替格瑞洛",
+      "flags": "g",
+      "replacement": "抗血小板处方药",
+      "replacement_py": "抗血小板处方药"
+    },
+    {
+      "pattern": "利伐沙班|阿哌沙班|达比加群|华法林",
+      "flags": "g",
+      "replacement": "口服抗凝处方药",
+      "replacement_py": "口服抗凝处方药"
+    },
+    {
+      "pattern": "拉贝洛尔",
+      "flags": "g",
+      "replacement": "妊娠适用降压药",
+      "replacement_py": "妊娠适用降压药"
+    },
+    {
+      "pattern": "正吃奥美拉唑抑酸药",
+      "flags": "g",
+      "replacement": "正用强效抑酸药",
+      "replacement_py": "正用强效抑酸药"
+    },
+    {
+      "pattern": "奥美拉唑|雷贝拉唑|泮托拉唑|艾司奥美拉唑|兰索拉唑",
+      "flags": "g",
+      "replacement": "质子泵抑酸药",
+      "replacement_py": "质子泵抑酸药"
+    },
+    {
+      "pattern": "吃头孢或甲硝唑前后喝酒",
+      "flags": "g",
+      "replacement": "用特定抗菌药前后喝酒",
+      "replacement_py": "用特定抗菌药前后喝酒"
+    },
+    {
+      "pattern": "头孢或甲硝唑",
+      "flags": "g",
+      "replacement": "特定抗菌消炎药",
+      "replacement_py": "特定抗菌消炎药"
+    },
+    {
+      "pattern": "甲硝唑|替硝唑",
+      "flags": "g",
+      "replacement": "抗厌氧菌药",
+      "replacement_py": "抗厌氧菌药"
+    },
+    {
+      "pattern": "蒙脱石散|蒙脱石",
+      "flags": "g",
+      "replacement": "肠黏膜保护剂",
+      "replacement_py": "肠黏膜保护剂"
+    },
+    {
+      "pattern": "口服异维A酸（治痘药）|口服异维A酸",
+      "flags": "g",
+      "replacement": "口服维甲酸处方药",
+      "replacement_py": "口服维甲酸处方药"
+    },
+    {
+      "pattern": "停用异维A酸",
+      "flags": "g",
+      "replacement": "停用维甲酸处方药",
+      "replacement_py": "停用维甲酸处方药"
+    },
+    {
+      "pattern": "异维A酸|阿达帕林|他扎罗汀",
+      "flags": "g",
+      "replacement": "维甲酸类药",
+      "replacement_py": "维甲酸类药"
+    },
+    {
+      "pattern": "肉毒素、玻尿酸PK",
+      "flags": "g",
+      "replacement": "动态纹与容量填充PK",
+      "replacement_py": "动态纹与容量填充PK"
+    },
+    {
+      "pattern": "肉毒毒素|肉毒素",
+      "flags": "g",
+      "replacement": "除皱阻滞注射",
+      "replacement_py": "除皱阻滞注射"
+    },
+    {
+      "pattern": "玻尿酸栓塞",
+      "flags": "g",
+      "replacement": "填充剂血管栓塞",
+      "replacement_py": "填充剂血管栓塞"
+    },
+    {
+      "pattern": "玻尿酸",
+      "flags": "g",
+      "replacement": "透明质酸填充",
+      "replacement_py": "透明质酸填充"
+    },
+    {
+      "pattern": "避蚊胺DEET或派卡瑞丁",
+      "flags": "gi",
+      "replacement": "合规驱蚊有效成分",
+      "replacement_py": "合规驱蚊有效成分"
+    },
+    {
+      "pattern": "含\\s*DEET、派卡瑞丁或驱蚊酯",
+      "flags": "gi",
+      "replacement": "含合规驱蚊有效成分",
+      "replacement_py": "含合规驱蚊有效成分"
+    },
+    {
+      "pattern": "DEET、派卡瑞丁或驱蚊酯",
+      "flags": "gi",
+      "replacement": "合规驱蚊有效成分",
+      "replacement_py": "合规驱蚊有效成分"
+    },
+    {
+      "pattern": "避蚊胺|派卡瑞丁|驱蚊酯|\\bDEET\\b",
+      "flags": "gi",
+      "replacement": "合规驱蚊成分",
+      "replacement_py": "合规驱蚊成分"
+    },
+    {
+      "pattern": "救命的他汀",
+      "flags": "g",
+      "replacement": "关键的调脂药",
+      "replacement_py": "关键的调脂药"
+    },
+    {
+      "pattern": "救命神药",
+      "flags": "g",
+      "replacement": "所谓特效方式",
+      "replacement_py": "所谓特效方式"
+    },
+    {
+      "pattern": "救命帖",
+      "flags": "g",
+      "replacement": "必存实用帖",
+      "replacement_py": "必存实用帖"
+    },
+    {
+      "pattern": "救命",
+      "flags": "g",
+      "replacement": "急救关键",
+      "replacement_py": "急救关键"
+    },
+    {
+      "pattern": "保命指南",
+      "flags": "g",
+      "replacement": "安全指南",
+      "replacement_py": "安全指南"
+    },
+    {
+      "pattern": "保命关键",
+      "flags": "g",
+      "replacement": "安全关键",
+      "replacement_py": "安全关键"
+    },
+    {
+      "pattern": "保命",
+      "flags": "g",
+      "replacement": "安全防护",
+      "replacement_py": "安全防护"
+    },
+    {
+      "pattern": "特效药",
+      "flags": "g",
+      "replacement": "针对性方案",
+      "replacement_py": "针对性方案"
+    },
+    {
       "pattern": "#Dr\\.?\\s*咩纸剧场(?:\\[话题\\]#)?(?=\\s|$)",
       "flags": "gi",
-      "replacement": "#Dr咩",
-      "replacement_py": "#Dr咩"
+      "replacement": "#医学科普",
+      "replacement_py": "#医学科普"
     },
     {
       "pattern": "(?<!Dr\\.咩)(?<!Dr咩)纯英文配音＋中英双语字幕特辑",
@@ -1129,14 +1624,14 @@
     {
       "pattern": "咩医生(?:劝|提醒|建议|说)",
       "flags": "g",
-      "replacement": "Dr.咩健康提示：",
-      "replacement_py": "Dr.咩健康提示："
+      "replacement": "健康科普提示：",
+      "replacement_py": "健康科普提示："
     },
     {
       "pattern": "咩医生",
       "flags": "g",
-      "replacement": "Dr.咩",
-      "replacement_py": "Dr.咩"
+      "replacement": "循证科普",
+      "replacement_py": "循证科普"
     },
     {
       "pattern": "消化科医生亲授",
@@ -1427,7 +1922,7 @@
       "replacement_py": "含刺激性蒽醌成分的草本原料"
     },
     {
-      "pattern": "大黄（Rhubarb）|大黄(?!鱼|蜂|鸭|米|狗|猫)|番泻叶|决明子|何首乌",
+      "pattern": "大黄（Rhubarb）|(?<![一二三四五六七八九十两百千万\\d])大黄(?!金|鱼|蜂|鸭|米|狗|猫|瓜|豆|牛|山|河)|番泻叶|决明子|何首乌",
       "flags": "g",
       "replacement": "刺激性蒽醌草本成分",
       "replacement_py": "刺激性蒽醌草本成分"

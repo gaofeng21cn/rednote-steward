@@ -217,10 +217,9 @@ async function startLocalJsonAndArtifactServers({ token, bundles, leasesQueue })
       return;
     }
 
-    const slashIdx = decodedRel.lastIndexOf('/');
-    const dirPart = decodedRel.slice(0, slashIdx);
-    const filePart = decodedRel.slice(slashIdx + 1);
-    const fileBuf = bundles[dirPart]?.[filePart];
+    const matchedBundleDir = Object.keys(bundles).find((k) => decodedRel.startsWith(`${k}/`));
+    const filePart = matchedBundleDir ? decodedRel.slice(matchedBundleDir.length + 1) : '';
+    const fileBuf = matchedBundleDir ? bundles[matchedBundleDir]?.[filePart] : null;
     if (!fileBuf) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'file_not_found' }));
@@ -1529,6 +1528,261 @@ test('Dead-worker running blocker auto-reconciliation, live-PID preservation, st
     // Zero stranded queued tasks left behind!
     assert.equal(controller.checkpoint({ account: 'medical' }).counts.queued || 0, 0);
     void origExecute;
+  } finally {
+    await servers.close();
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
+    if (prevOwnerHome === undefined) delete process.env.XHS_OPS_OWNER_HOME; else process.env.XHS_OPS_OWNER_HOME = prevOwnerHome;
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.16 swap_carousel closed loop: multi-slide staging, strict slide_texts drug-name compliance gate, carousel edit ack & media_kind_mismatch auto-retirement', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xhs-swap-carousel-'));
+  const prevHome = process.env.XHS_OPS_HOME;
+  const prevOwnerHome = process.env.XHS_OPS_OWNER_HOME;
+
+  const slide1 = VALID_PNG_BYTES;
+  const slide2 = Buffer.concat([VALID_PNG_BYTES, Buffer.from('slide2')]);
+  const s1Sha = sha256Hex(slide1);
+  const s2Sha = sha256Hex(slide2);
+
+  const cleanDir = 'accounts/dr-mie/medical-graphic-carousels/gout_v3/01_clean';
+  const dirtySlideDir = 'accounts/dr-mie/medical-graphic-carousels/gout_v3/02_dirty_slide';
+  const mismatchDir = 'accounts/dr-mie/medical-graphic-carousels/gout_v3/03_early_video';
+
+  const bundles = {
+    [cleanDir]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        media_kind: 'image_carousel',
+        primary_sha256: s1Sha,
+        cover_sha256: s1Sha,
+        slide_texts: [
+          '循证健康科普 痛风急性期饮食与冷敷原则',
+          '分档决策：源头抑制尿酸生成类处方药需专科随访评估',
+        ],
+        files: {
+          'slides/01.png': { sha256: s1Sha, bytes: slide1.length },
+          'slides/02.png': { sha256: s2Sha, bytes: slide2.length },
+        },
+      }), 'utf8'),
+      'post.json': Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        account: 'medical',
+        kind: 'edit',
+        sourceNoteId: '68615d44000000001d00eac8',
+        title: '痛风急性期饮食与冷敷核心原则',
+        body: '围绕痛风急性期护理梳理循证图鉴，健康科普仅供参考。',
+        topics: ['痛风', '高尿酸', '医学科普', 'Dr咩'],
+        images: ['slides/01.png', 'slides/02.png'],
+      }), 'utf8'),
+      'slides/01.png': slide1,
+      'slides/02.png': slide2,
+    },
+    [dirtySlideDir]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        media_kind: 'image_carousel',
+        primary_sha256: s1Sha,
+        cover_sha256: s1Sha,
+        slide_texts: [
+          '痛风降酸卡 每天一片非布司他与甲氨蝶呤保命铁律',
+        ],
+        files: {
+          'slides/01.png': { sha256: s1Sha, bytes: slide1.length },
+        },
+      }), 'utf8'),
+      'post.json': Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        account: 'medical',
+        kind: 'edit',
+        sourceNoteId: '68615e73000000001c032f25',
+        title: '降尿酸长期管理指南',
+        body: '循证医学健康科普。',
+        topics: ['医学科普', '健康科普'],
+        images: ['slides/01.png'],
+      }), 'utf8'),
+      'slides/01.png': slide1,
+    },
+    [mismatchDir]: {
+      'bundle.json': Buffer.from(JSON.stringify({
+        media_kind: 'image_carousel',
+        primary_sha256: s1Sha,
+        cover_sha256: s1Sha,
+        slide_texts: ['循证健康科普 科学控糖常识'],
+        files: {
+          'slides/01.png': { sha256: s1Sha, bytes: slide1.length },
+        },
+      }), 'utf8'),
+      'post.json': Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        account: 'medical',
+        kind: 'edit',
+        sourceNoteId: '686692d00000000012030c62',
+        title: '一张图学会食物交换份',
+        body: '循证控糖饮食管理指南。',
+        topics: ['医学科普', '控糖'],
+        images: ['slides/01.png'],
+      }), 'utf8'),
+      'slides/01.png': slide1,
+    },
+  };
+
+  const leasesQueue = [
+    {
+      lease_id: 'lease_car_clean_01',
+      claim_token: 'tok_car_01',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:drmie_gen1_gout:01',
+      action_kind: 'swap_carousel',
+      artifact_uri: `${cleanDir}/slides/01.png`,
+      input_payload: {
+        media_kind: 'image_carousel',
+        series_id: 'drmie_gen1_gout',
+        item_id: '01',
+        source_rel_dir: cleanDir,
+        live_binding: { note_id: '68615d44000000001d00eac8' },
+        stages: { cover: { artifact_uri: `${cleanDir}/slides/01.png`, artifact_sha256: s1Sha } },
+      },
+    },
+    {
+      lease_id: 'lease_car_dirty_02',
+      claim_token: 'tok_car_02',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:drmie_gen1_gout:02',
+      action_kind: 'swap_carousel',
+      artifact_uri: `${dirtySlideDir}/slides/01.png`,
+      input_payload: {
+        media_kind: 'image_carousel',
+        series_id: 'drmie_gen1_gout',
+        item_id: '02',
+        source_rel_dir: dirtySlideDir,
+        live_binding: { note_id: '68615e73000000001c032f25' },
+        stages: { cover: { artifact_uri: `${dirtySlideDir}/slides/01.png`, artifact_sha256: s1Sha } },
+      },
+    },
+    {
+      lease_id: 'lease_car_mismatch_03',
+      claim_token: 'tok_car_03',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:drmie_gen1_dm:03',
+      action_kind: 'swap_carousel',
+      artifact_uri: `${mismatchDir}/slides/01.png`,
+      input_payload: {
+        media_kind: 'image_carousel',
+        series_id: 'drmie_gen1_dm',
+        item_id: '03',
+        source_rel_dir: mismatchDir,
+        live_binding: { note_id: '686692d00000000012030c62' },
+        stages: { cover: { artifact_uri: `${mismatchDir}/slides/01.png`, artifact_sha256: s1Sha } },
+      },
+    },
+  ];
+
+  const bearerToken = 'tok-carousel-2026';
+  const servers = await startLocalJsonAndArtifactServers({ token: bearerToken, bundles, leasesQueue });
+
+  try {
+    const stewardHome = path.join(tmp, 'steward-home');
+    const stageRoot = path.join(tmp, 'stage');
+    const lockDir = path.join(stewardHome, 'locks');
+    await fsp.mkdir(lockDir, { recursive: true });
+    process.env.XHS_OPS_HOME = stewardHome;
+    process.env.XHS_OPS_OWNER_HOME = path.join(tmp, 'owners');
+    addAccount({ alias: 'medical', userId: '650000000000000000000055', profile: 'prof-med-car', name: 'Dr.咩🐑' });
+
+    const provider = new MatrixHttpTaskProvider({
+      apiUrl: servers.hubUrl,
+      artifactGatewayUrl: servers.gatewayUrl,
+      bearerToken,
+      outboxDbPath: path.join(tmp, 'car-outbox.sqlite'),
+      stageRoot,
+    });
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'car-guard.sqlite'), maxContentFailures: 2 });
+    const controller = new Controller(stewardHome);
+    controller.init();
+    controller.healAccountBlockersLive = async () => ({ ok: true, healedCount: 0, healed: [] });
+
+    const seenTasks = [];
+    controller.execute = async (taskId) => {
+      const { task } = controller.show(taskId);
+      seenTasks.push({ task, mediaCount: task.images.length });
+      if (task.source_note_id === '686692d00000000012030c62') {
+        controller.update(taskId, 'failed', { last_error: 'Video notes cannot replace media with images', last_error_code: 'media_kind_mismatch' }, 'failed');
+        return {
+          ok: false,
+          taskId,
+          state: 'failed',
+          error: 'Video notes cannot replace media with images',
+          errorCode: 'media_kind_mismatch',
+        };
+      }
+      const readback = { noteId: task.source_note_id, title: task.title, body: task.body, imagesCount: task.images.length };
+      controller.update(taskId, 'verified', { platform_note_id: task.source_note_id, readback_json: JSON.stringify(readback) }, 'platform_readback');
+      return { ok: true, taskId, state: 'verified', platformNoteId: task.source_note_id, readback };
+    };
+
+    const sessionState = { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} };
+
+    const c1 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider,
+      guardMachine: guard,
+      controller,
+      runtimeDir: path.join(tmp, 'rt'),
+      stateDir: path.join(tmp, 'st'),
+      lockDir,
+      accountFilter: 'dr-mie',
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+    assert.equal(c1.executions[0].ok, true, c1.executions[0].error || JSON.stringify(c1.executions[0]));
+    assert.equal(c1.executions[0].actionKind, 'swap_carousel');
+    assert.equal(c1.executions[0].liveCoverSha256, s1Sha);
+    assert.equal(seenTasks.length, 1);
+    assert.equal(seenTasks[0].mediaCount, 2);
+    assert.equal(seenTasks[0].task.topics.includes('Dr咩'), false);
+
+    const c2 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider,
+      guardMachine: guard,
+      controller,
+      runtimeDir: path.join(tmp, 'rt'),
+      stateDir: path.join(tmp, 'st'),
+      lockDir,
+      accountFilter: 'dr-mie',
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+    assert.equal(c2.executions[0].ok, false);
+    assert.match(c2.executions[0].error, /Pre-flight compliance check failed/);
+    assert.equal(seenTasks.length, 1);
+
+    const c3 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider,
+      guardMachine: guard,
+      controller,
+      runtimeDir: path.join(tmp, 'rt'),
+      stateDir: path.join(tmp, 'st'),
+      lockDir,
+      accountFilter: 'dr-mie',
+      minWriteIntervalMs: 0,
+      useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true,
+      enablePostPublishHooks: false,
+      sessionState,
+    });
+    assert.equal(c3.executions[0].ok, true);
+    assert.equal(c3.executions[0].retiredMediaKindMismatch, true);
+    assert.equal(guard.countQuarantinedEpisodes(), 0);
+    assert.equal(servers.hubState.acks.length, 2);
+    assert.equal(servers.hubState.acks[0].body.live_state, 'published');
+    assert.equal(servers.hubState.acks[0].body.live_cover_sha256, s1Sha);
+    assert.equal(servers.hubState.acks[1].body.live_state, 'superseded');
+    assert.equal(servers.hubState.acks[1].body.action_kind, 'swap_carousel');
   } finally {
     await servers.close();
     if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
