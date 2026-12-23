@@ -77,6 +77,8 @@ MCP Server 与助手 Skill。
 
 ## macOS 独立安装兜底（无 OPL 环境）
 
+> 零安装、零抢前台焦点 Docker + noVNC 发布节点容器（仅限本地/家用住宅宽带）见 [docs/CONTAINER_NODE.md](docs/CONTAINER_NODE.md)。
+
 已有 Node.js 24+ 时，执行：
 
 ```bash

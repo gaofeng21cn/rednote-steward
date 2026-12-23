@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { addAccount, listAccounts, stateRoot } from './config.mjs';
 import { readAccount, rowOf, runOpencli } from './opencli.mjs';
 
@@ -68,13 +68,64 @@ function defaultProcessProbe(profileDir) {
   }
 }
 
+export function resolveLinuxChromeBinary({ env = process.env, exists = fs.existsSync } = {}) {
+  const candidates = [
+    env.XHS_OPS_CHROME_BIN,
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (exists(cand)) return cand;
+  }
+  return null;
+}
+
+export function buildChromeLaunchSpec({
+  platform = process.platform,
+  profileDir,
+  viewport,
+  extInstalled = false,
+  creatorTabs = true,
+  webstoreTarget,
+  creatorTarget,
+  env = process.env,
+  exists = fs.existsSync,
+}) {
+  const baseArgs = [
+    `--user-data-dir=${profileDir}`,
+    `--window-position=${viewport.x},${viewport.y}`,
+    `--window-size=${viewport.width},${viewport.height}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+  ];
+  const targetUrls = [];
+  if (!extInstalled && webstoreTarget) targetUrls.push(webstoreTarget);
+  if (creatorTabs && creatorTarget) targetUrls.push(creatorTarget);
+
+  if (platform === 'darwin') {
+    return { command: 'open', args: ['-na', 'Google Chrome', '--args', ...baseArgs, ...targetUrls], detached: false };
+  }
+  if (platform === 'linux') {
+    const chromeBin = resolveLinuxChromeBinary({ env, exists });
+    const extraFlags = [];
+    if (env.XHS_OPS_CHROME_NO_SANDBOX === '1') {
+      extraFlags.push('--no-sandbox', '--disable-dev-shm-usage');
+    }
+    return { command: chromeBin, args: [...extraFlags, ...baseArgs, ...targetUrls], detached: true };
+  }
+  return { command: null, args: [...baseArgs, ...targetUrls], detached: false };
+}
+
 export function ensureBrowserProfiles({
   slots = null,
   profilesRoot = defaultProfilesRoot(),
   open = false,
   creatorTabs = true,
+  platform = process.platform,
   processProbe = defaultProcessProbe,
   launcher = null,
+  exists = fs.existsSync,
 } = {}) {
   const boundSlots = listAccounts().map(a => a.alias);
   const targetSlots = (Array.isArray(slots) && slots.length ? slots : boundSlots)
@@ -112,26 +163,29 @@ export function ensureBrowserProfiles({
     let launched = false;
 
     if (open && !running) {
-      const args = [
-        '-na',
-        'Google Chrome',
-        '--args',
-        `--user-data-dir=${profileDir}`,
-        `--window-position=${viewport.x},${viewport.y}`,
-        `--window-size=${viewport.width},${viewport.height}`,
-        '--no-first-run',
-        '--no-default-browser-check',
-      ];
-      if (!extState.installed) args.push(webstoreTarget);
-      if (creatorTabs) args.push(creatorTarget);
+      const spec = buildChromeLaunchSpec({
+        platform,
+        profileDir,
+        viewport,
+        extInstalled: extState.installed,
+        creatorTabs,
+        webstoreTarget,
+        creatorTarget,
+        exists,
+      });
 
       if (typeof launcher === 'function') {
-        launcher('open', args, { slot, profileDir, viewport });
+        launcher(spec.command || 'chrome', spec.args, { slot, profileDir, viewport, platform });
         launched = true;
         running = true;
-      } else if (process.platform === 'darwin') {
-        const res = spawnSync('open', args, { timeout: 15_000 });
+      } else if (platform === 'darwin') {
+        const res = spawnSync(spec.command, spec.args, { timeout: 15_000 });
         launched = res.status === 0;
+        running = launched || Boolean(processProbe(profileDir));
+      } else if (platform === 'linux' && spec.command) {
+        const child = spawn(spec.command, spec.args, { detached: true, stdio: 'ignore' });
+        child.unref();
+        launched = Boolean(child.pid);
         running = launched || Boolean(processProbe(profileDir));
       }
     }

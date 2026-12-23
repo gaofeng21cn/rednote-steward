@@ -79,6 +79,8 @@ Server, and assistant Skill.
 
 ## Standalone macOS Fallback (without OPL)
 
+> For a zero-host-dependency Docker + noVNC publisher node (local/residential broadband only), see [docs/CONTAINER_NODE.md](docs/CONTAINER_NODE.md).
+
 With Node.js 24+ available, run:
 
 ```bash
