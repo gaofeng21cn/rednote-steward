@@ -1,7 +1,7 @@
 {
   "schema": "opl.compliance_pack.xiaohongshu.v1",
   "pack_id": "xiaohongshu_rule195",
-  "version": "2026.12.23-rev1.4",
+  "version": "2026.12.23-rev1.5",
   "profiles": [
     "off",
     "general",
@@ -71,12 +71,12 @@
       {
         "code": "uncertified_doctor_persona_claim",
         "capture_group": 1,
-        "pattern": "(?:^|[^A-Za-z])(咩医生|本医生|作为(?:一名)?医生|医生亲授|医生级(?:指南|科普|解析)?|大夫我|本大夫|大夫亲授|(?<![看找正规科主治])大夫(?:您|说|提醒|建议))",
+        "pattern": "(?:^|[^A-Za-z])(咩医生|本医生|作为(?:一名)?医生|医生亲授|医生级(?:指南|科普|解析)?|大夫我|本大夫|大夫亲授|(?<![住出医])本院|(?<![看找正规科主治])大夫(?:您|说|提醒|建议))",
         "flags": "gi"
       },
       {
         "code": "improper_medical_psych_rx_coaching",
-        "pattern": "(?:(?:吃上|服用)?抗抑郁药[^。！？\\n]{0,24}(?:才三五天|不是开错药|连续吃|随餐吃|起效时间窗|规范用药|怎么选|会上瘾吃傻))|这不是开错药|连续吃两到四周才显效|随餐吃几天大多能适应|吃药上瘾或损伤认知",
+        "pattern": "(?:(?:吃上|服用)?抗抑郁药[^。！？\\n]{0,24}(?:才三五天|不是开错药|连续吃|随餐吃|起效时间窗|规范用药|怎么选|会上瘾吃傻))|这不是开错药|连续吃两到四周才显效|随餐吃几天大多能适应|吃药上瘾或损伤认知|草酸艾司西酞普兰|艾司西酞普兰|舍曲林|帕罗西汀|氟西汀|西酞普兰|文拉法辛|度洛西汀|劳拉西泮|艾司唑仑|阿普唑仑|氯硝西泮|地西泮|唑吡坦|佐匹克隆|右佐匹克隆|思诺思|苯二氮䓬|从一片减到|每两周减|四分之一片|巩固(?:维持)?[三四五六七八九十两\\d]+到[六七八九十两\\d]+个月",
         "flags": "gi"
       },
       {
@@ -88,7 +88,7 @@
     "all_surface_rules": [
       {
         "code": "medical_efficacy_or_drug_absolute",
-        "pattern": "立竿见影|神药|免钱神方|神方|特效方|偏方|三年保证|保证催出|保证不复发|保证有效|一辈子清清爽爽|一辈子不复发|一辈子远离|拉断悬韧带|活血防下垂|(?:^|[^不非])百分百(?:有效|治愈|不复发|保证)|根本不碰大脑成瘾通路|绝不会产生|绝不成瘾|不会吃傻|肠癌接班人|离早癌只差临门一脚|争分夺秒抢救|立刻禁食禁水|绝不会平躺几十秒就自己满血清醒|致命心律失常|(?:首要|抢救|诊疗|急性期)铁律",
+        "pattern": "立竿见影|神药|免钱神方|神方|特效方|偏方|三年保证|保证催出|保证不复发|保证有效|一辈子清清爽爽|一辈子不复发|一辈子远离|一辈子(?:没事|都不会得|不被啃坏|都是健康人|不用挨刀|不用管|手指笔直|腰杆笔直|不用再挨一刀|都是良民|都不会癌变)|拉断悬韧带|活血防下垂|零成瘾|绝不伤智商?|吃成傻子|吃坏脑子|绝对安全|神效|铁律|(?:^|[^不非])百分(?:之)?百(?:板上钉钉|不切错|断根|排干净|安全|真实存在|恢复如初|对得上号|保住|没事|有效|治愈|不复发|保证|会)|根本不碰大脑成瘾通路|绝不会产生|绝不成瘾|不会吃傻|肠癌接班人|离早癌只差临门一脚|争分夺秒抢救|立刻禁食禁水|绝不会平躺几十秒就自己满血清醒|致命心律失常",
         "flags": "g"
       }
     ],
@@ -1901,7 +1901,313 @@
       "replacement_py": "关于药物依赖性与认知功能的常见担忧"
     },
     {
-      "pattern": "参考资料[ \\t]*\\n(?:[ \\t]*\\n)+(?=(?:医学科普|健康科普|本内容|$))",
+      "pattern": "草酸艾司西酞普兰[、，]舍曲林[，,]?或帕罗西汀",
+      "flags": "g",
+      "replacement": "心身科规范处方药物",
+      "replacement_py": "心身科规范处方药物"
+    },
+    {
+      "pattern": "氟西汀或舍曲林",
+      "flags": "g",
+      "replacement": "专科处方调节药物",
+      "replacement_py": "专科处方调节药物"
+    },
+    {
+      "pattern": "艾司唑仑或唑吡坦",
+      "flags": "g",
+      "replacement": "镇静助眠处方药",
+      "replacement_py": "镇静助眠处方药"
+    },
+    {
+      "pattern": "草酸艾司西酞普兰|艾司西酞普兰|舍曲林|帕罗西汀|氟西汀|西酞普兰|文拉法辛|度洛西汀",
+      "flags": "g",
+      "replacement": "专科处方调节药物",
+      "replacement_py": "专科处方调节药物"
+    },
+    {
+      "pattern": "劳拉西泮等安定类药?",
+      "flags": "g",
+      "replacement": "短期过渡类处方药物",
+      "replacement_py": "短期过渡类处方药物"
+    },
+    {
+      "pattern": "艾司唑仑|唑吡坦|佐匹克隆|右佐匹克隆|思诺思|阿普唑仑|氯硝西泮|地西泮|劳拉西泮",
+      "flags": "g",
+      "replacement": "镇静助眠处方药",
+      "replacement_py": "镇静助眠处方药"
+    },
+    {
+      "pattern": "苯二氮䓬类安眠药",
+      "flags": "g",
+      "replacement": "传统镇静类助眠药",
+      "replacement_py": "传统镇静类助眠药"
+    },
+    {
+      "pattern": "苯二氮䓬",
+      "flags": "g",
+      "replacement": "传统镇静类",
+      "replacement_py": "传统镇静类"
+    },
+    {
+      "pattern": "从一片减到(?:四分之三|半片)",
+      "flags": "g",
+      "replacement": "在专科医生指导下逐步调整",
+      "replacement_py": "在专科医生指导下逐步调整"
+    },
+    {
+      "pattern": "每两周[，,]?减四分之一片",
+      "flags": "g",
+      "replacement": "在专科医生指导下逐步减量",
+      "replacement_py": "在专科医生指导下逐步减量"
+    },
+    {
+      "pattern": "每两周减|四分之一片",
+      "flags": "g",
+      "replacement": "遵专科医嘱逐步调整",
+      "replacement_py": "遵专科医嘱逐步调整"
+    },
+    {
+      "pattern": "巩固(?:维持)?[三四五六七八九十两\\d]+到[六七八九十两\\d]+个月",
+      "flags": "g",
+      "replacement": "按专科医嘱完成规范巩固随访",
+      "replacement_py": "按专科医嘱完成规范巩固随访"
+    },
+    {
+      "pattern": "零成瘾",
+      "flags": "g",
+      "replacement": "规范使用不易产生依赖",
+      "replacement_py": "规范使用不易产生依赖"
+    },
+    {
+      "pattern": "绝不伤智商",
+      "flags": "g",
+      "replacement": "规范使用一般不影响认知功能",
+      "replacement_py": "规范使用一般不影响认知功能"
+    },
+    {
+      "pattern": "绝不伤智",
+      "flags": "g",
+      "replacement": "一般不影响认知",
+      "replacement_py": "一般不影响认知"
+    },
+    {
+      "pattern": "吃成傻子",
+      "flags": "g",
+      "replacement": "损伤脑功能",
+      "replacement_py": "损伤脑功能"
+    },
+    {
+      "pattern": "吃坏脑子",
+      "flags": "g",
+      "replacement": "伤到大脑",
+      "replacement_py": "伤到大脑"
+    },
+    {
+      "pattern": "(?<![住出医])本院",
+      "flags": "g",
+      "replacement": "所在医院",
+      "replacement_py": "所在医院"
+    },
+    {
+      "pattern": "铁律",
+      "flags": "g",
+      "replacement": "原则",
+      "replacement_py": "原则"
+    },
+    {
+      "pattern": "绝对安全",
+      "flags": "g",
+      "replacement": "整体安全性较高",
+      "replacement_py": "整体安全性较高"
+    },
+    {
+      "pattern": "神效",
+      "flags": "g",
+      "replacement": "明显缓解",
+      "replacement_py": "明显缓解"
+    },
+    {
+      "pattern": "立竿见影",
+      "flags": "g",
+      "replacement": "较快起效",
+      "replacement_py": "较快起效"
+    },
+    {
+      "pattern": "散结神药|排石溶钙神药",
+      "flags": "g",
+      "replacement": "宣称特效的产品",
+      "replacement_py": "宣称特效的产品"
+    },
+    {
+      "pattern": "神药",
+      "flags": "g",
+      "replacement": "夸大产品",
+      "replacement_py": "夸大产品"
+    },
+    {
+      "pattern": "偏方",
+      "flags": "g",
+      "replacement": "非正规方法",
+      "replacement_py": "非正规方法"
+    },
+    {
+      "pattern": "百分百板上钉钉",
+      "flags": "g",
+      "replacement": "极大概率属于良性",
+      "replacement_py": "极大概率属于良性"
+    },
+    {
+      "pattern": "百分百不切错",
+      "flags": "g",
+      "replacement": "最大限度避免误判",
+      "replacement_py": "最大限度避免误判"
+    },
+    {
+      "pattern": "百分百断根",
+      "flags": "g",
+      "replacement": "大多可明显改善",
+      "replacement_py": "大多可明显改善"
+    },
+    {
+      "pattern": "百分百排干净",
+      "flags": "g",
+      "replacement": "系统排查清楚",
+      "replacement_py": "系统排查清楚"
+    },
+    {
+      "pattern": "百分百安全",
+      "flags": "g",
+      "replacement": "相对稳妥",
+      "replacement_py": "相对稳妥"
+    },
+    {
+      "pattern": "百分百真实存在",
+      "flags": "g",
+      "replacement": "真实存在",
+      "replacement_py": "真实存在"
+    },
+    {
+      "pattern": "百分之百会",
+      "flags": "g",
+      "replacement": "大多会",
+      "replacement_py": "大多会"
+    },
+    {
+      "pattern": "百分之百恢复如初",
+      "flags": "g",
+      "replacement": "通常会逐步恢复",
+      "replacement_py": "通常会逐步恢复"
+    },
+    {
+      "pattern": "百分百对得上号",
+      "flags": "g",
+      "replacement": "高度吻合",
+      "replacement_py": "高度吻合"
+    },
+    {
+      "pattern": "百分之百保住",
+      "flags": "g",
+      "replacement": "尽量保留",
+      "replacement_py": "尽量保留"
+    },
+    {
+      "pattern": "百分百没事",
+      "flags": "g",
+      "replacement": "通常无需过度担忧",
+      "replacement_py": "通常无需过度担忧"
+    },
+    {
+      "pattern": "百分之百有效|百分百有效",
+      "flags": "g",
+      "replacement": "大多有效",
+      "replacement_py": "大多有效"
+    },
+    {
+      "pattern": "百分之百治愈|百分百治愈",
+      "flags": "g",
+      "replacement": "临床缓解率较高",
+      "replacement_py": "临床缓解率较高"
+    },
+    {
+      "pattern": "百分之百不复发|百分百不复发",
+      "flags": "g",
+      "replacement": "复发风险较低",
+      "replacement_py": "复发风险较低"
+    },
+    {
+      "pattern": "百分之百保证|百分百保证",
+      "flags": "g",
+      "replacement": "显著提高概率",
+      "replacement_py": "显著提高概率"
+    },
+    {
+      "pattern": "一辈子没事",
+      "flags": "g",
+      "replacement": "长期不发病",
+      "replacement_py": "长期不发病"
+    },
+    {
+      "pattern": "一辈子都不会得",
+      "flags": "g",
+      "replacement": "长期不会发生",
+      "replacement_py": "长期不会发生"
+    },
+    {
+      "pattern": "一辈子不被啃坏",
+      "flags": "g",
+      "replacement": "长期得到良好保护",
+      "replacement_py": "长期得到良好保护"
+    },
+    {
+      "pattern": "一辈子都是健康人",
+      "flags": "g",
+      "replacement": "长期保持健康状态",
+      "replacement_py": "长期保持健康状态"
+    },
+    {
+      "pattern": "一辈子不用挨刀",
+      "flags": "g",
+      "replacement": "通常无需手术干预",
+      "replacement_py": "通常无需手术干预"
+    },
+    {
+      "pattern": "一辈子不用管",
+      "flags": "g",
+      "replacement": "无症状时定期随访即可",
+      "replacement_py": "无症状时定期随访即可"
+    },
+    {
+      "pattern": "一辈子手指笔直",
+      "flags": "g",
+      "replacement": "长期维持良好关节功能",
+      "replacement_py": "长期维持良好关节功能"
+    },
+    {
+      "pattern": "一辈子腰杆笔直",
+      "flags": "g",
+      "replacement": "长期维持良好脊柱活动度",
+      "replacement_py": "长期维持良好脊柱活动度"
+    },
+    {
+      "pattern": "一辈子不用再挨一刀",
+      "flags": "g",
+      "replacement": "通常无需再次手术",
+      "replacement_py": "通常无需再次手术"
+    },
+    {
+      "pattern": "一辈子都是良民",
+      "flags": "g",
+      "replacement": "长期多保持稳定",
+      "replacement_py": "长期多保持稳定"
+    },
+    {
+      "pattern": "一辈子都不会癌变",
+      "flags": "g",
+      "replacement": "一般不会恶变",
+      "replacement_py": "一般不会恶变"
+    },
+    {
+      "pattern": "(?:^|\\n)[ \\t]*参考资料[ \\t]*\\n[ \\t]*(?:\\n[ \\t]*)*(?=(?:医学科普|健康科普|本内容|【话题】|【置顶评论】|$))",
       "flags": "g",
       "replacement": "",
       "replacement_py": ""
