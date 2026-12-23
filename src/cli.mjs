@@ -25,7 +25,7 @@ function parseArgs(argv, command) {
     'force','allow-retry','allow-cover-retry','retry','no-retry','no-run',
     'keep-untitled','no-keep-active-tasks','pause-on-breakpoint','no-pause-on-breakpoint',
     'parallel','open','no-creator-tabs','no-auto-heal','auto-repair-cover','no-auto-repair-cover',
-    'reconcile-quota','privatize-unlisted','delete-empty-unlisted','with-notes',
+    'live','reconcile-running','reconcile-quota','privatize-unlisted','delete-empty-unlisted','with-notes',
     'once','shadow-reconcile','open-profiles','skip-post-hooks',
     'audit-only','include-older','180d-only','no-verify-live',
     'ensure-collections','migrate-and-backfill','backfill','prune-empty-legacy','continuous','if-unassigned',
@@ -102,7 +102,7 @@ Usage:
   xhs-ops checkpoint [--account ALIAS] [--batch BATCH_ID]
   xhs-ops review [TASK_ID] [--account ALIAS] [--fingerprint HASH] [--revision REVISION]
   xhs-ops show TASK_ID
-  xhs-ops heal [--account ALIAS]
+  xhs-ops heal [--account ALIAS] [--live|--reconcile-running] [--reconcile-quota]
   xhs-ops run [TASK_ID] [--dry-run] [--window background|foreground] [--cover-timeout SECONDS] [--no-pause-on-breakpoint] [--parallel --accounts a,b]
   xhs-ops run-parallel [--accounts a,b] [--batch BATCH_ID] [--limit N] [--min-interval-sec 48] [--window background|foreground] [--cover-timeout SECONDS] [--no-auto-heal] [--no-pause-on-breakpoint]
   xhs-ops daemon [--provider local-queue|matrix-http] [--queue-file FILE] [--accounts-config FILE] [--account ID_OR_ALIAS] [--action-kinds swap_cover,swap_video] [--shadow-reconcile] [--open-profiles] [--dry-run] [--once] [--interval-sec 12]
@@ -261,8 +261,13 @@ export async function main(argv = process.argv.slice(2)) {
   else if (command === 'checkpoint') result = controller.checkpoint({ account: options.account || null, batchId: options.batch || null });
   else if (command === 'review') result = await controller.review({ taskId: positionals[0], account: options.account, fingerprint: options.fingerprint, revision: options.revision });
   else if (command === 'show') result = controller.show(requireValue(positionals[0], 'show TASK_ID'));
-  else if (command === 'heal') result = options['reconcile-quota']
-    ? await controller.healAccountBlockersLive({ account: options.account || null, reconcileQuotaBlockers: true, window: options.window || 'background' })
+  else if (command === 'heal') result = (options.live || options['reconcile-running'] || options['reconcile-quota'])
+    ? await controller.healAccountBlockersLive({
+        account: options.account || null,
+        reconcileQuotaBlockers: Boolean(options.live || options['reconcile-quota']),
+        reconcileDeadRunning: Boolean(options.live || options['reconcile-running'] || options['reconcile-quota']),
+        window: options.window || 'background',
+      })
     : controller.healAccountBlockers({ account: options.account || null });
   else if (command === 'run' && !options.parallel) result = await controller.execute(positionals[0], {
     dryRun: Boolean(options['dry-run']),

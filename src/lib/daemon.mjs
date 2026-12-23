@@ -544,11 +544,12 @@ async function fetchXhsCdnCoverBytesWithSafeRedirects(rawUrl, fetchImpl = global
   return null;
 }
 
-async function healAccountQueueBeforeDispatch(controller, alias) {
+export async function healAccountQueueBeforeDispatch(controller, alias, { stageRoot = '/tmp/opl-publish-stage' } = {}) {
   try {
     await controller.healAccountBlockersLive({
       account: alias,
       reconcileQuotaBlockers: true,
+      reconcileDeadRunning: true,
       window: 'background',
     });
   } catch {
@@ -558,7 +559,7 @@ async function healAccountQueueBeforeDispatch(controller, alias) {
     const chk = controller.checkpoint({ account: alias });
     for (const blk of (chk?.blockers || [])) {
       if (!blk?.id) continue;
-      if (['needs_review', 'submitted'].includes(blk.state)) {
+      if (['running', 'needs_review', 'submitted'].includes(blk.state)) {
         const rec = await controller.reconcile(blk.id, { window: 'background' }).catch(() => null);
         if (rec?.state === 'verified') continue;
         await controller.reconcile(blk.id, {
@@ -568,6 +569,19 @@ async function healAccountQueueBeforeDispatch(controller, alias) {
         }).catch(async () => {
           await controller.cancel(blk.id, { reason: 'Auto-cancelled pre-dispatch unsubmitted blocker' }).catch(() => {});
         });
+      }
+    }
+    if (typeof controller.plan === 'function') {
+      const normalizedPrefix = `${path.resolve(stageRoot)}${path.sep}`;
+      const planned = controller.plan({ account: alias })?.tasks || [];
+      for (const t of planned) {
+        if (!['draft', 'queued'].includes(t?.state) || t?.write_started_at) continue;
+        const mPath = String(t.manifest_path || '');
+        if (mPath && (mPath.startsWith(normalizedPrefix) || mPath.startsWith('/tmp/opl-publish-stage/')) && !fs.existsSync(mPath)) {
+          try {
+            controller.cancel(t.id, { reason: 'Auto-cancelled stale staged lease task after stage directory cleanup' });
+          } catch {}
+        }
       }
     }
     const chkAfter = controller.checkpoint({ account: alias });
@@ -995,6 +1009,8 @@ async function executeClaimedMatrixLease({
   if (hbTimer && typeof hbTimer.unref === 'function') hbTimer.unref();
 
   let staged = null;
+  let ingestedTaskId = null;
+  const resolvedStageRoot = matrixProvider?.artifacts?.stageRoot || '/tmp/opl-publish-stage';
   try {
     staged = await matrixProvider.artifacts.stageLeaseBundle(lease, {
       includeVideo: !isCoverOnly,
@@ -1104,7 +1120,7 @@ async function executeClaimedMatrixLease({
       };
     }
 
-    await healAccountQueueBeforeDispatch(controller, alias);
+    await healAccountQueueBeforeDispatch(controller, alias, { stageRoot: resolvedStageRoot });
 
     const batchId = `mwp4_${actionKind}_${accountId.replace(/[^A-Za-z0-9_]/g, '_')}`;
     const ing = await controller.ingest(postJsonPath, {
@@ -1115,6 +1131,7 @@ async function executeClaimedMatrixLease({
     });
     const taskId = String(ing.taskId || ing.task?.id || '');
     if (!taskId) throw new Error('Controller ingest did not return a taskId');
+    ingestedTaskId = taskId;
 
     let execOutcome = null;
     if (ing.state === 'verified') {
@@ -1467,6 +1484,16 @@ async function executeClaimedMatrixLease({
       outboxAck,
     };
   } catch (err) {
+    if (ingestedTaskId) {
+      try {
+        const orphan = controller.show(ingestedTaskId)?.task;
+        if (['draft', 'queued'].includes(orphan?.state) && !orphan?.write_started_at) {
+          controller.cancel(ingestedTaskId, {
+            reason: `Cancelled unstarted staged task on dispatch error: ${summarizePublishError(err, 140)}`,
+          });
+        }
+      } catch {}
+    }
     const outcome = guardMachine.recordOutcome({
       accountId,
       episodeKey,
@@ -1476,6 +1503,9 @@ async function executeClaimedMatrixLease({
     });
     if (outcome.triggerOpencliHeal) {
       await ensureOpencliBridgeHealthy().catch(() => {});
+    }
+    if (outcome.triggerBlockerHeal) {
+      await healAccountQueueBeforeDispatch(controller, alias, { stageRoot: resolvedStageRoot }).catch(() => {});
     }
     if (outcome?.classification?.category === 'security_rate_limit_300013' && outcome?.cooldownUntil) {
       const sbFlag = path.join(os.tmpdir(), `opl-pub03-softblock-${String(accountId || 'default').replace(/[^A-Za-z0-9_.-]+/g, '_')}.active`);
@@ -1777,7 +1807,9 @@ export async function runPrimaryMatrixHttpCycle({
         accountsStatus[aid].prefetch_hits_in_session = Number(activeSession.prefetchHits[aid] || 0);
         accountsStatus[aid].dispatch_state = res.ok
           ? (res.fastFailedDeletedNote ? `sealed_deleted:${res.noteId}` : `verified:${lease.action_kind}:${res.noteId || 'dry_run'}`)
-          : `error:${lease.action_kind}:${String(res.error || '').slice(0, 100)}`;
+          : (res.skipped
+            ? `skipped:${lease.action_kind}:${String(res.reason || 'ineligible').slice(0, 100)}`
+            : `error:${lease.action_kind}:${String(res.error || res.reason || 'unknown').slice(0, 100)}`);
         triggerAccountPrefetch(aid, allowedKinds);
         return res;
       } finally {
