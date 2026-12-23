@@ -130,7 +130,7 @@ cli({
       settleMs: liveBrowser ? 1200 : 0,
     });
     const effectiveDeclarations = { ...desiredDeclarations };
-    if (effectiveDeclarations.original === undefined && beforeDeclarations?.values?.original === true) {
+    if (editsVideo && effectiveDeclarations.original === undefined && beforeDeclarations?.values?.original === true) {
       effectiveDeclarations.original = true;
     }
     const hasEffectiveDeclarations = Object.keys(effectiveDeclarations).length > 0;
