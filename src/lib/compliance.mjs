@@ -44,18 +44,34 @@ const BROKEN_COMMA_RE = BROKEN_COMMA_KEYS.length
   ? new RegExp(BROKEN_COMMA_KEYS.map(escapeRegex).join('|'), 'g')
   : null;
 
-const MED_SANITIZE_RULES = (RAW_PACK.medical_sanitize_rules || []).map((r) => [
-  compileRule(r),
-  r.replacement,
-]);
-const HUM_SANITIZE_RULES = (RAW_PACK.humanities_sanitize_rules || []).map((r) => [
-  compileRule(r),
-  r.replacement,
-]);
+const compileSanitizeRulePair = (entry) => {
+  if (Array.isArray(entry) && entry[0] instanceof RegExp) {
+    return [entry[0], String(entry[1] ?? '')];
+  }
+  const pat = entry?.pattern instanceof RegExp
+    ? entry.pattern
+    : compileRule({ pattern: String(entry?.pattern || ''), flags: entry?.flags ?? 'g' });
+  return [pat, String(entry?.replacement ?? '')];
+};
+
+const SHARED_SANITIZE_RULES = (RAW_PACK.shared_sanitize_rules || []).map(compileSanitizeRulePair);
+const MED_SANITIZE_RULES = (RAW_PACK.medical_sanitize_rules || []).map(compileSanitizeRulePair);
+const HUM_SANITIZE_RULES = (RAW_PACK.humanities_sanitize_rules || []).map(compileSanitizeRulePair);
 
 function resolveBrandTemplate(str, brandName) {
   const resolved = String(brandName || process.env.OPL_BRAND_NAME || '科普').trim() || '科普';
   return String(str ?? '').replaceAll('{{BRAND_NAME}}', resolved);
+}
+
+export function applyCopyRewriteRules(text, rules, { brandName = '' } = {}) {
+  if (!text || !Array.isArray(rules) || rules.length === 0) return String(text ?? '');
+  let out = String(text);
+  for (const entry of rules) {
+    if (!entry) continue;
+    const [pat, repl] = compileSanitizeRulePair(entry);
+    out = out.replace(pat, resolveBrandTemplate(repl, brandName));
+  }
+  return out;
 }
 
 const SRT_TIMING_LINE_RE = /^(?:\d+|WEBVTT\b.*|\d{1,2}:\d{2}:\d{2}[,.]\d{2,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{2,3}.*)$/i;
@@ -82,7 +98,9 @@ export function normalizeComplianceProfile(profile, fallback = 'off') {
   if (['humanities', 'anthropology', 'editorial', 'rule116', 'humanities-editorial'].includes(value)) {
     return 'humanities-editorial';
   }
-  if (['medical', 'medical-popular-science', 'clinical', 'rule195'].includes(value)) return 'medical-science';
+  if (['medical', 'medical-popular-science', 'clinical', 'clinical-peer', 'rule195'].includes(value)) {
+    return 'medical-science';
+  }
   if (!COMPLIANCE_PROFILES.includes(value)) {
     throw new Error(`Unsupported compliance profile "${profile}"; expected ${COMPLIANCE_PROFILES.join(', ')}`);
   }
@@ -94,11 +112,13 @@ export function healMidWordBrokenCommas(text) {
   return String(text).replace(BROKEN_COMMA_RE, (m) => BROKEN_COMMA_MAP[m] ?? m);
 }
 
-export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint = '', brandName = '' } = {}) {
+export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint = '', brandName = '', extraRules = null } = {}) {
   if (!text) return String(text ?? '');
   let out = healMidWordBrokenCommas(String(text));
-  for (const [pat, repl] of MED_SANITIZE_RULES) {
-    out = out.replace(pat, resolveBrandTemplate(repl, brandName));
+  out = applyCopyRewriteRules(out, SHARED_SANITIZE_RULES, { brandName });
+  out = applyCopyRewriteRules(out, MED_SANITIZE_RULES, { brandName });
+  if (Array.isArray(extraRules) && extraRules.length) {
+    out = applyCopyRewriteRules(out, extraRules, { brandName });
   }
   const fullEyeCtx = `${contextHint}\n${out}`.replaceAll(GUIDELINE_GUARD.citation_term, '');
   if (out.includes(GUIDELINE_GUARD.citation_term) && !EYE_TOPIC_CONTEXT_RE.test(fullEyeCtx)) {
@@ -114,7 +134,7 @@ export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint
   return out;
 }
 
-function sanitizeHumanitiesBlock(block, { stripMarkdown = true } = {}) {
+function sanitizeHumanitiesBlock(block, { stripMarkdown = true, brandName = '', extraRules = null } = {}) {
   if (!block) return String(block ?? '');
   let out = healMidWordBrokenCommas(String(block));
   if (stripMarkdown) {
@@ -124,8 +144,10 @@ function sanitizeHumanitiesBlock(block, { stripMarkdown = true } = {}) {
     out = out.replace(/^\s*#{1,6}\s+/gm, '');
     out = out.replace(/#([^\s#]{1,40})\[话题\]#/g, '#$1');
   }
-  for (const [pat, repl] of HUM_SANITIZE_RULES) {
-    out = out.replace(pat, repl);
+  out = applyCopyRewriteRules(out, SHARED_SANITIZE_RULES, { brandName });
+  out = applyCopyRewriteRules(out, HUM_SANITIZE_RULES, { brandName });
+  if (Array.isArray(extraRules) && extraRules.length) {
+    out = applyCopyRewriteRules(out, extraRules, { brandName });
   }
   for (let pass = 0; pass < 4; pass++) {
     let changed = false;
@@ -157,32 +179,63 @@ function sanitizeHumanitiesBlock(block, { stripMarkdown = true } = {}) {
   return out;
 }
 
-export function sanitizeHumanitiesEditorialText(text, { maxLen = null, isSrt = false } = {}) {
+export function sanitizeHumanitiesEditorialText(text, { maxLen = null, isSrt = false, brandName = '', extraRules = null } = {}) {
   if (!text) return String(text ?? '');
   const raw = String(text);
   if (isSrt) {
     const linesOut = raw.split(/\r?\n/).map((ln) => {
       if (!ln.trim() || SRT_TIMING_LINE_RE.test(ln.trim())) return ln;
-      return sanitizeHumanitiesBlock(ln, { stripMarkdown: false });
+      return sanitizeHumanitiesBlock(ln, { stripMarkdown: false, brandName, extraRules });
     });
     return linesOut.join('\n') + (raw.endsWith('\n') && !linesOut.at(-1)?.endsWith('\n') ? '' : '');
   }
-  let out = sanitizeHumanitiesBlock(raw, { stripMarkdown: true }).replace(/[ \t]{2,}/g, ' ').trim();
+  let out = sanitizeHumanitiesBlock(raw, { stripMarkdown: true, brandName, extraRules }).replace(/[ \t]{2,}/g, ' ').trim();
   if (maxLen != null && unicodeLength(out) > maxLen) {
     out = [...out].slice(0, maxLen).join('').trimEnd();
   }
   return out;
 }
 
-export function sanitizeTextForProfile(text, { profile = 'general', maxLen = null, isSrt = false, contextHint = '' } = {}) {
+export function sanitizeTextForProfile(
+  text,
+  { profile = 'general', maxLen = null, isSrt = false, contextHint = '', brandName = '', extraRules = null } = {},
+) {
+  if (!text) return String(text ?? '');
   const resolved = normalizeComplianceProfile(profile, 'general');
+  if (resolved === 'off') {
+    return String(text);
+  }
+  if (isSrt && resolved !== 'humanities-editorial') {
+    const raw = String(text);
+    const linesOut = raw.split(/\r?\n/).map((ln) => {
+      if (!ln.trim() || SRT_TIMING_LINE_RE.test(ln.trim())) return ln;
+      if (resolved === 'medical-science') {
+        return sanitizeMedicalComplianceText(ln, { contextHint, brandName, extraRules });
+      }
+      let cleaned = healMidWordBrokenCommas(ln);
+      cleaned = applyCopyRewriteRules(cleaned, SHARED_SANITIZE_RULES, { brandName });
+      if (Array.isArray(extraRules) && extraRules.length) {
+        cleaned = applyCopyRewriteRules(cleaned, extraRules, { brandName });
+      }
+      return cleaned;
+    });
+    return linesOut.join('\n');
+  }
   if (resolved === 'medical-science') {
-    return sanitizeMedicalComplianceText(text, { maxLen, contextHint });
+    return sanitizeMedicalComplianceText(text, { maxLen, contextHint, brandName, extraRules });
   }
   if (resolved === 'humanities-editorial') {
-    return sanitizeHumanitiesEditorialText(text, { maxLen, isSrt });
+    return sanitizeHumanitiesEditorialText(text, { maxLen, isSrt, brandName, extraRules });
   }
-  return healMidWordBrokenCommas(text);
+  let out = healMidWordBrokenCommas(text);
+  out = applyCopyRewriteRules(out, SHARED_SANITIZE_RULES, { brandName });
+  if (Array.isArray(extraRules) && extraRules.length) {
+    out = applyCopyRewriteRules(out, extraRules, { brandName });
+  }
+  if (maxLen != null && unicodeLength(out) > maxLen) {
+    out = [...out].slice(0, maxLen).join('').trimEnd();
+  }
+  return out;
 }
 
 function stripSubtitleTimingLines(raw) {

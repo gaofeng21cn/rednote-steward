@@ -1,7 +1,7 @@
 {
   "schema": "opl.compliance_pack.xiaohongshu.v1",
   "pack_id": "xiaohongshu_rule195",
-  "version": "2026.12.23-rev1.6",
+  "version": "2026.12.24-rev1.7",
   "profiles": [
     "off",
     "general",
@@ -1110,6 +1110,38 @@
     "补足钙，和": "补足钙和",
     "到了，再": "到了再"
   },
+  "shared_sanitize_rules": [
+    {
+      "pattern": "Obsidian个人思考笔记",
+      "flags": "gi",
+      "replacement": "田野思考笔记",
+      "replacement_py": "田野思考笔记"
+    },
+    {
+      "pattern": "Obsidian长文",
+      "flags": "gi",
+      "replacement": "田野长文",
+      "replacement_py": "田野长文"
+    },
+    {
+      "pattern": "(深度融合|融合|深化|深度改编自|改编自|深度凝练|凝练)\\s*Obsidian(?=[《\\u4e00-\\u9fff])",
+      "flags": "gi",
+      "replacement": "$1",
+      "replacement_py": "\\1"
+    },
+    {
+      "pattern": "(深度融合|融合|深化|深度改编自|改编自|深度凝练|凝练)\\s*Obsidian",
+      "flags": "gi",
+      "replacement": "$1田野笔记",
+      "replacement_py": "\\1田野笔记"
+    },
+    {
+      "pattern": "Obsidian(?=[《\\u4e00-\\u9fff])",
+      "flags": "gi",
+      "replacement": "田野",
+      "replacement_py": "田野"
+    }
+  ],
   "medical_sanitize_rules": [
     {
       "pattern": "吃对优甲乐",

@@ -349,6 +349,9 @@ export async function resolveManagedAccountsMetadata({
       bannedTopics: Array.isArray(cEntry.banned_topics)
         ? cEntry.banned_topics
         : (Array.isArray(hMeta.banned_topics) ? hMeta.banned_topics : []),
+      copyRewrites: Array.isArray(cEntry.copy_rewrites)
+        ? cEntry.copy_rewrites
+        : (Array.isArray(hMeta.copy_rewrites) ? hMeta.copy_rewrites : []),
       anchorTopic: String(cEntry.anchor_topic || hMeta.anchor_topic || profilePreset.anchorTopic || '').trim(),
       defaultTopics: Array.isArray(cEntry.default_topics)
         ? cEntry.default_topics
@@ -484,16 +487,13 @@ export async function extractAndSanitizeStagedCopy({
     : (PROFILE_DEFAULTS[profile]?.fallbackTopics || ['科普']);
   rawTopics = filterBannedTopics(rawTopics, bannedTopics, defaultTopics);
 
-  body = body
-    .replace(/Obsidian个人思考笔记/gi, '田野思考笔记')
-    .replace(/Obsidian长文/gi, '田野长文')
-    .replace(/(深度融合|融合|深化|深度改编自|改编自|深度凝练|凝练)Obsidian/gi, '$1')
-    .replace(/Obsidian(?=[《\u4e00-\u9fff])/gi, '田野');
+  const brandName = String(accountMeta?.display_name || '').trim();
+  const extraRules = Array.isArray(accountMeta?.copyRewrites) ? accountMeta.copyRewrites : null;
 
-  title = sanitizeTextForProfile(title, { profile, maxLen: 20 });
-  body = sanitizeTextForProfile(body, { profile, maxLen: 1000, contextHint: title });
+  title = sanitizeTextForProfile(title, { profile, maxLen: 20, brandName, extraRules });
+  body = sanitizeTextForProfile(body, { profile, maxLen: 1000, contextHint: title, brandName, extraRules });
   rawTopics = rawTopics
-    .map((x) => sanitizeTextForProfile(x, { profile }))
+    .map((x) => sanitizeTextForProfile(x, { profile, brandName, extraRules }))
     .filter((x) => x && (profile === 'off' || auditTextCompliance(x, { profile, surface: 'post.topics', checkMarkdown: false }).length === 0));
 
   for (const fn of [staged.copyFileName, staged.subtitleFileName].filter(Boolean)) {
@@ -504,6 +504,8 @@ export async function extractAndSanitizeStagedCopy({
         profile,
         isSrt: fn.endsWith('.srt'),
         contextHint: title,
+        brandName,
+        extraRules,
       });
       if (cleaned !== orig) {
         await fsp.writeFile(fp, cleaned, 'utf8');

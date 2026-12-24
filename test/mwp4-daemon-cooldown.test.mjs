@@ -6,16 +6,24 @@ import * as path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
+  applyCopyRewriteRules,
   auditTextCompliance,
   healMidWordBrokenCommas,
   loadCompliancePack,
+  normalizeComplianceProfile,
   sanitizeHumanitiesEditorialText,
   sanitizeMedicalComplianceText,
+  sanitizeTextForProfile,
 } from '../src/lib/compliance.mjs';
 import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError } from '../src/lib/flock.mjs';
 import { AccountSoftBlockStateMachine, classifyPublishFailure, summarizePublishError } from '../src/lib/soft-block-cooldown.mjs';
 import { LocalQueueTaskProvider, TransactionalOutbox } from '../src/lib/outbox.mjs';
-import { lookupMetricsForEditCap, resolveWarmupStagePolicy } from '../src/lib/daemon.mjs';
+import {
+  extractAndSanitizeStagedCopy,
+  lookupMetricsForEditCap,
+  resolveManagedAccountsMetadata,
+  resolveWarmupStagePolicy,
+} from '../src/lib/daemon.mjs';
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.resolve(new URL('../src/cli.mjs', import.meta.url).pathname);
@@ -675,6 +683,84 @@ test('SM-R1/SM-R4: published_verified unlocks ONLY for in-place swaps with a new
     assert.equal(nextSwap.state, 'eligible');
     assert.equal(nextSwap.eligible, true);
     assert.equal(nextSwap.epoch, 4);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('declarative multi-layer copy rewrites unify shared_sanitize_rules, clinical-peer profile, and per-account copy_rewrites', async () => {
+  const pack = loadCompliancePack();
+  assert.equal(pack.version, '2026.12.24-rev1.7');
+  assert.ok(Array.isArray(pack.shared_sanitize_rules) && pack.shared_sanitize_rules.length >= 4);
+  assert.equal(normalizeComplianceProfile('clinical-peer'), 'medical-science');
+
+  for (const prof of ['general', 'medical-science', 'clinical-peer', 'humanities-editorial']) {
+    const out = sanitizeTextForProfile(
+      '本集深度融合Obsidian个人思考笔记与Obsidian长文，改编自Obsidian《临床田野札记》。',
+      { profile: prof },
+    );
+    assert.doesNotMatch(out, /Obsidian/i);
+    assert.match(out, /田野思考笔记/);
+    assert.match(out, /田野长文/);
+    assert.match(out, /改编自《临床田野札记》/);
+  }
+
+  const srtOut = sanitizeTextForProfile(
+    '1\n00:00:01,000 --> 00:00:04,500\n整理自Obsidian手记与内部代号ALPHA\n',
+    {
+      profile: 'general',
+      isSrt: true,
+      brandName: '循证实验室',
+      extraRules: [{ pattern: '内部代号ALPHA', flags: 'g', replacement: '{{BRAND_NAME}}专栏' }],
+    },
+  );
+  assert.match(srtOut, /00:00:01,000 --> 00:00:04,500/);
+  assert.match(srtOut, /整理自田野手记与循证实验室专栏/);
+  assert.equal(
+    applyCopyRewriteRules('测试稿件', [{ pattern: '测试', flags: 'g', replacement: '{{BRAND_NAME}}' }], { brandName: '专栏' }),
+    '专栏稿件',
+  );
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-copy-rewrites-'));
+  try {
+    const cfgPath = path.join(tmp, 'accounts.json');
+    await fs.writeFile(cfgPath, JSON.stringify({
+      accounts: {
+        'clinician-pro': {
+          alias: 'clinician',
+          display_name: '循证专栏',
+          compliance_profile: 'clinical-peer',
+          copy_rewrites: [
+            { pattern: '内部工作底稿', flags: 'g', replacement: '{{BRAND_NAME}}文献札记' },
+          ],
+        },
+      },
+    }));
+    const accountsMeta = await resolveManagedAccountsMetadata({
+      accountsConfigPath: cfgPath,
+      stewardHome: tmp,
+      boundAccounts: [{ alias: 'clinician', accountId: 'clinician-pro', userId: '5571d1e20bf90c2087ff3365', profile: 'clin' }],
+    });
+    assert.equal(accountsMeta['clinician-pro'].copyRewrites.length, 1);
+
+    const stageDir = path.join(tmp, 'stage');
+    await fs.mkdir(stageDir, { recursive: true });
+    await fs.writeFile(
+      path.join(stageDir, 'copy.txt'),
+      '【标题】阿司匹林与Obsidian手记\n【正文】本篇改编自Obsidian个人思考笔记与内部工作底稿，买阿司匹林当防静脉血栓神药吃。\n【话题】#循证医学\n',
+      'utf8',
+    );
+    const sanitized = await extractAndSanitizeStagedCopy({
+      stageDir,
+      staged: { copyFileName: 'copy.txt' },
+      lease: { input_payload: { item_id: '01_demo' } },
+      accountMeta: accountsMeta['clinician-pro'],
+    });
+    assert.doesNotMatch(sanitized.title, /Obsidian|阿司匹林/i);
+    assert.doesNotMatch(sanitized.body, /Obsidian|内部工作底稿|阿司匹林|神药/i);
+    assert.match(sanitized.body, /田野思考笔记/);
+    assert.match(sanitized.body, /循证专栏文献札记/);
+    assert.equal(auditTextCompliance(sanitized.body, { profile: 'clinical-peer', surface: 'post.body' }).length, 0);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
