@@ -26,6 +26,48 @@ import { importInventory, catalogNotes, updateCatalogNote, consolidateCatalogNot
 
 const now = () => new Date().toISOString();
 const serialize = value => value == null ? null : JSON.stringify(value);
+export const HARD_TERMINAL_PLATFORM_CODES = new Set([
+  'note_edit_cap_100024',
+  'deleted_manuscript_requires_republish',
+  'security_rate_limit_300013',
+  'media_kind_mismatch',
+]);
+export function detectHardTerminalPlatformRejection(
+  signalText,
+  { taskKind = 'edit', errorCode = '', breakpointKind = '' } = {},
+) {
+  const sig = String(signalText ?? '');
+  const codeLow = String(errorCode ?? '').trim().toLowerCase();
+  const bpLow = String(breakpointKind ?? '').trim().toLowerCase();
+  if (
+    bpLow === 'security_rate_limit_300013'
+    || codeLow === 'security_rate_limit_300013'
+    || /security_rate_limit_300013|error_code=300013|website-login\/error|(?<![0-9])300013(?![0-9])|检测到异常访问|由于安全限制/i.test(sig)
+  ) {
+    return 'security_rate_limit_300013';
+  }
+  if (taskKind === 'edit') {
+    if (
+      codeLow === 'note_edit_cap_100024'
+      || /note_edit_cap_100024|code=100024|(?<![0-9])100024(?![0-9])|修改次数已达上限|不可继续修改/i.test(sig)
+    ) {
+      return 'note_edit_cap_100024';
+    }
+    if (
+      codeLow === 'deleted_manuscript_requires_republish'
+      || /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布|原稿已不存在|原稿已删除|此草稿原笔记不可用|草稿原笔记不可用|原笔记不可用|原笔记.{0,8}不可用.{0,12}重新创建|code=-9129|原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|笔记不存在(?:或已删除)?|(?:该|此)笔记不存在/i.test(sig)
+    ) {
+      return 'deleted_manuscript_requires_republish';
+    }
+    if (
+      codeLow === 'media_kind_mismatch'
+      || /media_kind_mismatch|Video notes cannot replace media with images|Video replacement and custom covers require an existing video note|not an image note/i.test(sig)
+    ) {
+      return 'media_kind_mismatch';
+    }
+  }
+  return null;
+}
 function resultData(response, label) {
   if (response.exitCode !== 0 || response.json == null) throw adapterError(response, `${label} returned no data`);
   return response.json;
