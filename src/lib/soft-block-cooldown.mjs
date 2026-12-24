@@ -252,6 +252,7 @@ CREATE TABLE IF NOT EXISTS episode_guard_states (
   fail_count INTEGER NOT NULL DEFAULT 0,
   quarantined_digest TEXT,
   verified_digest TEXT,
+  bound_note_id TEXT,
   cooldown_until TEXT,
   last_error TEXT,
   updated_at TEXT NOT NULL
@@ -288,6 +289,9 @@ function openGuardDb(dbPath) {
   const cols = db.prepare('PRAGMA table_info(episode_guard_states);').all();
   if (!cols.some((c) => c.name === 'verified_digest')) {
     db.exec('ALTER TABLE episode_guard_states ADD COLUMN verified_digest TEXT;');
+  }
+  if (!cols.some((c) => c.name === 'bound_note_id')) {
+    db.exec('ALTER TABLE episode_guard_states ADD COLUMN bound_note_id TEXT;');
   }
   return db;
 }
@@ -355,8 +359,13 @@ export class AccountSoftBlockStateMachine {
     });
   }
 
-  getEpisodeState(episodeKey, accountId = 'default', { inputDigest = null, actionKind = null, nowMs = Date.now() } = {}) {
+  getEpisodeState(
+    episodeKey,
+    accountId = 'default',
+    { inputDigest = null, actionKind = null, boundNoteId = null, liveBindingState = null, nowMs = Date.now() } = {},
+  ) {
     const nowIso = new Date(nowMs).toISOString();
+    const cleanBoundNoteId = boundNoteId ? String(boundNoteId).trim().toLowerCase() : '';
     return this._withImmediateTx((db) => {
       let row = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
       if (!row) {
@@ -367,8 +376,33 @@ export class AccountSoftBlockStateMachine {
           epoch: 0,
           failCount: 0,
           quarantinedDigest: null,
+          boundNoteId: cleanBoundNoteId || null,
           eligible: true,
         };
+      }
+      const prevBoundNoteId = row.bound_note_id ? String(row.bound_note_id).trim().toLowerCase() : '';
+      const errNoteMatch = /[a-f0-9]{24}/i.exec(String(row.last_error || ''));
+      const errNoteId = errNoteMatch ? errNoteMatch[0].toLowerCase() : '';
+      const boundNoteRotated = Boolean(
+        cleanBoundNoteId
+        && (
+          (prevBoundNoteId && prevBoundNoteId !== cleanBoundNoteId)
+          || (!prevBoundNoteId && row.state === 'deleted_on_platform' && (
+            (errNoteId && errNoteId !== cleanBoundNoteId)
+            || IN_PLACE_SWAP_ACTIONS.has(String(actionKind || ''))
+            || String(liveBindingState || '') === 'published'
+          ))
+        ),
+      );
+      if (boundNoteRotated) {
+        const nextEpoch = Number(row.epoch) + 1;
+        db.prepare(`
+          UPDATE episode_guard_states
+          SET state = 'eligible', epoch = ?, fail_count = 0, quarantined_digest = NULL,
+              cooldown_until = NULL, bound_note_id = ?, updated_at = ?
+          WHERE episode_key = ? AND epoch = ?
+        `).run(nextEpoch, cleanBoundNoteId, nowIso, String(episodeKey), row.epoch);
+        row = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
       }
       // Terminal monotonicity (SM-R1): published_verified is permanent for publish_new and same-digest
       // callbacks; when a newer master bundle digest arrives for an in-place swap (swap_video / swap_cover /
@@ -377,9 +411,10 @@ export class AccountSoftBlockStateMachine {
         const nextEpoch = Number(row.epoch) + 1;
         db.prepare(`
           UPDATE episode_guard_states
-          SET state = 'eligible', epoch = ?, fail_count = 0, quarantined_digest = NULL, cooldown_until = NULL, updated_at = ?
+          SET state = 'eligible', epoch = ?, fail_count = 0, quarantined_digest = NULL,
+              cooldown_until = NULL, bound_note_id = COALESCE(?, bound_note_id), updated_at = ?
           WHERE episode_key = ? AND epoch = ?
-        `).run(nextEpoch, nowIso, String(episodeKey), row.epoch);
+        `).run(nextEpoch, cleanBoundNoteId || null, nowIso, String(episodeKey), row.epoch);
         row = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
       } else if (row.state === 'published_verified' || row.state === 'deleted_on_platform') {
         const allowRepublish = row.state === 'deleted_on_platform' && actionKind === 'republish_deleted';
@@ -391,6 +426,8 @@ export class AccountSoftBlockStateMachine {
           failCount: Number(row.fail_count),
           quarantinedDigest: row.quarantined_digest,
           verifiedDigest: row.verified_digest || null,
+          boundNoteId: row.bound_note_id || null,
+          lastError: row.last_error || null,
           eligible: allowRepublish,
         };
       }
@@ -399,17 +436,19 @@ export class AccountSoftBlockStateMachine {
         const nextEpoch = Number(row.epoch) + 1;
         db.prepare(`
           UPDATE episode_guard_states
-          SET state = 'eligible', epoch = ?, fail_count = 0, quarantined_digest = NULL, cooldown_until = NULL, updated_at = ?
+          SET state = 'eligible', epoch = ?, fail_count = 0, quarantined_digest = NULL,
+              cooldown_until = NULL, bound_note_id = COALESCE(?, bound_note_id), updated_at = ?
           WHERE episode_key = ? AND epoch = ?
-        `).run(nextEpoch, nowIso, String(episodeKey), row.epoch);
+        `).run(nextEpoch, cleanBoundNoteId || null, nowIso, String(episodeKey), row.epoch);
         row = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
       } else if (row.state === 'retry_backoff' && row.cooldown_until && row.cooldown_until <= nowIso) {
         const nextEpoch = Number(row.epoch) + 1;
         db.prepare(`
           UPDATE episode_guard_states
-          SET state = 'eligible', epoch = ?, cooldown_until = NULL, updated_at = ?
+          SET state = 'eligible', epoch = ?, cooldown_until = NULL,
+              bound_note_id = COALESCE(?, bound_note_id), updated_at = ?
           WHERE episode_key = ? AND epoch = ?
-        `).run(nextEpoch, nowIso, String(episodeKey), row.epoch);
+        `).run(nextEpoch, cleanBoundNoteId || null, nowIso, String(episodeKey), row.epoch);
         row = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
       }
       return {
@@ -419,7 +458,9 @@ export class AccountSoftBlockStateMachine {
         epoch: Number(row.epoch),
         failCount: Number(row.fail_count),
         quarantinedDigest: row.quarantined_digest || null,
+        boundNoteId: row.bound_note_id || null,
         cooldownUntil: row.cooldown_until || null,
+        lastError: row.last_error || null,
         eligible: row.state === 'eligible',
       };
     });
@@ -429,31 +470,45 @@ export class AccountSoftBlockStateMachine {
     episodeKey,
     accountId,
     terminalState = 'published_verified',
-    { expectedEpoch = null, allowRepublishPromotion = false, verifiedDigest = null, nowMs = Date.now() } = {},
+    { expectedEpoch = null, allowRepublishPromotion = false, verifiedDigest = null, boundNoteId = null, nowMs = Date.now() } = {},
   ) {
     if (!['published_verified', 'deleted_on_platform'].includes(terminalState)) {
       throw new Error(`Invalid terminal state: ${terminalState}`);
     }
     const nowIso = new Date(nowMs).toISOString();
     const cleanVerifiedDigest = terminalState === 'published_verified' && verifiedDigest ? String(verifiedDigest) : null;
+    const cleanBoundNoteId = boundNoteId ? String(boundNoteId).trim().toLowerCase() : null;
     return this._withImmediateTx((db) => {
       const existing = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
+      const noteRotatedFromExisting = Boolean(
+        existing
+        && cleanBoundNoteId
+        && existing.bound_note_id
+        && String(existing.bound_note_id).trim().toLowerCase() !== cleanBoundNoteId,
+      );
       const canPromoteDeleted = Boolean(
         existing
-        && existing.state === 'deleted_on_platform'
-        && terminalState === 'published_verified'
-        && allowRepublishPromotion,
+        && (
+          (existing.state === 'deleted_on_platform' && terminalState === 'published_verified' && allowRepublishPromotion)
+          || noteRotatedFromExisting
+        ),
       );
       if (existing && (existing.state === 'published_verified' || existing.state === 'deleted_on_platform') && !canPromoteDeleted) {
-        return { sealed: true, unchanged: true, state: existing.state, epoch: Number(existing.epoch) };
+        return {
+          sealed: true,
+          unchanged: true,
+          state: existing.state,
+          epoch: Number(existing.epoch),
+          boundNoteId: existing.bound_note_id || null,
+        };
       }
       if (existing && expectedEpoch != null && Number(existing.epoch) !== Number(expectedEpoch)) {
         return { sealed: false, rejectedLateCallback: true, state: existing.state, epoch: Number(existing.epoch) };
       }
       const nextEpoch = existing ? Number(existing.epoch) + 1 : 1;
       db.prepare(`
-        INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, verified_digest, updated_at)
-        VALUES (?, ?, ?, ?, 0, ?, ?)
+        INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, verified_digest, bound_note_id, updated_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?, ?)
         ON CONFLICT(episode_key) DO UPDATE SET
           state = excluded.state,
           epoch = excluded.epoch,
@@ -463,15 +518,24 @@ export class AccountSoftBlockStateMachine {
             WHEN excluded.state = 'published_verified' THEN COALESCE(excluded.verified_digest, episode_guard_states.verified_digest)
             ELSE NULL
           END,
+          bound_note_id = COALESCE(excluded.bound_note_id, episode_guard_states.bound_note_id),
           cooldown_until = NULL,
           updated_at = excluded.updated_at
-      `).run(String(episodeKey), String(accountId), terminalState, nextEpoch, cleanVerifiedDigest, nowIso);
-      return { sealed: true, promotedFromDeleted: canPromoteDeleted, state: terminalState, epoch: nextEpoch, verifiedDigest: cleanVerifiedDigest };
+      `).run(String(episodeKey), String(accountId), terminalState, nextEpoch, cleanVerifiedDigest, cleanBoundNoteId, nowIso);
+      return {
+        sealed: true,
+        promotedFromDeleted: canPromoteDeleted,
+        state: terminalState,
+        epoch: nextEpoch,
+        verifiedDigest: cleanVerifiedDigest,
+        boundNoteId: cleanBoundNoteId || existing?.bound_note_id || null,
+      };
     });
   }
 
-  quarantineEpisode(episodeKey, accountId, { inputDigest = 'digest-default', reason = 'quarantined', nowMs = Date.now() } = {}) {
+  quarantineEpisode(episodeKey, accountId, { inputDigest = 'digest-default', reason = 'quarantined', boundNoteId = null, nowMs = Date.now() } = {}) {
     const nowIso = new Date(nowMs).toISOString();
+    const cleanBoundNoteId = boundNoteId ? String(boundNoteId).trim().toLowerCase() : null;
     return this._withImmediateTx((db) => {
       const existing = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
       if (existing && (existing.state === 'published_verified' || existing.state === 'deleted_on_platform')) {
@@ -482,17 +546,24 @@ export class AccountSoftBlockStateMachine {
       const errText = summarizePublishError(reason || 'quarantined', 360);
       db.prepare(`
         INSERT INTO episode_guard_states (
-          episode_key, account_id, state, epoch, fail_count, quarantined_digest, cooldown_until, last_error, updated_at
-        ) VALUES (?, ?, 'quarantined', ?, 0, ?, NULL, ?, ?)
+          episode_key, account_id, state, epoch, fail_count, quarantined_digest, bound_note_id, cooldown_until, last_error, updated_at
+        ) VALUES (?, ?, 'quarantined', ?, 0, ?, ?, NULL, ?, ?)
         ON CONFLICT(episode_key) DO UPDATE SET
           state = 'quarantined',
           epoch = excluded.epoch,
           quarantined_digest = excluded.quarantined_digest,
+          bound_note_id = COALESCE(excluded.bound_note_id, episode_guard_states.bound_note_id),
           cooldown_until = NULL,
           last_error = excluded.last_error,
           updated_at = excluded.updated_at
-      `).run(String(episodeKey), String(accountId), nextEpoch, digest, errText, nowIso);
-      return { quarantined: true, state: 'quarantined', epoch: nextEpoch, quarantinedDigest: digest };
+      `).run(String(episodeKey), String(accountId), nextEpoch, digest, cleanBoundNoteId, errText, nowIso);
+      return {
+        quarantined: true,
+        state: 'quarantined',
+        epoch: nextEpoch,
+        quarantinedDigest: digest,
+        boundNoteId: cleanBoundNoteId || existing?.bound_note_id || null,
+      };
     });
   }
 
@@ -504,14 +575,17 @@ export class AccountSoftBlockStateMachine {
     error = null,
     expectedEpisodeEpoch = null,
     allowRepublishPromotion = false,
+    boundNoteId = null,
     nowMs = Date.now(),
   }) {
     const nowIso = new Date(nowMs).toISOString();
+    const cleanBoundNoteId = boundNoteId ? String(boundNoteId).trim().toLowerCase() : null;
     if (!error) {
       const sealed = this.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
         expectedEpoch: expectedEpisodeEpoch,
         allowRepublishPromotion,
         verifiedDigest: inputDigest ? String(inputDigest) : null,
+        boundNoteId: cleanBoundNoteId,
         nowMs,
       });
       this.resetSelectorBreaker(actionName, { nowMs });
@@ -632,15 +706,16 @@ export class AccountSoftBlockStateMachine {
           const epEpoch = curEp ? Number(curEp.epoch) + 1 : 1;
           const storedErr = `${errText} [review_backoff_step=${nextStep}]`;
           db.prepare(`
-            INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, cooldown_until, last_error, updated_at)
-            VALUES (?, ?, 'retry_backoff', ?, 0, ?, ?, ?)
+            INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, bound_note_id, cooldown_until, last_error, updated_at)
+            VALUES (?, ?, 'retry_backoff', ?, 0, ?, ?, ?, ?)
             ON CONFLICT(episode_key) DO UPDATE SET
               state = 'retry_backoff',
               epoch = excluded.epoch,
+              bound_note_id = COALESCE(excluded.bound_note_id, episode_guard_states.bound_note_id),
               cooldown_until = excluded.cooldown_until,
               last_error = excluded.last_error,
               updated_at = excluded.updated_at
-          `).run(String(episodeKey), String(accountId), epEpoch, untilIso, storedErr, nowIso);
+          `).run(String(episodeKey), String(accountId), epEpoch, cleanBoundNoteId, untilIso, storedErr, nowIso);
           return {
             ok: false,
             classification: cls,
@@ -656,15 +731,16 @@ export class AccountSoftBlockStateMachine {
           const untilIso = new Date(nowMs + 6 * 3600 * 1000).toISOString();
           const epEpoch = curEp ? Number(curEp.epoch) + 1 : 1;
           db.prepare(`
-            INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, cooldown_until, last_error, updated_at)
-            VALUES (?, ?, 'retry_backoff', ?, 0, ?, ?, ?)
+            INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, bound_note_id, cooldown_until, last_error, updated_at)
+            VALUES (?, ?, 'retry_backoff', ?, 0, ?, ?, ?, ?)
             ON CONFLICT(episode_key) DO UPDATE SET
               state = 'retry_backoff',
               epoch = excluded.epoch,
+              bound_note_id = COALESCE(excluded.bound_note_id, episode_guard_states.bound_note_id),
               cooldown_until = excluded.cooldown_until,
               last_error = excluded.last_error,
               updated_at = excluded.updated_at
-          `).run(String(episodeKey), String(accountId), epEpoch, untilIso, errText, nowIso);
+          `).run(String(episodeKey), String(accountId), epEpoch, cleanBoundNoteId, untilIso, errText, nowIso);
           return {
             ok: false,
             classification: cls,
@@ -772,17 +848,18 @@ export class AccountSoftBlockStateMachine {
       const qDigest = shouldQuarantine ? String(inputDigest || 'digest-default') : null;
       db.prepare(`
         INSERT INTO episode_guard_states (
-          episode_key, account_id, state, epoch, fail_count, quarantined_digest, cooldown_until, last_error, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          episode_key, account_id, state, epoch, fail_count, quarantined_digest, bound_note_id, cooldown_until, last_error, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(episode_key) DO UPDATE SET
           state = excluded.state,
           epoch = excluded.epoch,
           fail_count = excluded.fail_count,
           quarantined_digest = excluded.quarantined_digest,
+          bound_note_id = COALESCE(excluded.bound_note_id, episode_guard_states.bound_note_id),
           cooldown_until = excluded.cooldown_until,
           last_error = excluded.last_error,
           updated_at = excluded.updated_at
-      `).run(String(episodeKey), String(accountId), nextState, nextEpoch, nextFails, qDigest, backoffIso, errText, nowIso);
+      `).run(String(episodeKey), String(accountId), nextState, nextEpoch, nextFails, qDigest, cleanBoundNoteId, backoffIso, errText, nowIso);
       return {
         ok: false,
         classification: cls,

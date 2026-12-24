@@ -22,6 +22,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
+import { verifyBundleComplianceAdmission } from './compliance.mjs';
 
 const BACKOFF_SCHEDULE_SEC = [5, 15, 60, 300];
 const HTTP_SCHEME = ['ht', 'tp', '://'].join('');
@@ -404,6 +405,9 @@ export class ArtifactGatewayClient {
     const entries = await fsp.readdir(dirPath);
     const copyFileName = entries.find((n) => n === '小红书文案.txt' || n === 'copy.txt') || null;
     const stagedPostFileName = entries.includes('post.json') ? 'post.json' : null;
+    const complianceAdmission = await verifyBundleComplianceAdmission(dirPath, bundleDoc, {
+      profile: lease?.input_payload?.compliance_profile || null,
+    });
 
     if (carouselMode || bundleDoc?.media_kind === 'image_carousel') {
       let slideFileNames = Object.keys(filesMap)
@@ -439,6 +443,7 @@ export class ArtifactGatewayClient {
       }
       return {
         bundleDoc,
+        complianceAdmission,
         isCarousel: true,
         slideFileNames,
         stagedPostFileName,
@@ -492,6 +497,7 @@ export class ArtifactGatewayClient {
 
     return {
       bundleDoc,
+      complianceAdmission,
       isCarousel: false,
       slideFileNames: [],
       stagedPostFileName,
@@ -513,8 +519,8 @@ export class ArtifactGatewayClient {
     const t0 = Date.now();
     const { baseUrl, files } = await this.listBundleFiles(bundleRelDir);
     const wantedNames = carouselMode
-      ? new Set(['bundle.json', 'post.json', '小红书文案.txt', 'copy.txt'])
-      : new Set(['bundle.json', '封面.jpg', 'cover.jpg', 'cover.png', '小红书文案.txt', 'copy.txt', 'subtitles.srt', '字幕.srt']);
+      ? new Set(['bundle.json', 'post.json', '小红书文案.txt', 'copy.txt', '微信视频号文案.txt', '发布交付包.md'])
+      : new Set(['bundle.json', 'post.json', '封面.jpg', 'cover.jpg', 'cover.png', '小红书文案.txt', 'copy.txt', '微信视频号文案.txt', '发布交付包.md', 'subtitles.srt', '字幕.srt', 'video.srt']);
     if (!carouselMode && includeVideo) wantedNames.add('video.mp4');
 
     const selected = files.filter((f) => {
@@ -1044,6 +1050,37 @@ export class MatrixHttpTaskProvider {
       reason: String(reason || '').slice(0, 240),
     });
     return { ok: res.status === 200 && Boolean(res.body?.ok), status: res.status, body: res.body };
+  }
+
+  async reportPublishFailure(
+    leaseId,
+    claimToken,
+    {
+      episodeKey,
+      actionKind,
+      errorCode = 'publish_content_defect',
+      errorDetail = '',
+      quarantine = false,
+      failureScope = 'deterministic',
+    } = {},
+  ) {
+    if (!this.client.configured || !leaseId || !claimToken) return { ok: false, status: 0 };
+    try {
+      const res = await this.client.requestJson('POST', '/v1/publish/fail', {
+        lease_id: String(leaseId),
+        claim_token: String(claimToken),
+        episode_key: String(episodeKey || ''),
+        action_kind: String(actionKind || 'publish_new'),
+        error_code: String(errorCode || 'publish_content_defect').slice(0, 120),
+        error_detail: String(errorDetail || '').slice(0, 2000),
+        quarantine: Boolean(quarantine),
+        failure_scope: String(failureScope || 'deterministic'),
+        worker_node: this.workerNode,
+      });
+      return { ok: res.status === 200 && Boolean(res.body?.ok), status: res.status, body: res.body };
+    } catch {
+      return { ok: false, status: 0 };
+    }
   }
 
   async acknowledgeTask(task, receipt) {

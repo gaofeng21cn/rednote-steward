@@ -304,6 +304,142 @@ test('skipped topic cleanup falls back to DOM deletion when Backspace is ignored
   assert.deepEqual(paragraphs.map(p => p.textContent).filter(Boolean), ['Frozen body']);
 });
 
+test('skipped topic cleanup strips inline span wrappers, zero-width chars, and consecutive skipped ASCII+CJK topics', async t => {
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  const makeTextNode = (val) => ({
+    nodeType: 3,
+    nodeValue: val,
+    isConnected: true,
+    deleteData(start, count) {
+      this.nodeValue = this.nodeValue.slice(0, start) + this.nodeValue.slice(start + count);
+    },
+    get textContent() { return this.nodeValue; },
+    set textContent(v) { this.nodeValue = String(v); },
+  });
+  const makeSpanNode = (text) => {
+    const child = makeTextNode(text);
+    return {
+      nodeType: 1,
+      tagName: 'SPAN',
+      className: 'topic-query',
+      isConnected: true,
+      childNodes: [child],
+      querySelector: () => null,
+      get textContent() { return this.childNodes.map((n) => n.textContent).join(''); },
+      set textContent(v) { this.childNodes = [makeTextNode(String(v))]; },
+      remove() {
+        this.isConnected = false;
+        if (this.parentNode) {
+          this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this);
+        }
+      },
+    };
+  };
+  const makeChipNode = (name) => ({
+    nodeType: 1,
+    tagName: 'A',
+    className: 'tiptap-topic',
+    isConnected: true,
+    matches: (sel) => sel === 'a.tiptap-topic',
+    querySelector: () => null,
+    get textContent() { return '#' + name; },
+  });
+  const makeP = (children = []) => {
+    const p = {
+      nodeType: 1,
+      tagName: 'P',
+      childNodes: [...children],
+      isConnected: true,
+      querySelector: (sel) => (sel === 'a.tiptap-topic' ? (p.childNodes.find((n) => n.className === 'tiptap-topic') || null) : null),
+      get textContent() { return p.childNodes.map((n) => n.textContent).join(''); },
+      set textContent(v) { p.childNodes = v ? [makeTextNode(String(v))] : []; },
+    };
+    p.childNodes.forEach((n) => { n.parentNode = p; });
+    return p;
+  };
+  const bodyNode = makeTextNode('仅供医疗卫生专业人士学术交流，不作个体诊疗依据。');
+  const paragraphs = [makeP([bodyNode])];
+  const editor = {
+    offsetParent: {},
+    focus: () => {},
+    dispatchEvent: () => true,
+    querySelectorAll: (sel) => (sel === ':scope > p' ? paragraphs : []),
+    get lastElementChild() { return paragraphs.at(-1); },
+  };
+  let activeTopic = '';
+  let enterCount = 0;
+  const page = {
+    wait: async ({ time }) => { now += time * 1000; },
+    pressKey: async (key) => {
+      if (key === 'Enter') {
+        enterCount += 1;
+        paragraphs.push(makeP([]));
+      }
+      // Simulate Chrome ignoring Backspace so DOM fallback + orphan sweep are both exercised
+    },
+    insertText: async (text) => {
+      activeTopic = text;
+      const p = paragraphs.at(-1);
+      if (text === '医学科普') {
+        const chip = makeChipNode('医学科普');
+        chip.parentNode = p;
+        p.childNodes.push(chip);
+      } else if (text === '肿瘤MDT') {
+        const span = makeSpanNode('#' + text + '\u200b');
+        span.parentNode = p;
+        p.childNodes.push(span);
+      } else if (text === 'Dr咩Pro') {
+        const tNode = makeTextNode('#' + text + '\u200b\u00a0');
+        tNode.parentNode = p;
+        p.childNodes.push(tNode);
+      } else {
+        const tNode = makeTextNode('#' + text);
+        tNode.parentNode = p;
+        p.childNodes.push(tNode);
+      }
+    },
+    evaluate: async (source) => {
+      if (source.includes("document.querySelectorAll('button')")) return true;
+      if (source.includes('creator-editor-topic-container')) {
+        if (activeTopic === '医学科普') {
+          return { ok: true, index: 0, selected: true, chosenName: '医学科普', fallbackUsed: false, items: ['#医学科普'] };
+        }
+        return { ok: false, items: [] };
+      }
+      if (source.includes('range.selectNodeContents') || source.includes('stripInvis')) {
+        return vm.runInNewContext(source, {
+          document: {
+            querySelectorAll: () => [editor],
+            createRange: () => ({
+              selectNodeContents: () => {},
+              selectNode: () => {},
+              collapse: () => {},
+              setStart: () => {},
+              setEnd: () => {},
+            }),
+            execCommand: () => false,
+          },
+          window: { getSelection: () => ({ removeAllRanges: () => {}, addRange: () => {} }) },
+        });
+      }
+      throw new Error('Unexpected browser operation: ' + source.slice(0, 120));
+    },
+  };
+  const chosen = await replaceTopics(
+    page,
+    ['医学科普', '结直肠癌', '新辅助免疫', '肿瘤MDT', 'Dr咩Pro'],
+    { requiredTopics: ['医学科普'] },
+  );
+  assert.deepEqual(chosen, ['医学科普']);
+  const nonChipText = paragraphs
+    .map((p) => p.childNodes.filter((n) => n.className !== 'tiptap-topic').map((n) => n.textContent).join(''))
+    .join('')
+    .replace(/[\u200b-\u200d\ufeff\u00a0]/g, '');
+  assert.equal(nonChipText, '仅供医疗卫生专业人士学术交流，不作个体诊疗依据。');
+  assert.ok(enterCount <= 3, `Expected trailing empty <p> reuse to avoid stacked Enters, got ${enterCount}`);
+});
+
 test('failed topic selection restores the frozen body before returning', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-topic-restore-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));

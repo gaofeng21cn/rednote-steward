@@ -47,9 +47,15 @@ const HTTPS_PROTO = ['ht', 'tps:'].join('');
 const HTTP_PROTO = ['ht', 'tp:'].join('');
 
 const DELETED_NOTE_SIGNAL_RE = /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在|原稿已不存在|原稿已删除|此草稿原笔记不可用|草稿原笔记不可用|原笔记不可用|code=-9129|原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|笔记不存在/i;
-const NOTE_EDIT_CAP_100024_RE = /note_edit_cap_100024|code=100024|修改次数已达上限|不可继续修改/i;
+const NOTE_EDIT_CAP_100024_RE = /note_edit_cap_100024|code=100024|(?<![0-9])100024(?![0-9])|修改次数已达上限|不可继续修改/i;
 const INVALID_TOPIC_PUNCT_RE = /[、，,。！？?｜|：:；;（）()【】[\]+/\\\s]/;
 const MEDIA_KIND_MISMATCH_RE = /media_kind_mismatch|Video notes cannot replace media with images|Video replacement and custom covers require an existing video note|not an image note/i;
+export const HARD_TERMINAL_PLATFORM_CODES = new Set([
+  'note_edit_cap_100024',
+  'deleted_manuscript_requires_republish',
+  'security_rate_limit_300013',
+  'media_kind_mismatch',
+]);
 const DEFAULT_BANNED_TOPICS = new Set(['健康科普提示：']);
 
 const PROFILE_DEFAULTS = Object.freeze({
@@ -163,6 +169,53 @@ export function evaluateWarmupPublishBlock(accountConfig = {}, { latestPublished
     }
   }
   return null;
+}
+
+export function evaluateDailyPublishQuota(
+  accountConfig = {},
+  {
+    hubTodayCount = null,
+    localLedgerTodayCount = 0,
+    dailyCap = null,
+    warmupBlock = null,
+    nowMs = Date.now(),
+  } = {},
+) {
+  const resolvedCap = dailyCap != null
+    ? Math.max(0, Math.trunc(Number(dailyCap) || 0))
+    : Math.max(0, Math.trunc(Number(resolveWarmupStagePolicy(accountConfig, nowMs).dailyCap) || 0));
+  const hubCount = Math.max(
+    0,
+    Math.trunc(Number(hubTodayCount ?? accountConfig?.hub_account_snapshot?.today_new_publish_count ?? 0) || 0),
+  );
+  const localCount = Math.max(0, Math.trunc(Number(localLedgerTodayCount || 0) || 0));
+  const effectiveTodayCount = Math.max(hubCount, localCount);
+  const rawReserve = accountConfig?.platforms?.xiaohongshu?.republish_daily_reserve
+    ?? accountConfig?.republish_daily_reserve
+    ?? accountConfig?.republishDailyReserve
+    ?? accountConfig?.hub_account_snapshot?.republish_daily_reserve;
+  const baseReserve = (rawReserve !== undefined && rawReserve !== null && Number.isFinite(Number(rawReserve)))
+    ? Math.max(0, Math.min(resolvedCap, Math.trunc(Number(rawReserve))))
+    : (resolvedCap >= 20 ? 5 : 0);
+  const cstNow = new Date(nowMs + CST_OFFSET_MS);
+  const cstHour = cstNow.getUTCHours();
+  const reserveReleasedAfter22Cst = cstHour >= 22;
+  const activeReserve = reserveReleasedAfter22Cst ? 0 : baseReserve;
+  const publishNewCap = Math.max(0, resolvedCap - activeReserve);
+  const republishDeletedCap = resolvedCap;
+  return {
+    dailyCap: resolvedCap,
+    hubTodayCount: hubCount,
+    localLedgerTodayCount: localCount,
+    effectiveTodayCount,
+    baseReserve,
+    activeReserve,
+    reserveReleasedAfter22Cst,
+    publishNewCap,
+    republishDeletedCap,
+    canPublishNew: warmupBlock === null && effectiveTodayCount < publishNewCap,
+    canRepublishDeleted: warmupBlock === null && effectiveTodayCount < republishDeletedCap,
+  };
 }
 
 export async function ensureOpencliBridgeHealthy() {
@@ -361,6 +414,12 @@ export async function resolveManagedAccountsMetadata({
         || profilePreset.defaultDeclarations
         || {},
       dailyQuotaGuard: hAcct.warmup_daily_cap != null ? Number(hAcct.warmup_daily_cap) : baseCap,
+      republish_daily_reserve: (
+        cEntry?.platforms?.xiaohongshu?.republish_daily_reserve
+        ?? cEntry?.republish_daily_reserve
+        ?? hMeta?.republish_daily_reserve
+        ?? null
+      ),
       warmup_policy: warmupPolicy,
       hub_account_snapshot: hAcct,
     };
@@ -981,7 +1040,14 @@ export async function runLocalQueueCycle({
   };
 }
 
-async function executeClaimedMatrixLease({
+function classifyPublishDefectCode(errorOrText) {
+  const txt = String(errorOrText?.message ?? errorOrText ?? '');
+  if (/SM-R3\s+(?:video|cover)\s+SHA-256\s+mismatch/i.test(txt)) return 'publish_sm_r3_digest_mismatch';
+  if (/Pre-submit\s+body\s+mismatch/i.test(txt)) return 'publish_pre_submit_body_mismatch';
+  return 'publish_content_defect';
+}
+
+export async function executeClaimedMatrixLease({
   lease,
   accountMeta,
   matrixProvider,
@@ -1014,8 +1080,42 @@ async function executeClaimedMatrixLease({
     || 'matrix-v3-digest',
   );
 
-  const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, { inputDigest, actionKind });
+  const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, {
+    inputDigest,
+    actionKind,
+    boundNoteId: sourceNoteId || null,
+    liveBindingState: String(liveBinding.live_state || ''),
+  });
   if (!epGuard.eligible) {
+    const lastErrStr = String(epGuard.lastError || '');
+    const isEditCap100024 = /note_edit_cap_100024|(?<![0-9])100024(?![0-9])/.test(lastErrStr);
+    if (
+      epGuard.state === 'quarantined'
+      && !isEditCap100024
+      && leaseId
+      && claimToken
+      && typeof matrixProvider.reportPublishFailure === 'function'
+    ) {
+      const rep = await matrixProvider.reportPublishFailure(leaseId, claimToken, {
+        episodeKey,
+        actionKind,
+        errorCode: lastErrStr ? classifyPublishDefectCode(lastErrStr) : 'publish_quarantined_locally',
+        errorDetail: lastErrStr || 'episode_quarantined_locally',
+        quarantine: true,
+      }).catch(() => ({ ok: false }));
+      if (rep?.ok) {
+        return {
+          ok: false,
+          skipped: true,
+          reportedToHub: true,
+          leaseId,
+          episodeKey,
+          accountId,
+          actionKind,
+          reason: 'episode_quarantined_reported_to_hub',
+        };
+      }
+    }
     // Extend lease TTL on :18950 for remaining cooldown window (capped at 3600s) so head-of-line
     // backoff/quarantined items yield immediately to sibling episodes without over-parking short retries.
     let skipExtendSec = 3600;
@@ -1086,6 +1186,12 @@ async function executeClaimedMatrixLease({
     const replacesNoteId = (actionKind === 'republish_deleted' && /^[a-f0-9]{24}$/.test(sourceNoteId))
       ? sourceNoteId
       : null;
+    const coverUnchanged = Boolean(
+      actionKind === 'swap_video'
+      && liveBinding.live_cover_sha256
+      && staged.coverSha256
+      && String(liveBinding.live_cover_sha256) === String(staged.coverSha256),
+    );
 
     const postDoc = isCarouselSwap
       ? {
@@ -1120,6 +1226,7 @@ async function executeClaimedMatrixLease({
             ...(isCoverOnly ? {} : { video: staged.videoFileName }),
             ...(!isCoverOnly && staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
             ...(Object.keys(declarations).length ? { declarations } : {}),
+            ...(coverUnchanged ? { mediaLineage: { coverUnchanged: true } } : {}),
             seriesId: sanitizeAsciiSeriesId(payload.series_id),
             episode: String(epNum).padStart(2, '0'),
             contentType: 'video',
@@ -1208,12 +1315,18 @@ async function executeClaimedMatrixLease({
         authorization: `matrix-http:${leaseId}`,
         force: true,
       });
+      const effCoverVerifier = verifyCoverSsimFn || ((locPath, remUrl) =>
+        verifyRemoteCoverMatchesLocal(locPath, remUrl, {
+          fetchBytes: (u) => fetchXhsCdnCoverBytesWithSafeRedirects(u),
+        }));
       execOutcome = await controller.execute(taskId, {
         dryRun: false,
         window: windowMode,
         coverTimeout: 180,
         pauseOnBreakpoint: false,
         autoRepairCover: true,
+        coverUnchanged,
+        verifyCoverSsimFn: effCoverVerifier,
       });
     }
 
@@ -1223,7 +1336,7 @@ async function executeClaimedMatrixLease({
 
       if (isEditAction && (errCode === 'deleted_manuscript_requires_republish' || DELETED_NOTE_SIGNAL_RE.test(errMsg))) {
         const delAckAction = isCarouselSwap ? 'swap_carousel' : 'republish_deleted';
-        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform');
+        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', { boundNoteId: sourceNoteId || null });
         await updateRuntimeLedgerMirror({
           stateDir,
           lockDir,
@@ -1262,7 +1375,7 @@ async function executeClaimedMatrixLease({
         if (['draft', 'queued', 'paused', 'needs_review'].includes(failedTask?.state) && !failedTask?.write_started_at) {
           await controller.cancel(taskId, { reason: 'Retiring probed carousel candidate confirmed as video note on platform' }).catch(() => {});
         }
-        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform');
+        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', { boundNoteId: sourceNoteId || null });
         await updateRuntimeLedgerMirror({
           stateDir,
           lockDir,
@@ -1298,13 +1411,7 @@ async function executeClaimedMatrixLease({
 
       if (isEditAction && (errCode === 'note_edit_cap_100024' || NOTE_EDIT_CAP_100024_RE.test(errMsg))) {
         const failedTask = controller.show(taskId)?.task;
-        if (['needs_review', 'submitted'].includes(failedTask?.state) && failedTask?.write_started_at) {
-          await controller.reconcile(taskId, {
-            absent: true,
-            reason: 'Clearing failed edit task on code=100024 edit cap',
-            window: 'background',
-          }).catch(() => {});
-        } else if (['draft', 'queued', 'paused', 'needs_review'].includes(failedTask?.state) && !failedTask?.write_started_at) {
+        if (['draft', 'queued', 'paused', 'needs_review'].includes(failedTask?.state) && !failedTask?.write_started_at) {
           await controller.cancel(taskId, { reason: 'Aborting edit task on code=100024 edit cap' }).catch(() => {});
         }
 
@@ -1323,6 +1430,7 @@ async function executeClaimedMatrixLease({
           guardMachine.quarantineEpisode(episodeKey, accountId, {
             inputDigest,
             reason: 'note_edit_cap_100024_preserve_high_engagement',
+            boundNoteId: sourceNoteId || null,
           });
           if (leaseId && claimToken) {
             await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
@@ -1408,7 +1516,7 @@ async function executeClaimedMatrixLease({
           throw delErr;
         }
 
-        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform');
+        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', { boundNoteId: sourceNoteId || null });
         await updateRuntimeLedgerMirror({
           stateDir,
           lockDir,
@@ -1443,9 +1551,13 @@ async function executeClaimedMatrixLease({
         };
       }
 
-      // Check live reconcile before declaring failure if write had already started (`SM-R3`)
-      const currentTask = controller.show(taskId).task;
-      if (['needs_review', 'submitted'].includes(currentTask?.state) && currentTask?.write_started_at) {
+      // Check live reconcile before declaring failure if write had already started (`SM-R3`),
+      // NEVER invoking reconcile on hard platform terminal codes so terminal error codes are never swallowed.
+      const currentTask = controller.show(taskId)?.task;
+      const isHardTerminal = HARD_TERMINAL_PLATFORM_CODES.has(errCode)
+        || HARD_TERMINAL_PLATFORM_CODES.has(String(currentTask?.last_error_code || ''))
+        || HARD_TERMINAL_PLATFORM_CODES.has(String(currentTask?.phase || ''));
+      if (!isHardTerminal && ['needs_review', 'submitted'].includes(currentTask?.state) && currentTask?.write_started_at) {
         const rec = await controller.reconcile(taskId, { window: 'background' }).catch(() => null);
         if (rec?.ok && rec.state === 'verified') {
           execOutcome = rec;
@@ -1456,13 +1568,14 @@ async function executeClaimedMatrixLease({
             window: 'background',
           }).catch(() => {});
         }
-      } else if (['draft', 'queued', 'paused', 'needs_review'].includes(currentTask?.state) && !currentTask?.write_started_at) {
+      } else if (!isHardTerminal && ['draft', 'queued', 'paused', 'needs_review'].includes(currentTask?.state) && !currentTask?.write_started_at) {
         await controller.cancel(taskId, { reason: `Matrix daemon abort before write: ${summarizePublishError(errMsg, 180)}` }).catch(() => {});
       }
 
       if (!execOutcome?.ok || execOutcome.state !== 'verified') {
         const execErr = new Error(errMsg);
-        if (errCode) execErr.code = errCode;
+        const finalCode = errCode || currentTask?.last_error_code || currentTask?.phase || '';
+        if (finalCode) execErr.code = finalCode;
         throw execErr;
       }
     }
@@ -1516,6 +1629,7 @@ async function executeClaimedMatrixLease({
       inputDigest,
       actionName: actionKind,
       allowRepublishPromotion: actionKind === 'republish_deleted',
+      boundNoteId: finalNoteId,
       error: null,
     });
 
@@ -1632,6 +1746,7 @@ async function executeClaimedMatrixLease({
       episodeKey,
       inputDigest,
       actionName: actionKind,
+      boundNoteId: sourceNoteId || null,
       error: err,
     });
     if (outcome.triggerOpencliHeal) {
@@ -1649,21 +1764,43 @@ async function executeClaimedMatrixLease({
         resume_epoch: Math.floor(Date.parse(outcome.cooldownUntil) / 1000),
       }).catch(() => {});
     }
-    // For per-note edit ceiling (100024), park the lease on :18950 for 1h so next episode claims immediately;
-    // for review-window auto-delete retries, park only for the remaining short cooldown (~5m -> 60m);
-    // for account-wide soft blocks or selector drift, release lease back to :18950 immediately (0 fail_count).
-    if (leaseId && claimToken && outcome?.classification?.category === 'note_edit_cap_100024') {
-      await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
-    } else if (leaseId && claimToken && outcome?.classification?.category === 'note_delete_pending_review') {
-      const remSec = outcome?.cooldownUntil
-        ? Math.ceil((Date.parse(outcome.cooldownUntil) - Date.now()) / 1000) + 15
-        : 315;
-      const parkSec = Math.max(60, Math.min(3600, Number.isFinite(remSec) ? remSec : 315));
-      await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: parkSec }).catch(() => {});
-    } else if (leaseId && claimToken && outcome?.classification?.kind !== 'content_defect') {
-      await matrixProvider.releaseLease(leaseId, claimToken, {
-        reason: `${outcome?.classification?.category || 'soft_block'}:${summarizePublishError(err, 180)}`,
-      }).catch(() => {});
+    // Zero dangling lease invariant (WP-V3.2-5 5C): EVERY non-ok exit explicitly settles the :18950 lease
+    // via bounded heartbeatLease, reportPublishFailure, or immediate releaseLease (0 lease_ttl_expired).
+    if (leaseId && claimToken) {
+      if (outcome?.classification?.category === 'note_edit_cap_100024') {
+        await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+      } else if (outcome?.classification?.category === 'note_delete_pending_review') {
+        const remSec = outcome?.cooldownUntil
+          ? Math.ceil((Date.parse(outcome.cooldownUntil) - Date.now()) / 1000) + 15
+          : 315;
+        const parkSec = Math.max(60, Math.min(3600, Number.isFinite(remSec) ? remSec : 315));
+        await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: parkSec }).catch(() => {});
+      } else if (outcome?.classification?.kind === 'content_defect' && (outcome?.episodeState === 'quarantined' || outcome?.episodeQuarantined)) {
+        const rep = typeof matrixProvider.reportPublishFailure === 'function'
+          ? await matrixProvider.reportPublishFailure(leaseId, claimToken, {
+              episodeKey,
+              actionKind,
+              errorCode: classifyPublishDefectCode(err),
+              errorDetail: summarizePublishError(err, 600),
+              quarantine: true,
+            }).catch(() => ({ ok: false }))
+          : { ok: false };
+        if (!rep?.ok) {
+          if (typeof matrixProvider.releaseLease === 'function') {
+            await matrixProvider.releaseLease(leaseId, claimToken, {
+              reason: `${err?.code || 'content_defect_quarantined'}:${summarizePublishError(err, 180)}`,
+            }).catch(async () => {
+              await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+            });
+          } else {
+            await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+          }
+        }
+      } else {
+        await matrixProvider.releaseLease(leaseId, claimToken, {
+          reason: `${err?.code || outcome?.classification?.category || 'execution_failed'}:${summarizePublishError(err, 180)}`,
+        }).catch(() => {});
+      }
     }
     return {
       ok: false,
@@ -1703,8 +1840,9 @@ export async function runPrimaryMatrixHttpCycle({
   verifyCoverSsimFn = null,
   enablePostPublishHooks = true,
   sessionState = null,
+  nowMs: explicitNowMs = null,
 }) {
-  const nowMs = Date.now();
+  const nowMs = explicitNowMs != null ? Number(explicitNowMs) : Date.now();
   const nowIso = utcNowIso(nowMs);
   const todayCst = cstDateString(nowMs);
 
@@ -1831,8 +1969,24 @@ export async function runPrimaryMatrixHttpCycle({
       bound_in_steward: Boolean(bRec),
       opencli_profile: bRec?.profile || null,
       logged_in_verified: loggedIn,
-      daily_quota_guard: stagePol.dailyCap,
-      today_published: `${stats.todayCount}/${stagePol.dailyCap}`,
+      ...(() => {
+        const quota = evaluateDailyPublishQuota(adoc, {
+          hubTodayCount: adoc?.hub_account_snapshot?.today_new_publish_count,
+          localLedgerTodayCount: stats.todayCount,
+          dailyCap: stagePol.dailyCap,
+          warmupBlock,
+          nowMs,
+        });
+        return {
+          daily_quota_guard: stagePol.dailyCap,
+          publish_new_soft_cap: quota.publishNewCap,
+          republish_daily_reserve: quota.baseReserve,
+          reserve_released_after_22_cst: quota.reserveReleasedAfter22Cst,
+          hub_today_new_publish_count: quota.hubTodayCount,
+          local_ledger_today_count: quota.localLedgerTodayCount,
+          today_published: `${quota.effectiveTodayCount}/${stagePol.dailyCap}`,
+        };
+      })(),
       ledger_rows: ledgerRows,
       warmup_stage: stagePol.days,
       warmup_guard: warmupBlock || (stagePol.enabled ? 'active_ok' : 'off'),
@@ -1858,11 +2012,18 @@ export async function runPrimaryMatrixHttpCycle({
       && loggedIn
       && dispatchAllowed
     ) {
-      const canPublishNew = warmupBlock === null && stats.todayCount < stagePol.dailyCap;
+      const quota = evaluateDailyPublishQuota(adoc, {
+        hubTodayCount: adoc?.hub_account_snapshot?.today_new_publish_count,
+        localLedgerTodayCount: stats.todayCount,
+        dailyCap: stagePol.dailyCap,
+        warmupBlock,
+        nowMs,
+      });
       eligibleAccounts.push({
         aid,
         adoc: { ...adoc, bound: bRec },
-        canPublishNew,
+        canPublishNew: quota.canPublishNew,
+        canRepublishDeleted: quota.canRepublishDeleted,
       });
     }
   }
@@ -1875,17 +2036,18 @@ export async function runPrimaryMatrixHttpCycle({
 
   if (matrixProvider.client.configured && eligibleAccounts.length) {
     // Dispatch concurrently across isolated account Chrome profiles under per-account OS flock()
-    const perAccountOutcomes = await Promise.all(eligibleAccounts.map(async ({ aid, adoc, canPublishNew }) => {
+    const perAccountOutcomes = await Promise.all(eligibleAccounts.map(async ({ aid, adoc, canPublishNew, canRepublishDeleted }) => {
       const pacingTargetMs = minWriteIntervalMs != null
         ? Number(minWriteIntervalMs)
         : (45_000 + Math.floor(Math.random() * 10_000));
       const lastWrite = Number(activeSession.lastWriteAtMs[aid] || 0);
       const allowedKinds = baseKinds.filter((k) => {
-        if ((k === 'publish_new' || k === 'republish_deleted') && !canPublishNew) return false;
+        if (k === 'publish_new' && !canPublishNew) return false;
+        if (k === 'republish_deleted' && !canRepublishDeleted) return false;
         if (guardMachine.isActionCircuitOpen(k).open) return false;
         return true;
       });
-      if (pacingTargetMs > 0 && lastWrite > 0 && (Date.now() - lastWrite) < pacingTargetMs) {
+      if (pacingTargetMs > 0 && lastWrite > 0 && (nowMs - lastWrite) < pacingTargetMs) {
         accountsStatus[aid].dispatch_state = 'anti_risk_pacing_45_55s';
         // Overlap next episode bundle download from :18926 during the natural 45–55s anti-risk pacing window.
         triggerAccountPrefetch(aid, allowedKinds);
@@ -1893,7 +2055,7 @@ export async function runPrimaryMatrixHttpCycle({
       }
 
       if (!allowedKinds.length) {
-        accountsStatus[aid].dispatch_state = canPublishNew ? 'all_actions_circuit_open' : 'warmup_or_daily_cap_edits_only_idle';
+        accountsStatus[aid].dispatch_state = (canPublishNew || canRepublishDeleted) ? 'all_actions_circuit_open' : 'warmup_or_daily_cap_edits_only_idle';
         return null;
       }
 
