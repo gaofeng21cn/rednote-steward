@@ -324,6 +324,33 @@ test('classifyPublishFailure routes custom cover unavailable errors to selector_
   });
 });
 
+test('classifyPublishFailure routes transient publish/browser timeouts to soft_block without quarantining while preserving explicit content defects', () => {
+  for (const sample of [
+    'publish confirmation timed out after 55s',
+    new Error('page.goto: net::ERR_TIMED_OUT'),
+    Object.assign(new Error('readback review pending'), { code: 'readback_needs_review' }),
+    new Error('Target closed during navigation'),
+  ]) {
+    const cls = classifyPublishFailure(sample);
+    assert.deepEqual(cls, {
+      kind: 'soft_block',
+      category: 'transient_browser_timeout',
+      quarantineEpisode: false,
+      pauseAccountOnly: false,
+    });
+  }
+
+  for (const realDefect of [
+    'SM-R3 video SHA-256 mismatch',
+    'Pre-submit body mismatch',
+    'rule195 compliance violation',
+  ]) {
+    const cls = classifyPublishFailure(realDefect);
+    assert.equal(cls.kind, 'content_defect');
+    assert.equal(cls.quarantineEpisode, true);
+  }
+});
+
 test('deleted_on_platform allows only republish_deleted and promotes solely with allowRepublishPromotion', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-repub-'));
   try {
