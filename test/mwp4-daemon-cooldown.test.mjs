@@ -19,6 +19,7 @@ import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError } from '
 import { AccountSoftBlockStateMachine, classifyPublishFailure, summarizePublishError } from '../src/lib/soft-block-cooldown.mjs';
 import { LocalQueueTaskProvider, TransactionalOutbox } from '../src/lib/outbox.mjs';
 import {
+  executeClaimedMatrixLease,
   extractAndSanitizeStagedCopy,
   lookupMetricsForEditCap,
   resolveManagedAccountsMetadata,
@@ -761,6 +762,102 @@ test('declarative multi-layer copy rewrites unify shared_sanitize_rules, clinica
     assert.match(sanitized.body, /田野思考笔记/);
     assert.match(sanitized.body, /循证专栏文献札记/);
     assert.equal(auditTextCompliance(sanitized.body, { profile: 'clinical-peer', surface: 'post.body' }).length, 0);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('executeClaimedMatrixLease reports publish-side quarantines to State Hub (/v1/publish/fail) instead of silent 1h parking', async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-pub-fail-report-'));
+  try {
+    const guardDb = path.join(tmp, 'daemon-guard.sqlite');
+    const guardMachine = new AccountSoftBlockStateMachine({ dbPath: guardDb, maxContentFailures: 3 });
+    const reported = [];
+    const heartbeats = [];
+    const releases = [];
+    const provider = {
+      artifacts: {
+        stageRoot: tmp,
+        async stageLeaseBundle() {
+          throw new Error('SM-R3 video SHA-256 mismatch vs lease stage (abc !== def)');
+        },
+        async cleanupStageDir() {},
+      },
+      async heartbeatLease(leaseId, claimToken, opts) {
+        heartbeats.push({ leaseId, claimToken, ...opts });
+        return { ok: true };
+      },
+      async releaseLease(leaseId, claimToken, opts) {
+        releases.push({ leaseId, claimToken, ...opts });
+        return { ok: true };
+      },
+      async reportPublishFailure(leaseId, claimToken, opts) {
+        reported.push({ leaseId, claimToken, ...opts });
+        return { ok: true, status: 200 };
+      },
+    };
+    const baseArgs = {
+      accountMeta: { account_id: 'dr-mie', alias: 'medical' },
+      matrixProvider: provider,
+      guardMachine,
+      controller: {},
+      stateDir: tmp,
+      lockDir: tmp,
+      sessionState: { liveEditsVerified: {}, publishesVerified: {}, prefetchHits: {} },
+    };
+    const makeLease = (id) => ({
+      lease_id: id,
+      claim_token: `tok_${id}`,
+      episode_key: 'dr-mie:series_a:ep_01',
+      action_kind: 'publish_new',
+      input_payload: { stages: { video: { artifact_sha256: 'def000' } } },
+    });
+
+    // Advance clock past retry_backoff between strikes 1 -> 2 -> 3
+    let fakeNow = Date.now();
+    t.mock.method(Date, 'now', () => fakeNow);
+
+    // Strikes 1 and 2: backoff + immediate releaseLease (no silent abandonment)
+    await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l1') });
+    fakeNow += 60_000;
+    await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l2') });
+    assert.equal(releases.length, 2);
+    assert.equal(reported.length, 0);
+
+    // Strike 3: quarantined -> reports to /v1/publish/fail with SM-R3 code
+    fakeNow += 120_000;
+    const res3 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l3') });
+    assert.equal(res3.episodeState, 'quarantined');
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0].errorCode, 'publish_sm_r3_digest_mismatch');
+    assert.equal(reported[0].quarantine, true);
+    assert.equal(heartbeats.length, 0);
+
+    // Subsequent claim of locally quarantined content_defect forwards to /v1/publish/fail instead of 1h heartbeat park
+    const res4 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l4') });
+    assert.equal(res4.reportedToHub, true);
+    assert.equal(reported.length, 2);
+    assert.equal(heartbeats.length, 0);
+
+    // Intentional 100024 edit-cap preservation stays parked locally and does NOT enter quarantine repair
+    guardMachine.quarantineEpisode('dr-mie:graves:06', 'dr-mie', {
+      inputDigest: 'cap123',
+      reason: 'note_edit_cap_100024_preserve_high_engagement',
+    });
+    const resCap = await executeClaimedMatrixLease({
+      ...baseArgs,
+      lease: {
+        lease_id: 'l_cap',
+        claim_token: 'tok_cap',
+        episode_key: 'dr-mie:graves:06',
+        action_kind: 'swap_video',
+        input_payload: { stages: { video: { artifact_sha256: 'cap123' } } },
+      },
+    });
+    assert.equal(resCap.reason, 'episode_quarantined_locally');
+    assert.equal(reported.length, 2);
+    assert.equal(heartbeats.length, 1);
+    assert.equal(heartbeats[0].extendSec, 3600);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

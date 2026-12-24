@@ -667,15 +667,19 @@ export class Controller {
     }
     return null;
   }
-  async completeReadback(task, noteId, publication = null, { reservation = null, coverEvidence = null, observedNote = null, window, remoteCoverVerifier = verifyRemoteCoverMatchesLocal } = {}) {
+  async completeReadback(task, noteId, publication = null, { reservation = null, coverEvidence = null, observedNote = null, window, remoteCoverVerifier = verifyRemoteCoverMatchesLocal, coverUnchanged = false } = {}) {
     checkNoteId(noteId);
     const noteType = task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
     const row = observedNote ?? rowOf(resultData(await readNote(noteId, task.browser_profile, noteType, { coverHash: Boolean(coverEvidence), window }), 'Note readback'));
     const coverContentEvidence = coverEvidence ? await verifyCoverEvidence(coverEvidence, { ...task, platform_note_id: noteId }, row) : null;
     const verification = compareReadback({ ...task, platform_note_id: noteId }, row, publication, coverContentEvidence);
     const stagedCover = publication?.cover || {};
+    const effCoverUnchanged = Boolean(coverUnchanged || task.media_lineage?.coverUnchanged);
     const coverSaveConfirmed = task.kind === 'edit'
-      ? Boolean(stagedCover.selectionVerified && stagedCover.confirmationClicked && (stagedCover.saveVerified === true || stagedCover.identityVerifiedAfterSave === true))
+      ? Boolean(
+          (stagedCover.selectionVerified && stagedCover.confirmationClicked && (stagedCover.saveVerified === true || stagedCover.identityVerifiedAfterSave === true))
+          || (effCoverUnchanged && task.video && verification.checks.videoReplacement === true),
+        )
       : true;
     if (
       (task.kind === 'edit' || task.kind === 'publish')
@@ -690,11 +694,15 @@ export class Controller {
     ) {
       // Xiaohongshu Spectrum stores 1080p-height custom posters (1440x1080 Std 2.4) under
       // /spectrum/1040g0k0...; pixel-level SSIM (>= 0.92) cleanly distinguishes an already-saved
-      // 1440x1080 custom cover from a raw opening video frame when CDN reuses the same URL.
+      // 1440x1080 custom cover (or intact unchanged swap_video cover) from a reset opening frame.
       const remoteComparison = await remoteCoverVerifier(task.cover.path, row.cover.url);
-      if (remoteComparison?.matched === true) {
+      const ssimMatched = remoteComparison?.matched === true
+        || (typeof remoteComparison?.score === 'number' && remoteComparison.score >= 0.92);
+      if (ssimMatched) {
         verification.checks.customCover = true;
-        verification.limits.customCover = 'selection-confirmed-and-platform-cover-ssim-matched';
+        verification.limits.customCover = effCoverUnchanged
+          ? 'cover-unchanged-and-platform-cover-ssim-preserved'
+          : 'selection-confirmed-and-platform-cover-ssim-matched';
         verification.remoteCoverComparison = remoteComparison;
         verification.matched = Object.values(verification.checks).every(Boolean);
       }
@@ -916,7 +924,7 @@ export class Controller {
     }
     return { ok: true, account: account ?? null, healedCount: healed.length, healed };
   }
-  async execute(id, { dryRun = false, account, batchId, prepareOnly = false, excludeIds = [], preclaimedTask = null, window, coverTimeout, pauseOnBreakpoint = true, autoRepairCover = false, _inAutoCoverRepair = false } = {}) {
+  async execute(id, { dryRun = false, account, batchId, prepareOnly = false, excludeIds = [], preclaimedTask = null, window, coverTimeout, pauseOnBreakpoint = true, autoRepairCover = false, coverUnchanged = false, verifyCoverSsimFn = null, _inAutoCoverRepair = false } = {}) {
     let task = preclaimedTask;
     if (id && (account || batchId)) {
       const selected = this.show(id).task;
@@ -935,7 +943,7 @@ export class Controller {
             message: deferredTasks.length ? 'No further executable task; some due tasks are deferred by another state owner' : 'No executable due queued task' };
           id = task.id;
           const selected = task;
-          const result = await this.execute(id, { account, batchId, prepareOnly, preclaimedTask: selected, window, coverTimeout, pauseOnBreakpoint, autoRepairCover });
+          const result = await this.execute(id, { account, batchId, prepareOnly, preclaimedTask: selected, window, coverTimeout, pauseOnBreakpoint, autoRepairCover, coverUnchanged, verifyCoverSsimFn });
           if (result.deferred) {
             deferredTasks.push({ taskId: result.taskId, errorCode: result.errorCode, error: result.error });
             skipped.add(result.taskId);
@@ -1087,6 +1095,21 @@ export class Controller {
       await fs.writeFile(receipt, `${JSON.stringify({ taskId: id, createdAt: now(), response }, null, 2)}\n`, { mode: 0o600 });
       this.withDatabase(db => addEvent(db, id, 'adapter_finished', { receipt, exitCode: response.exitCode, timedOut: response.timedOut, publication,
         attemptId: task.attempt_id }));
+      const inlineSignal = [
+        publication?.error?.code || '',
+        typeof publication?.error === 'string' ? publication.error : (publication?.error?.message || ''),
+        response.stderr || '',
+        response.stdout || '',
+      ].join('\n');
+      const hardRejectBeforeReadback = detectHardTerminalPlatformRejection(inlineSignal, {
+        taskKind: task.kind,
+        errorCode: publication?.error?.code || '',
+      });
+      if (hardRejectBeforeReadback) {
+        const hardErr = adapterError(response, `Platform hard rejection: ${hardRejectBeforeReadback}`);
+        hardErr.code = hardRejectBeforeReadback;
+        throw hardErr;
+      }
       if (response.exitCode !== 0) throw adapterError(response, `Adapter exited ${response.exitCode}`);
       if (prepareOnly) {
         if (publication?.status !== 'prepared' || publication?.submitted !== false) throw new Error('Adapter did not confirm a prepared-only composer');
@@ -1105,7 +1128,14 @@ export class Controller {
         && publication.observedNote?.verification?.title === true
         ? publication.observedNote
         : null;
-      let readbackOutcome = await this.completeReadback(task, noteId, publication, { observedNote: inlineObservedNote, window });
+      const effCoverUnchanged = Boolean(coverUnchanged || task.media_lineage?.coverUnchanged);
+      const effCoverVerifier = verifyCoverSsimFn || verifyRemoteCoverMatchesLocal;
+      let readbackOutcome = await this.completeReadback(task, noteId, publication, {
+        observedNote: inlineObservedNote,
+        window,
+        remoteCoverVerifier: effCoverVerifier,
+        coverUnchanged: effCoverUnchanged,
+      });
       const mediaReadyForCoverRepair = task.kind === 'edit'
         ? readbackOutcome.verification?.checks?.videoReplacement === true
         : readbackOutcome.verification?.checks?.media === true;
@@ -1117,6 +1147,7 @@ export class Controller {
         && task.cover
         && mediaReadyForCoverRepair
         && readbackOutcome.verification?.checks?.customCover === false) {
+        let repairHardErr = null;
         try {
           const repaired = await this.repairCover({ fromTask: id, noteId, force: true, window, coverTimeout });
           if (repaired?.ok && repaired.state === 'verified') {
@@ -1126,16 +1157,35 @@ export class Controller {
                 task,
                 noteId,
                 { ...(publication || {}), cover: { ...(publication?.cover || {}), confirmationClicked: true, repairedByTaskId: repaired.taskId } },
-                { window },
+                { window, remoteCoverVerifier: effCoverVerifier },
               );
               readbackOutcome = { ...readbackOutcome, autoCoverRepairedFromTaskId: id, repairTaskId: repaired.taskId };
             } else {
               readbackOutcome = { ...repaired, autoCoverRepairedFromTaskId: id };
             }
+          } else if (repaired && !repaired.ok) {
+            const hardRepairCode = detectHardTerminalPlatformRejection(
+              `${repaired.errorCode || ''}\n${repaired.error || ''}`,
+              { taskKind: 'edit', errorCode: repaired.errorCode || '' },
+            );
+            if (hardRepairCode) {
+              repairHardErr = new Error(repaired.error || `Auto cover repair rejected with ${hardRepairCode}`);
+              repairHardErr.code = hardRepairCode;
+            }
           }
         } catch (repErr) {
-          this.withDatabase(db => addEvent(db, id, 'auto_cover_repair_failed', { error: repErr.message }));
+          const hardRepairCode = detectHardTerminalPlatformRejection(
+            `${repErr?.code || ''}\n${repErr?.message || ''}`,
+            { taskKind: 'edit', errorCode: repErr?.code || '' },
+          );
+          if (hardRepairCode) {
+            repairHardErr = repErr;
+            repairHardErr.code = hardRepairCode;
+          } else {
+            this.withDatabase(db => addEvent(db, id, 'auto_cover_repair_failed', { error: repErr.message }));
+          }
         }
+        if (repairHardErr) throw repairHardErr;
       }
       let boardAssignment = null;
       if (readbackOutcome.ok && readbackOutcome.state === 'verified' && task.board_target) {
@@ -1193,36 +1243,17 @@ export class Controller {
         lastResponse?.stderr || '',
         lastResponse?.stdout || '',
       ].join('\n');
-      const taskEvents = this.show(id).events;
-      const reachedPlatformAccepted = taskEvents.some(ev => ev.event === 'phase'
-        && ev.payload?.phase === 'platform_accepted'
-        && (!ev.payload?.detail?.attemptId || ev.payload.detail.attemptId === task.attempt_id));
-      const deletedManuscriptRejected = task.kind === 'edit'
-        && /deleted_manuscript_requires_republish|此笔记原稿不存在|笔记原稿不存在|原稿不存在.{0,12}必须重新发布|原稿已不存在|原稿已删除|此草稿原笔记不可用|草稿原笔记不可用|原笔记不可用|原笔记.{0,8}不可用.{0,12}重新创建|code=-9129|原内容已删除|原笔记已删除|(?:该|此)?笔记已删除|作品已删除|(?:该|此)?内容已删除|笔记不存在(?:或已删除)?|(?:该|此)笔记不存在/i.test(errSignal)
-        && !reachedPlatformAccepted;
-      if (deletedManuscriptRejected && (!error.code || error.code === 'adapter_failed')) {
-        error.code = 'deleted_manuscript_requires_republish';
-      }
-      const mediaKindMismatchRejected = task.kind === 'edit'
-        && !reachedPlatformAccepted
-        && (error?.code === 'media_kind_mismatch'
-          || /media_kind_mismatch|Video notes cannot replace media with images|Video replacement and custom covers require an existing video note/i.test(errSignal));
-      if (mediaKindMismatchRejected && (!error.code || error.code === 'adapter_failed')) {
-        error.code = 'media_kind_mismatch';
-      }
-      const securityRateLimitRejected = !reachedPlatformAccepted
-        && (breakpoint?.kind === 'security_rate_limit_300013'
-          || String(error?.code || '').toLowerCase() === 'security_rate_limit_300013'
-          || /security_rate_limit_300013|error_code=300013|website-login\/error/i.test(errSignal));
-      if (securityRateLimitRejected && (!error.code || error.code === 'adapter_failed' || error.code === 'SECURITY_RATE_LIMIT_300013')) {
-        error.code = 'security_rate_limit_300013';
-      }
-      const noteEditCapRejected = task.kind === 'edit'
-        && !reachedPlatformAccepted
-        && (String(error?.code || '').toLowerCase() === 'note_edit_cap_100024'
-          || /note_edit_cap_100024|code=100024|修改次数已达上限|不可继续修改/i.test(errSignal));
-      if (noteEditCapRejected && (!error.code || error.code === 'adapter_failed')) {
-        error.code = 'note_edit_cap_100024';
+      const hardTerminalCode = detectHardTerminalPlatformRejection(errSignal, {
+        taskKind: task.kind,
+        errorCode: error?.code || '',
+        breakpointKind: breakpoint?.kind || '',
+      });
+      const deletedManuscriptRejected = hardTerminalCode === 'deleted_manuscript_requires_republish';
+      const mediaKindMismatchRejected = hardTerminalCode === 'media_kind_mismatch';
+      const securityRateLimitRejected = hardTerminalCode === 'security_rate_limit_300013';
+      const noteEditCapRejected = hardTerminalCode === 'note_edit_cap_100024';
+      if (hardTerminalCode) {
+        error.code = hardTerminalCode;
       }
       const detail = {
         ...(error.detail || error.details || {}),
@@ -1727,6 +1758,35 @@ export class Controller {
       resolveAccountWrite({ accountUserId: account.userId, browserProfile: account.profile,
         home: this.root, taskId: id, reason: 'Task already has verified same-note readback' });
       return { ok: true, taskId: id, state: 'verified', unchanged: true, verification: task.verification };
+    }
+    const existingHardCode = HARD_TERMINAL_PLATFORM_CODES.has(String(task.last_error_code || ''))
+      ? String(task.last_error_code)
+      : (HARD_TERMINAL_PLATFORM_CODES.has(String(task.phase || '')) ? String(task.phase) : null);
+    if (existingHardCode) {
+      const account = this.frozenAccount(task);
+      if (['running', 'submitted', 'needs_review'].includes(task.state)) {
+        this.update(
+          id,
+          'failed',
+          { last_error_code: existingHardCode, phase: existingHardCode, phase_at: now() },
+          existingHardCode,
+          { preservedHardTerminal: true },
+          { expectedStates: ['running', 'submitted', 'needs_review'], expectedAttemptId: task.attempt_id },
+        );
+      }
+      try {
+        resolveAccountWrite({ accountUserId: account.userId, browserProfile: account.profile,
+          home: this.root, taskId: id, reason: `Preserved hard platform terminal state ${existingHardCode}` });
+      } catch {}
+      return {
+        ok: false,
+        taskId: id,
+        state: 'failed',
+        errorCode: existingHardCode,
+        phase: existingHardCode,
+        preservedHardTerminal: true,
+        error: task.last_error || existingHardCode,
+      };
     }
     if (!['running', 'submitted', 'needs_review'].includes(task.state)) throw new Error(`Task is ${task.state}; reconciliation applies to unresolved attempts`);
     if (activeProcess(task.runner_pid) || activeProcess(task.adapter_pid)) throw new Error('The task worker or browser writer is still running; wait for its result before reconciling');

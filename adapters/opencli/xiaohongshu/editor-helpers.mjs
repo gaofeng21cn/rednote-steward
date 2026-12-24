@@ -460,11 +460,27 @@ async function fillBody(page, body) {
   }
 }
 
-async function focusBodyEnd(page) {
+async function focusBodyEnd(page, { reuseTrailingEmpty = false } = {}) {
   const focused = await page.evaluate(
-    `(selector => {
+    `((selector, reuseTrailingEmpty) => {
       const editor = Array.from(document.querySelectorAll(selector)).find((el) => el.offsetParent !== null);
       if (!editor) return false;
+      const paragraphs = editor.querySelectorAll(':scope > p');
+      if (reuseTrailingEmpty && paragraphs.length > 0) {
+        const lastP = paragraphs[paragraphs.length - 1];
+        const cleanText = String(lastP.textContent || '').replace(/[\\u200b-\\u200d\\ufeff\\u00a0\\s]+/g, '');
+        const hasChip = typeof lastP.querySelector === 'function' && Boolean(lastP.querySelector('a.tiptap-topic'));
+        if (!cleanText && !hasChip) {
+          editor.focus();
+          const selection = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(lastP);
+          range.collapse(false);
+          selection?.removeAllRanges();
+          selection?.addRange(range);
+          return { paragraphCount: Math.max(0, paragraphs.length - 1), reusedEmpty: true };
+        }
+      }
       editor.focus();
       const selection = window.getSelection();
       const range = document.createRange();
@@ -472,11 +488,14 @@ async function focusBodyEnd(page) {
       range.collapse(false);
       selection?.removeAllRanges();
       selection?.addRange(range);
-      return editor.querySelectorAll(':scope > p').length;
-    })(${JSON.stringify(BODY_SELECTOR)})`,
+      return paragraphs.length;
+    })(${JSON.stringify(BODY_SELECTOR)}, ${JSON.stringify(Boolean(reuseTrailingEmpty))})`,
   );
+  if (focused && typeof focused === 'object' && Number.isInteger(focused.paragraphCount)) {
+    return focused;
+  }
   if (!Number.isInteger(focused)) throw new CommandExecutionError('Could not focus the end of the note body');
-  return focused;
+  return { paragraphCount: focused, reusedEmpty: false };
 }
 
 async function discardTopicQuery(page, paragraphCount, topic) {
@@ -486,6 +505,39 @@ async function discardTopicQuery(page, paragraphCount, topic) {
       .find((element) => element.offsetParent !== null);
     if (!editor) return 'unknown';
     const paragraphs = editor.querySelectorAll(':scope > p');
+    const stripInvis = (s) => String(s || '').replace(/[\\u200b-\\u200d\\ufeff\\u00a0]/g, '');
+    const escapeRe = (s) => String(s || '').replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+    const INVIS = '[\\\\u200b-\\\\u200d\\\\ufeff\\\\u00a0\\\\s]*';
+    const normTopic = stripInvis(topic).replace(/^#/, '').replace(/\\s+/g, '');
+    const topicSuffixRe = normTopic
+      ? new RegExp('#' + INVIS + normTopic.split('').map(escapeRe).join(INVIS) + INVIS + '$')
+      : null;
+    const hashSuffixRe = new RegExp('#' + INVIS + '$');
+    const matchSuffix = (str) => {
+      const s = String(str || '');
+      if (topicSuffixRe) {
+        const m = topicSuffixRe.exec(s);
+        if (m) return m.index;
+      }
+      const h = hashSuffixRe.exec(s);
+      return h ? h.index : -1;
+    };
+    const matchWholeQuery = (str) => {
+      const cleaned = stripInvis(str).replace(/\\s+/g, '');
+      if (!cleaned) return true;
+      if (cleaned === '#') return true;
+      if (normTopic && (cleaned === '#' + normTopic || cleaned === normTopic)) return true;
+      return false;
+    };
+    const isTopicChip = (node) => Boolean(
+      node && node.nodeType === 1 && (
+        (typeof node.matches === 'function' && node.matches('a.tiptap-topic'))
+        || (String(node.tagName || '').toUpperCase() === 'A' && String(node.className || '').includes('tiptap-topic'))
+      )
+    );
+    const hasTopicChip = (el) => Boolean(
+      el && typeof el.querySelector === 'function' && el.querySelector('a.tiptap-topic')
+    );
     const dispatchDeleteInput = () => {
       if (typeof editor.dispatchEvent === 'function' && typeof InputEvent === 'function') {
         try {
@@ -501,52 +553,72 @@ async function discardTopicQuery(page, paragraphCount, topic) {
         return false;
       }
     };
-    if (paragraphs.length === paragraphCount + 1) {
-      const paragraph = paragraphs[paragraphCount];
-      if (paragraph !== editor.lastElementChild) return 'unknown';
-      const text = (paragraph.textContent || '').replace(/^#/, '').trim();
-      if (paragraph.querySelector('a.tiptap-topic') || (text && text !== topic)) return 'unknown';
-      if (!paragraph.textContent) return 'empty';
+    const trailingNonChipText = (el) => {
+      if (!el) return '';
+      if (!el.childNodes) return String(el.textContent || '');
+      const kids = Array.from(el.childNodes);
+      const parts = [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) {
+        const n = kids[i];
+        if (!n) continue;
+        if (isTopicChip(n)) break;
+        if (n.nodeType === 1 && typeof n.querySelector === 'function' && n.querySelector('a.tiptap-topic')) break;
+        parts.unshift(String(n.nodeType === 3 ? (n.nodeValue ?? '') : (n.textContent || '')));
+      }
+      return parts.join('');
+    };
+    const selectAndDeleteNode = (targetNode, startOffset, endOffset, isWholeNode) => {
       editor.focus();
       const selection = window.getSelection();
       if (!selection) return 'unknown';
       const range = document.createRange();
-      range.selectNodeContents(paragraph);
+      if (!isWholeNode && typeof range.setStart === 'function' && typeof range.setEnd === 'function') {
+        range.setStart(targetNode, startOffset);
+        range.setEnd(targetNode, endOffset);
+      } else if (isWholeNode && typeof range.selectNode === 'function') {
+        range.selectNode(targetNode);
+      } else {
+        range.selectNodeContents(targetNode);
+      }
       selection.removeAllRanges();
       selection.addRange(range);
       if (tryExecDelete()) {
-        const remaining = (paragraph.textContent || '').trim();
-        if (paragraph.isConnected === false || !remaining) return 'empty';
+        if (targetNode.isConnected === false) return 'empty';
+        if (isWholeNode && !stripInvis(targetNode.textContent || '').trim()) return 'empty';
+        if (!isWholeNode && targetNode.nodeType === 3 && String(targetNode.nodeValue ?? '').length <= startOffset) return 'empty';
       }
       if (allowDomFallback) {
-        paragraph.textContent = '';
+        if (isWholeNode) {
+          if (typeof targetNode.remove === 'function') {
+            targetNode.remove();
+          } else if (targetNode.parentNode && typeof targetNode.parentNode.removeChild === 'function') {
+            targetNode.parentNode.removeChild(targetNode);
+          } else if (targetNode.nodeType === 3) {
+            targetNode.nodeValue = '';
+          } else {
+            targetNode.textContent = '';
+          }
+        } else if (targetNode.nodeType === 3) {
+          if (typeof targetNode.deleteData === 'function') {
+            targetNode.deleteData(startOffset, endOffset - startOffset);
+          } else {
+            targetNode.nodeValue = String(targetNode.nodeValue ?? '').slice(0, startOffset);
+          }
+        }
         dispatchDeleteInput();
         return 'empty';
       }
       return 'selected';
-    }
-    if (paragraphs.length === paragraphCount) {
-      const lastP = paragraphCount > 0 ? paragraphs[paragraphCount - 1] : null;
-      if (!lastP) return 'empty';
-      const escapeRe = (s) => String(s || '').replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
-      const topicSuffixRe = topic ? new RegExp('#\\\\s*' + escapeRe(topic) + '\\\\s*$') : null;
-      const hashSuffixRe = /#\\s*$/;
-      const matchSuffix = (str) => {
-        if (topicSuffixRe) {
-          const m = topicSuffixRe.exec(str);
-          if (m) return m.index;
-        }
-        const h = hashSuffixRe.exec(str);
-        return h ? h.index : -1;
-      };
-      const children = lastP.childNodes ? Array.from(lastP.childNodes) : null;
+    };
+    const scrubParagraphTail = (targetP) => {
+      const children = targetP.childNodes ? Array.from(targetP.childNodes) : null;
       if (!children) {
-        if (lastP.querySelector?.('a.tiptap-topic')) return 'empty';
-        const full = String(lastP.textContent || '');
+        if (hasTopicChip(targetP)) return 'empty';
+        const full = String(targetP.textContent || '');
         const idx = matchSuffix(full);
         if (idx < 0) return 'empty';
         if (allowDomFallback) {
-          lastP.textContent = full.slice(0, idx);
+          targetP.textContent = full.slice(0, idx);
           dispatchDeleteInput();
           return 'empty';
         }
@@ -554,56 +626,114 @@ async function discardTopicQuery(page, paragraphCount, topic) {
         const selection = window.getSelection();
         if (!selection) return 'unknown';
         const range = document.createRange();
-        range.selectNodeContents(lastP);
+        range.selectNodeContents(targetP);
         selection.removeAllRanges();
         selection.addRange(range);
         return 'selected';
       }
-      let tailNode = null;
-      for (let i = children.length - 1; i >= 0; i -= 1) {
-        const node = children[i];
-        if (!node) continue;
-        if (node.nodeType === 1 && String(node.tagName || '').toUpperCase() === 'BR') continue;
-        if (node.nodeType === 3 && !String(node.nodeValue ?? '')) continue;
-        tailNode = node;
-        break;
-      }
-      if (!tailNode || tailNode.nodeType !== 3) return 'empty';
-      const textVal = String(tailNode.nodeValue ?? '');
-      const matchStart = matchSuffix(textVal);
-      if (matchStart < 0) return 'empty';
-      editor.focus();
-      const selection = window.getSelection();
-      if (!selection) return 'unknown';
-      const range = document.createRange();
-      if (typeof range.setStart === 'function' && typeof range.setEnd === 'function') {
-        range.setStart(tailNode, matchStart);
-        range.setEnd(tailNode, textVal.length);
-      } else {
-        range.selectNodeContents(tailNode);
-      }
-      selection.removeAllRanges();
-      selection.addRange(range);
-      if (tryExecDelete()) {
-        if (tailNode.isConnected === false || String(tailNode.nodeValue ?? '').length <= matchStart) return 'empty';
-      }
-      if (allowDomFallback) {
-        if (typeof tailNode.deleteData === 'function') {
-          tailNode.deleteData(matchStart, textVal.length - matchStart);
-        } else {
-          tailNode.nodeValue = textVal.slice(0, matchStart);
+      let container = targetP;
+      while (container) {
+        const kids = container.childNodes ? Array.from(container.childNodes) : [];
+        let tailNode = null;
+        for (let i = kids.length - 1; i >= 0; i -= 1) {
+          const node = kids[i];
+          if (!node) continue;
+          if (node.nodeType === 1 && String(node.tagName || '').toUpperCase() === 'BR') continue;
+          if (node.nodeType === 3 && !stripInvis(node.nodeValue ?? '').trim()) continue;
+          if (node.nodeType === 1 && !isTopicChip(node) && !hasTopicChip(node) && !stripInvis(node.textContent || '').trim()) continue;
+          tailNode = node;
+          break;
         }
-        dispatchDeleteInput();
+        if (!tailNode || isTopicChip(tailNode)) return 'empty';
+        if (tailNode.nodeType === 3) {
+          const textVal = String(tailNode.nodeValue ?? '');
+          const matchStart = matchSuffix(textVal);
+          if (matchStart < 0) return 'empty';
+          const status = selectAndDeleteNode(tailNode, matchStart, textVal.length, false);
+          if (status === 'empty' && matchSuffix(trailingNonChipText(targetP)) >= 0) {
+            return allowDomFallback ? 'empty' : 'selected';
+          }
+          return status;
+        }
+        if (tailNode.nodeType === 1) {
+          if (hasTopicChip(tailNode)) {
+            container = tailNode;
+            continue;
+          }
+          const rawElText = String(tailNode.textContent || '');
+          if (matchWholeQuery(rawElText)) {
+            const status = selectAndDeleteNode(tailNode, 0, 0, true);
+            if (status === 'empty' && matchSuffix(trailingNonChipText(targetP)) >= 0) {
+              return allowDomFallback ? 'empty' : 'selected';
+            }
+            return status;
+          }
+          if (matchSuffix(rawElText) >= 0) {
+            container = tailNode;
+            continue;
+          }
+        }
         return 'empty';
       }
-      return 'selected';
+      return 'empty';
+    };
+
+    if (paragraphs.length > paragraphCount) {
+      const extraStart = paragraphs.length === paragraphCount + 1 ? paragraphCount : paragraphCount;
+      let sawUnknown = false;
+      for (let i = paragraphs.length - 1; i >= extraStart; i -= 1) {
+        const paragraph = paragraphs[i];
+        if (!paragraph) continue;
+        if (hasTopicChip(paragraph)) {
+          sawUnknown = true;
+          continue;
+        }
+        const rawTxt = String(paragraph.textContent || '');
+        const cleaned = stripInvis(rawTxt).replace(/^#/, '').trim();
+        if (!cleaned) continue;
+        if (matchWholeQuery(rawTxt) || (normTopic && cleaned === normTopic)) {
+          editor.focus();
+          const selection = window.getSelection();
+          if (!selection) return 'unknown';
+          const range = document.createRange();
+          range.selectNodeContents(paragraph);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          if (tryExecDelete()) {
+            const remaining = stripInvis(paragraph.textContent || '').trim();
+            if (paragraph.isConnected === false || !remaining) continue;
+          }
+          if (allowDomFallback) {
+            paragraph.textContent = '';
+            dispatchDeleteInput();
+            continue;
+          }
+          return 'selected';
+        }
+        if (matchSuffix(rawTxt) >= 0) {
+          const st = scrubParagraphTail(paragraph);
+          if (st !== 'empty') return st;
+          continue;
+        }
+        if (i === paragraphCount && paragraphs.length === paragraphCount + 1 && paragraph !== editor.lastElementChild) {
+          return 'unknown';
+        }
+        sawUnknown = true;
+      }
+      if (sawUnknown) return 'unknown';
+      return 'empty';
+    }
+    if (paragraphs.length === paragraphCount) {
+      const lastP = paragraphCount > 0 ? paragraphs[paragraphCount - 1] : null;
+      if (!lastP) return 'empty';
+      return scrubParagraphTail(lastP);
     }
     return 'unknown';
   })(${JSON.stringify(BODY_SELECTOR)}, ${paragraphCount}, ${JSON.stringify(topic)}, ${JSON.stringify(allowDomFallback)})`;
 
   let lastState = 'unknown';
-  for (let pass = 0; pass < 2; pass += 1) {
-    lastState = await page.evaluate(scriptFor(pass === 1));
+  for (let pass = 0; pass < 3; pass += 1) {
+    lastState = await page.evaluate(scriptFor(pass >= 1));
     if (lastState === 'empty') return;
     if (lastState === 'selected') {
       await page.pressKey('Backspace');
@@ -616,6 +746,124 @@ async function discardTopicQuery(page, paragraphCount, topic) {
   }
 }
 
+async function scrubOrphanTopicTails(page, skippedTopics) {
+  const cleanedTargets = (Array.isArray(skippedTopics) ? skippedTopics : [])
+    .map((t) => String(t || '').replace(/[\u200b-\u200d\ufeff\u00a0]/g, '').replace(/^#/, '').replace(/\s+/g, '').trim())
+    .filter(Boolean);
+  if (!cleanedTargets.length) return 0;
+  return Number(await page.evaluate(
+    `((selector, targets) => {
+      const editor = Array.from(document.querySelectorAll(selector))
+        .find((element) => element && element.offsetParent !== null);
+      if (!editor || typeof editor.querySelectorAll !== 'function') return 0;
+      const paragraphs = Array.from(editor.querySelectorAll(':scope > p'));
+      const stripInvis = (s) => String(s || '').replace(/[\\u200b-\\u200d\\ufeff\\u00a0]/g, '');
+      const escapeRe = (s) => String(s || '').replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
+      const INVIS = '[\\\\u200b-\\\\u200d\\\\ufeff\\\\u00a0\\\\s]*';
+      const regexes = targets.map((t) => new RegExp('#' + INVIS + t.split('').map(escapeRe).join(INVIS) + INVIS + '$'));
+      const isTopicChip = (node) => Boolean(
+        node && node.nodeType === 1 && (
+          (typeof node.matches === 'function' && node.matches('a.tiptap-topic'))
+          || (String(node.tagName || '').toUpperCase() === 'A' && String(node.className || '').includes('tiptap-topic'))
+        )
+      );
+      const hasTopicChip = (el) => Boolean(
+        el && typeof el.querySelector === 'function' && el.querySelector('a.tiptap-topic')
+      );
+      const matchAny = (txt) => {
+        for (const re of regexes) {
+          const m = re.exec(String(txt || ''));
+          if (m) return m.index;
+        }
+        return -1;
+      };
+      let removed = 0;
+      for (let i = paragraphs.length - 1; i >= 0; i -= 1) {
+        const p = paragraphs[i];
+        if (!p) continue;
+        let progress = true;
+        let touchedHere = false;
+        while (progress) {
+          progress = false;
+          if (!p.childNodes) {
+            if (hasTopicChip(p)) break;
+            const full = String(p.textContent || '');
+            const idx = matchAny(full);
+            if (idx >= 0) {
+              p.textContent = full.slice(0, idx);
+              removed += 1;
+              progress = true;
+              touchedHere = true;
+            }
+            continue;
+          }
+          const kids = Array.from(p.childNodes);
+          let tail = null;
+          for (let k = kids.length - 1; k >= 0; k -= 1) {
+            const n = kids[k];
+            if (!n) continue;
+            if (n.nodeType === 1 && String(n.tagName || '').toUpperCase() === 'BR') continue;
+            if (n.nodeType === 3 && !stripInvis(n.nodeValue ?? '').trim()) continue;
+            if (n.nodeType === 1 && !isTopicChip(n) && !hasTopicChip(n) && !stripInvis(n.textContent || '').trim()) continue;
+            tail = n;
+            break;
+          }
+          if (!tail || isTopicChip(tail)) break;
+          if (tail.nodeType === 3) {
+            const val = String(tail.nodeValue ?? '');
+            const idx = matchAny(val);
+            if (idx >= 0) {
+              if (typeof tail.deleteData === 'function') tail.deleteData(idx, val.length - idx);
+              else tail.nodeValue = val.slice(0, idx);
+              removed += 1;
+              progress = true;
+              touchedHere = true;
+            }
+          } else if (tail.nodeType === 1 && !hasTopicChip(tail)) {
+            const rawEl = String(tail.textContent || '');
+            const cleanedEl = stripInvis(rawEl).replace(/\\s+/g, '');
+            const isWhole = targets.some((t) => cleanedEl === '#' + t || cleanedEl === t);
+            if (isWhole) {
+              if (typeof tail.remove === 'function') tail.remove();
+              else if (tail.parentNode && typeof tail.parentNode.removeChild === 'function') tail.parentNode.removeChild(tail);
+              else tail.textContent = '';
+              removed += 1;
+              progress = true;
+              touchedHere = true;
+            } else {
+              const idx = matchAny(rawEl);
+              if (idx >= 0) {
+                const subKids = tail.childNodes ? Array.from(tail.childNodes) : [];
+                const lastSub = subKids.length ? subKids[subKids.length - 1] : null;
+                if (lastSub && lastSub.nodeType === 3) {
+                  const sv = String(lastSub.nodeValue ?? '');
+                  const sIdx = matchAny(sv);
+                  if (sIdx >= 0) {
+                    if (typeof lastSub.deleteData === 'function') lastSub.deleteData(sIdx, sv.length - sIdx);
+                    else lastSub.nodeValue = sv.slice(0, sIdx);
+                    removed += 1;
+                    progress = true;
+                    touchedHere = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        const remTxt = stripInvis(p.textContent || '').trim();
+        if (!touchedHere && remTxt && !hasTopicChip(p)) break;
+        if (remTxt) break;
+      }
+      if (removed > 0 && typeof editor.dispatchEvent === 'function' && typeof InputEvent === 'function') {
+        try {
+          editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+        } catch {}
+      }
+      return removed;
+    })(${JSON.stringify(BODY_SELECTOR)}, ${JSON.stringify(cleanedTargets)})`,
+  ).catch(() => 0));
+}
+
 async function addTopic(page, topic, { allowFallback = false, selectedNames = null } = {}) {
   if (typeof page.insertText !== 'function') {
     throw new CommandExecutionError('Native text insertion is unavailable in this Browser Bridge version');
@@ -624,8 +872,11 @@ async function addTopic(page, topic, { allowFallback = false, selectedNames = nu
   const maxAttempts = allowFallback ? 1 : 3;
   const pollTimeoutMs = allowFallback ? 5000 : 15000;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const paragraphCount = await focusBodyEnd(page);
-    await page.pressKey('Enter');
+    const focusInfo = await focusBodyEnd(page, { reuseTrailingEmpty: true });
+    const paragraphCount = focusInfo.paragraphCount;
+    if (!focusInfo.reusedEmpty) {
+      await page.pressKey('Enter');
+    }
     let choice;
     let suggestions = [];
     try {
@@ -733,6 +984,7 @@ async function addTopic(page, topic, { allowFallback = false, selectedNames = nu
 
 async function replaceTopics(page, topics, { requiredTopics = null } = {}) {
   const resolved = [];
+  const skippedTopics = [];
   const selectedNames = new Set();
   const explicitRequired = Array.isArray(requiredTopics)
     ? new Set(requiredTopics.map(t => String(t || '').replace(/^#/, '').replace(/\s+/g, '').trim()).filter(Boolean))
@@ -748,7 +1000,12 @@ async function replaceTopics(page, topics, { requiredTopics = null } = {}) {
     if (chosen && !selectedNames.has(chosen)) {
       selectedNames.add(chosen);
       resolved.push(chosen);
+    } else if (!chosen) {
+      skippedTopics.push(topic);
     }
+  }
+  if (skippedTopics.length > 0) {
+    await scrubOrphanTopicTails(page, skippedTopics);
   }
   return resolved;
 }

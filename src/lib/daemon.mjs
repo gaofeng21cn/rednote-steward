@@ -981,7 +981,14 @@ export async function runLocalQueueCycle({
   };
 }
 
-async function executeClaimedMatrixLease({
+function classifyPublishDefectCode(errorOrText) {
+  const txt = String(errorOrText?.message ?? errorOrText ?? '');
+  if (/SM-R3\s+(?:video|cover)\s+SHA-256\s+mismatch/i.test(txt)) return 'publish_sm_r3_digest_mismatch';
+  if (/Pre-submit\s+body\s+mismatch/i.test(txt)) return 'publish_pre_submit_body_mismatch';
+  return 'publish_content_defect';
+}
+
+export async function executeClaimedMatrixLease({
   lease,
   accountMeta,
   matrixProvider,
@@ -1016,6 +1023,35 @@ async function executeClaimedMatrixLease({
 
   const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, { inputDigest, actionKind });
   if (!epGuard.eligible) {
+    const lastErrStr = String(epGuard.lastError || '');
+    const isEditCap100024 = /note_edit_cap_100024|(?<![0-9])100024(?![0-9])/.test(lastErrStr);
+    if (
+      epGuard.state === 'quarantined'
+      && !isEditCap100024
+      && leaseId
+      && claimToken
+      && typeof matrixProvider.reportPublishFailure === 'function'
+    ) {
+      const rep = await matrixProvider.reportPublishFailure(leaseId, claimToken, {
+        episodeKey,
+        actionKind,
+        errorCode: lastErrStr ? classifyPublishDefectCode(lastErrStr) : 'publish_quarantined_locally',
+        errorDetail: lastErrStr || 'episode_quarantined_locally',
+        quarantine: true,
+      }).catch(() => ({ ok: false }));
+      if (rep?.ok) {
+        return {
+          ok: false,
+          skipped: true,
+          reportedToHub: true,
+          leaseId,
+          episodeKey,
+          accountId,
+          actionKind,
+          reason: 'episode_quarantined_reported_to_hub',
+        };
+      }
+    }
     // Extend lease TTL on :18950 for remaining cooldown window (capped at 3600s) so head-of-line
     // backoff/quarantined items yield immediately to sibling episodes without over-parking short retries.
     let skipExtendSec = 3600;
@@ -1660,6 +1696,25 @@ async function executeClaimedMatrixLease({
         : 315;
       const parkSec = Math.max(60, Math.min(3600, Number.isFinite(remSec) ? remSec : 315));
       await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: parkSec }).catch(() => {});
+    } else if (leaseId && claimToken && outcome?.classification?.kind === 'content_defect') {
+      if (outcome?.episodeState === 'quarantined' || outcome?.episodeQuarantined) {
+        const rep = typeof matrixProvider.reportPublishFailure === 'function'
+          ? await matrixProvider.reportPublishFailure(leaseId, claimToken, {
+              episodeKey,
+              actionKind,
+              errorCode: classifyPublishDefectCode(err),
+              errorDetail: summarizePublishError(err, 600),
+              quarantine: true,
+            }).catch(() => ({ ok: false }))
+          : { ok: false };
+        if (!rep?.ok) {
+          await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+        }
+      } else {
+        await matrixProvider.releaseLease(leaseId, claimToken, {
+          reason: `content_defect_retry:${summarizePublishError(err, 180)}`,
+        }).catch(() => {});
+      }
     } else if (leaseId && claimToken && outcome?.classification?.kind !== 'content_defect') {
       await matrixProvider.releaseLease(leaseId, claimToken, {
         reason: `${outcome?.classification?.category || 'soft_block'}:${summarizePublishError(err, 180)}`,

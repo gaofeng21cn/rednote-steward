@@ -1,13 +1,48 @@
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { inspectPackage, unicodeLength } from './package.mjs';
 
 const PACK_URL = new URL('../../compliance_packs/xiaohongshu_rule195.json', import.meta.url);
-const RAW_PACK = Object.freeze(JSON.parse(readFileSync(PACK_URL, 'utf8')));
+const RAW_PACK_BYTES = readFileSync(PACK_URL);
+const RAW_PACK = Object.freeze(JSON.parse(RAW_PACK_BYTES.toString('utf8')));
+
+export const ACTIVE_POLICY_SHA256 = createHash('sha256').update(RAW_PACK_BYTES).digest('hex');
+export const ACTIVE_POLICY_REV = String(RAW_PACK.version || '');
+export const RULE195_VALIDATOR_VER = 'rule195-validator/v1';
+export const EVALUATED_BUNDLE_TEXT_FILES = Object.freeze([
+  'post.json',
+  'subtitles.srt',
+  'video.srt',
+  '发布交付包.md',
+  '字幕.srt',
+  '小红书文案.txt',
+  '微信视频号文案.txt',
+]);
 
 export function loadCompliancePack() {
   return RAW_PACK;
+}
+
+export function resolveActivePolicyPack({ packPath = null } = {}) {
+  const candidate = String(packPath || process.env.OPL_RULE195_PACK_PATH || '').trim();
+  if (candidate && existsSync(candidate)) {
+    const rawBytes = readFileSync(candidate);
+    const parsed = JSON.parse(rawBytes.toString('utf8'));
+    return {
+      pack: parsed,
+      policySha256: createHash('sha256').update(rawBytes).digest('hex'),
+      policyRev: String(parsed?.version || 'custom'),
+      isCustom: true,
+    };
+  }
+  return {
+    pack: RAW_PACK,
+    policySha256: ACTIVE_POLICY_SHA256,
+    policyRev: ACTIVE_POLICY_REV,
+    isCustom: false,
+  };
 }
 
 export const COMPLIANCE_PROFILES = Object.freeze([...RAW_PACK.profiles]);
@@ -453,4 +488,323 @@ export async function assertPackageCompliance(inputOrContent, { profile = 'gener
     throw new ComplianceError(report.violations, report.profile);
   }
   return report;
+}
+
+function canonicalJsonValue(val) {
+  if (Array.isArray(val)) return val.map(canonicalJsonValue);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      out[k] = canonicalJsonValue(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+export function canonicalJsonSha256(payload) {
+  const encoded = JSON.stringify(canonicalJsonValue(payload));
+  return createHash('sha256').update(encoded, 'utf8').digest('hex');
+}
+
+export function computeComplianceDigest({
+  policySha256,
+  validatorVer = RULE195_VALIDATOR_VER,
+  title = '',
+  xhsTitle = '',
+  evaluatedFilesSha256 = {},
+} = {}) {
+  const filesSorted = {};
+  for (const k of Object.keys(evaluatedFilesSha256 || {}).sort()) {
+    filesSorted[String(k)] = String(evaluatedFilesSha256[k]);
+  }
+  const digestHex = canonicalJsonSha256({
+    files: filesSorted,
+    policy_sha256: String(policySha256 || ''),
+    titles: {
+      title: String(title || ''),
+      xhs_title: String(xhsTitle || ''),
+    },
+    validator_ver: String(validatorVer || RULE195_VALIDATOR_VER),
+  });
+  return `v3:comp:${digestHex.slice(0, 32)}`;
+}
+
+async function sha256FileLocal(filePath) {
+  const raw = await fs.readFile(filePath);
+  return createHash('sha256').update(raw).digest('hex');
+}
+
+export async function collectBundleEvaluatedFilesSha256(dirPath, bundleDoc = null) {
+  const resolvedDir = path.resolve(dirPath);
+  let doc = bundleDoc;
+  if (!doc) {
+    try {
+      doc = JSON.parse(await fs.readFile(path.join(resolvedDir, 'bundle.json'), 'utf8'));
+    } catch {
+      doc = {};
+    }
+  }
+  const filesSha = {};
+  for (const fname of [...EVALUATED_BUNDLE_TEXT_FILES].sort()) {
+    const fp = path.join(resolvedDir, fname);
+    if (existsSync(fp)) {
+      filesSha[fname] = await sha256FileLocal(fp);
+    }
+  }
+  if (Array.isArray(doc?.slide_texts) && doc.slide_texts.length > 0) {
+    const joined = doc.slide_texts.map((x) => String(x ?? '')).join('\n');
+    filesSha.slide_texts_sha256 = createHash('sha256').update(joined, 'utf8').digest('hex');
+  }
+  return filesSha;
+}
+
+function auditRule195SurfaceWithPack(text, pack, { surface = 'text', visualSurface = false } = {}) {
+  if (!text || !String(text).trim()) return [];
+  const pTag = pack?.prosody_tag ? compileRule(pack.prosody_tag) : PROSODY_TAG_RE;
+  const cleaned = String(text).replace(pTag, (_, word) => word);
+  const r195 = pack?.shared_rule195_rules || R195;
+  const inhalantRe = compileRule(r195.inhalant_slang);
+  const controlledRe = compileRule(r195.controlled_substance);
+  const recreationalRe = compileRule(r195.recreational_abuse);
+  const medSupRe = compileRule(r195.medical_superlative);
+  const debunkPreRe = new RegExp(r195.medical_superlative.debunk_prefix_pattern);
+  const debunkSufRe = new RegExp(r195.medical_superlative.debunk_suffix_pattern);
+  const directRules = (r195.direct_rules || []).map((r) => [r.code, compileRule(r)]);
+  const extraTerms = [
+    ...(Array.isArray(pack?.hard_prohibited_terms) ? pack.hard_prohibited_terms : []),
+    ...(Array.isArray(pack?.prohibited_terms) ? pack.prohibited_terms : []),
+  ].map((t) => String(t || '').trim()).filter(Boolean);
+
+  const violations = [];
+  const seen = new Set();
+  const record = (code, matched, snippet) => {
+    const cleanSnip = String(snippet || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const key = `${surface}:${code}:${cleanSnip}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      violations.push({ surface, code, matched, snippet: cleanSnip });
+    }
+  };
+
+  for (const match of cleaned.matchAll(inhalantRe)) {
+    const start = Math.max(0, match.index - 10);
+    const end = Math.min(cleaned.length, match.index + match[0].length + 12);
+    record(r195.inhalant_slang.code || 'recreational_inhalant_slang', match[0], cleaned.slice(start, end));
+  }
+
+  for (const clause of cleaned.split(/[。！？!?\n]+/)) {
+    const chem = controlledRe.exec(clause);
+    const party = recreationalRe.exec(clause);
+    if (chem && party) {
+      record('controlled_substance_recreational_framing', chem[0], clause);
+    }
+  }
+
+  for (const match of cleaned.matchAll(medSupRe)) {
+    const prefix = cleaned.slice(Math.max(0, match.index - 22), match.index);
+    const suffix = cleaned.slice(match.index + match[0].length, Math.min(cleaned.length, match.index + match[0].length + 14));
+    if (!debunkPreRe.test(prefix) && !debunkSufRe.test(suffix)) {
+      const ctx = cleaned.slice(Math.max(0, match.index - 10), Math.min(cleaned.length, match.index + match[0].length + 10));
+      record(r195.medical_superlative.code || 'unnegated_medical_superlative', match[0], ctx);
+    }
+  }
+
+  for (const [code, regex] of directRules) {
+    for (const match of cleaned.matchAll(regex)) {
+      record(code, match[0], match[0]);
+    }
+  }
+
+  if (visualSurface && r195.visual_surface_rule) {
+    const visRe = compileRule(r195.visual_surface_rule);
+    for (const match of cleaned.matchAll(visRe)) {
+      record(r195.visual_surface_rule.code || 'visual_rule195_violation', match[0], match[0]);
+    }
+  }
+
+  for (const term of extraTerms) {
+    if (cleaned.includes(term)) {
+      record('prohibited_term', term, term);
+    }
+  }
+
+  return violations;
+}
+
+export async function auditPackageCompliance(dirPath, { bundleDoc = null, packPath = null, profile = null } = {}) {
+  const resolvedDir = path.resolve(dirPath);
+  const activePolicy = resolveActivePolicyPack({ packPath });
+  let doc = bundleDoc;
+  if (!doc) {
+    doc = JSON.parse(await fs.readFile(path.join(resolvedDir, 'bundle.json'), 'utf8'));
+  }
+  const violations = [];
+  const itemObj = doc?.item && typeof doc.item === 'object' ? doc.item : {};
+  for (const [surf, val] of [
+    ['bundle.title', doc?.title],
+    ['bundle.xhs_title', doc?.xhs_title],
+    ['bundle.item.title', itemObj?.title],
+  ]) {
+    if (typeof val === 'string' && val.trim()) {
+      violations.push(...auditRule195SurfaceWithPack(val, activePolicy.pack, { surface: surf }));
+    }
+  }
+
+  if (Array.isArray(doc?.slide_texts)) {
+    doc.slide_texts.forEach((stxt, idx) => {
+      if (typeof stxt === 'string' && stxt.trim()) {
+        violations.push(...auditRule195SurfaceWithPack(stxt, activePolicy.pack, {
+          surface: `slide/${String(idx + 1).padStart(2, '0')}`,
+        }));
+      }
+    });
+  }
+
+  const filesMap = doc?.files && typeof doc.files === 'object' ? doc.files : {};
+  if ('小红书文案.txt' in filesMap && !existsSync(path.join(resolvedDir, '小红书文案.txt'))) {
+    violations.push({
+      surface: '小红书文案.txt',
+      code: 'missing_declared_copy',
+      matched: '小红书文案.txt',
+      snippet: 'missing declared copy file',
+    });
+  }
+
+  for (const copyName of ['小红书文案.txt', 'copy.txt', '微信视频号文案.txt', '发布交付包.md']) {
+    const cp = path.join(resolvedDir, copyName);
+    if (existsSync(cp)) {
+      const rawCopy = await fs.readFile(cp, 'utf8');
+      violations.push(...auditRule195SurfaceWithPack(rawCopy, activePolicy.pack, { surface: copyName }));
+    }
+  }
+
+  const postPath = path.join(resolvedDir, 'post.json');
+  if (existsSync(postPath)) {
+    const postDoc = JSON.parse(await fs.readFile(postPath, 'utf8'));
+    for (const pk of ['title', 'body']) {
+      if (typeof postDoc?.[pk] === 'string' && postDoc[pk].trim()) {
+        violations.push(...auditRule195SurfaceWithPack(postDoc[pk], activePolicy.pack, { surface: `post.${pk}` }));
+      }
+    }
+    if (Array.isArray(postDoc?.topics) && postDoc.topics.length) {
+      violations.push(...auditRule195SurfaceWithPack(postDoc.topics.join(' '), activePolicy.pack, { surface: 'post.topics' }));
+    }
+    if (profile) {
+      const profReport = await preflightPackageCompliance(postPath, { profile });
+      if (!profReport.ok) {
+        violations.push(...profReport.violations);
+      }
+    }
+  }
+
+  const seenInodes = new Set();
+  for (const srtName of ['subtitles.srt', '字幕.srt', 'video.srt']) {
+    const sp = path.join(resolvedDir, srtName);
+    if (existsSync(sp)) {
+      const st = await fs.stat(sp);
+      const inoKey = `${st.dev}:${st.ino}`;
+      if (seenInodes.has(inoKey)) continue;
+      seenInodes.add(inoKey);
+      const rawSrt = await fs.readFile(sp, 'utf8');
+      violations.push(...auditRule195SurfaceWithPack(stripSubtitleTimingLines(rawSrt), activePolicy.pack, {
+        surface: `subtitle/${srtName}`,
+      }));
+    }
+  }
+
+  const evaluatedFilesSha256 = await collectBundleEvaluatedFilesSha256(resolvedDir, doc);
+  const complianceDigest = computeComplianceDigest({
+    policySha256: activePolicy.policySha256,
+    validatorVer: RULE195_VALIDATOR_VER,
+    title: String(doc?.title || ''),
+    xhsTitle: String(doc?.xhs_title || ''),
+    evaluatedFilesSha256,
+  });
+
+  return {
+    ok: violations.length === 0,
+    profile: profile ? normalizeComplianceProfile(profile, 'general') : 'rule195',
+    policyRev: activePolicy.policyRev,
+    policySha256: activePolicy.policySha256,
+    evaluatedFilesSha256,
+    complianceDigest,
+    violationCount: violations.length,
+    violations,
+  };
+}
+
+export async function verifyBundleComplianceAdmission(
+  dirPath,
+  bundleDoc = null,
+  { packPath = null, profile = null } = {},
+) {
+  const resolvedDir = path.resolve(dirPath);
+  const activePolicy = resolveActivePolicyPack({ packPath });
+  let doc = bundleDoc;
+  if (!doc) {
+    doc = JSON.parse(await fs.readFile(path.join(resolvedDir, 'bundle.json'), 'utf8'));
+  }
+
+  const receipt = doc?.compliance_receipt;
+  let mismatchReason = '';
+  if (!receipt || typeof receipt !== 'object') {
+    mismatchReason = 'missing_receipt';
+  } else if (receipt.compliance_ok === 0 || receipt.compliance_ok === false) {
+    mismatchReason = 'explicit_rejected_receipt';
+  } else if (String(receipt.policy_sha256 || '') !== activePolicy.policySha256) {
+    mismatchReason = 'policy_sha256_mismatch';
+  } else if (String(receipt.validator_ver || '') !== RULE195_VALIDATOR_VER) {
+    mismatchReason = 'validator_ver_mismatch';
+  } else {
+    const actualFilesSha = await collectBundleEvaluatedFilesSha256(resolvedDir, doc);
+    const recFiles = receipt.evaluated_files_sha256 && typeof receipt.evaluated_files_sha256 === 'object'
+      ? receipt.evaluated_files_sha256
+      : null;
+    if (!recFiles) {
+      mismatchReason = 'missing_evaluated_files_sha256';
+    } else {
+      const actualKeys = Object.keys(actualFilesSha);
+      for (const k of actualKeys) {
+        if (String(recFiles[k] || '') !== actualFilesSha[k]) {
+          mismatchReason = `file_sha256_mismatch:${k}`;
+          break;
+        }
+      }
+      if (!mismatchReason) {
+        const expectedDigest = computeComplianceDigest({
+          policySha256: activePolicy.policySha256,
+          validatorVer: RULE195_VALIDATOR_VER,
+          title: String(doc?.title || ''),
+          xhsTitle: String(doc?.xhs_title || ''),
+          evaluatedFilesSha256: recFiles,
+        });
+        if (String(receipt.compliance_digest || '') !== expectedDigest) {
+          mismatchReason = 'compliance_digest_mismatch';
+        } else {
+          return {
+            ok: true,
+            mode: 'receipt_verified',
+            mismatchReason: null,
+            policyRev: activePolicy.policyRev,
+            policySha256: activePolicy.policySha256,
+            complianceDigest: expectedDigest,
+          };
+        }
+      }
+    }
+  }
+
+  const report = await auditPackageCompliance(resolvedDir, { bundleDoc: doc, packPath, profile });
+  if (!report.ok) {
+    throw new ComplianceError(report.violations, report.profile);
+  }
+  return {
+    ok: true,
+    mode: 'revalidated_on_mismatch',
+    mismatchReason,
+    policyRev: report.policyRev,
+    policySha256: report.policySha256,
+    complianceDigest: report.complianceDigest,
+  };
 }
