@@ -219,6 +219,42 @@ export function classifyPublishFailure(errorOrMessage) {
       pauseAccountOnly: false,
     };
   }
+  const isExplicitContentDefect =
+    low.includes('sm-r3')
+    || low.includes('sha-256 mismatch')
+    || low.includes('pre-submit')
+    || low.includes('compliance')
+    || low.includes('rule195')
+    || code === 'media_kind_mismatch'
+    || low.includes('media_kind_mismatch')
+    || low.includes('missing media')
+    || low.includes('invalid file')
+    || low.includes('corrupt');
+  const transientTimeoutCodes = new Set([
+    'publish_timeout',
+    'upload_timeout',
+    'cover_timeout',
+    'timeout',
+    'etimedout',
+    'readback_needs_review',
+    'adapter_failed',
+    'browser_timeout',
+    'navigation_timeout',
+  ]);
+  if (
+    !isExplicitContentDefect
+    && (
+      transientTimeoutCodes.has(code)
+      || /publish confirmation timed out|upload timed out|cover (?:edit|upload) timed out|navigation timeout|waiting for .* timed out|\btimed out\b|etimedout|err_timed_out|err_network|err_connection|target closed|session closed|page crashed|execution context was destroyed|protocol error/i.test(low)
+    )
+  ) {
+    return {
+      kind: 'soft_block',
+      category: 'transient_browser_timeout',
+      quarantineEpisode: false,
+      pauseAccountOnly: false,
+    };
+  }
   return {
     kind: 'content_defect',
     category: 'content_or_package_defect',
