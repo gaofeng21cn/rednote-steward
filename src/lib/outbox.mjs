@@ -144,6 +144,23 @@ function encodeRelUriSegments(relUri) {
     .join('/');
 }
 
+export function resolveLeaseManifestUri(lease) {
+  const raw = String(lease?.manifest_uri || lease?.input_payload?.manifest_uri || '')
+    .trim()
+    .replace(/^\/+/, '');
+  if (!raw) return '';
+  const segs = raw.split('/');
+  if (
+    raw.includes('\\')
+    || raw.startsWith('~')
+    || /^[A-Za-z]:/.test(raw)
+    || segs.some((s) => !s || s === '.' || s === '..')
+  ) {
+    throw new Error(`Invalid lease manifest_uri: ${raw}`);
+  }
+  return raw;
+}
+
 export function deriveLeaseBundleRelDir(lease) {
   const payload = lease?.input_payload || {};
   const stages = payload.stages || {};
@@ -152,6 +169,8 @@ export function deriveLeaseBundleRelDir(lease) {
     stages?.video?.artifact_uri,
     stages?.cover?.artifact_uri,
     payload?.source_rel_dir,
+    lease?.manifest_uri,
+    payload?.manifest_uri,
   ].map((x) => String(x || '').trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
 
   for (const cand of candidates) {
@@ -160,14 +179,16 @@ export function deriveLeaseBundleRelDir(lease) {
     if (/\.(mp4|jpg|jpeg|png|webp|json|srt|txt|md|flac|wav)$/i.test(base)) {
       const parent = path.posix.dirname(cand);
       if (parent && parent !== '.') {
-        if (path.posix.basename(parent) === 'slides') {
+        const parentBase = path.posix.basename(parent);
+        if (parentBase === 'slides' || parentBase === 'revs') {
           const grand = path.posix.dirname(parent);
           if (grand && grand !== '.') return grand;
         }
         return parent;
       }
     }
-    if (path.posix.basename(cand) === 'slides') {
+    const candBase = path.posix.basename(cand);
+    if (candBase === 'slides' || candBase === 'revs') {
       const grand = path.posix.dirname(cand);
       if (grand && grand !== '.') return grand;
     }
@@ -397,7 +418,23 @@ export class ArtifactGatewayClient {
 
   async _verifyStagedDirectory(dirPath, lease, { includeVideo = true, isCarousel = false } = {}) {
     const carouselMode = this._isCarouselLease(lease, { isCarousel });
-    const bundlePath = path.join(dirPath, 'bundle.json');
+    const manifestUri = resolveLeaseManifestUri(lease);
+    let bundlePath = path.join(dirPath, 'bundle.json');
+    if (manifestUri && manifestUri.includes('/revs/')) {
+      const revCand = path.join(dirPath, 'revs', path.posix.basename(manifestUri));
+      if (fs.existsSync(revCand)) {
+        bundlePath = revCand;
+      }
+    }
+    const expectedManifestSha = String(
+      lease?.bundle_manifest_sha256 || lease?.input_payload?.bundle_manifest_sha256 || '',
+    ).trim().toLowerCase();
+    if (manifestUri && expectedManifestSha) {
+      const actualManifestSha = await sha256FileHex(bundlePath);
+      if (actualManifestSha !== expectedManifestSha) {
+        throw new Error(`SM-R3 manifest SHA-256 mismatch for ${manifestUri} (${actualManifestSha} !== ${expectedManifestSha})`);
+      }
+    }
     const bundleDoc = JSON.parse(await fsp.readFile(bundlePath, 'utf8'));
     const filesMap = bundleDoc?.files || {};
     const expectedStages = lease?.input_payload?.stages || {};
@@ -512,6 +549,7 @@ export class ArtifactGatewayClient {
 
   async _pullBundleIntoTempDir(lease, targetDir, { includeVideo = true, isCarousel = false } = {}) {
     const carouselMode = this._isCarouselLease(lease, { isCarousel });
+    const manifestUri = resolveLeaseManifestUri(lease);
     const bundleRelDir = deriveLeaseBundleRelDir(lease);
     if (!bundleRelDir) {
       throw new Error(`Cannot derive bundle relative URI for lease ${lease?.lease_id || 'unknown'}`);
@@ -519,8 +557,9 @@ export class ArtifactGatewayClient {
     const t0 = Date.now();
     const { baseUrl, files } = await this.listBundleFiles(bundleRelDir);
     const wantedNames = carouselMode
-      ? new Set(['bundle.json', 'post.json', '小红书文案.txt', 'copy.txt', '微信视频号文案.txt', '发布交付包.md'])
-      : new Set(['bundle.json', 'post.json', '封面.jpg', 'cover.jpg', 'cover.png', '小红书文案.txt', 'copy.txt', '微信视频号文案.txt', '发布交付包.md', 'subtitles.srt', '字幕.srt', 'video.srt']);
+      ? new Set(['post.json', '小红书文案.txt', 'copy.txt', '微信视频号文案.txt', '发布交付包.md'])
+      : new Set(['post.json', '封面.jpg', 'cover.jpg', 'cover.png', '小红书文案.txt', 'copy.txt', '微信视频号文案.txt', '发布交付包.md', 'subtitles.srt', '字幕.srt', 'video.srt']);
+    if (!manifestUri) wantedNames.add('bundle.json');
     if (!carouselMode && includeVideo) wantedNames.add('video.mp4');
 
     const selected = files.filter((f) => {
@@ -529,7 +568,7 @@ export class ArtifactGatewayClient {
       if (carouselMode && /^slides\/[^/]+\.(?:png|jpg|jpeg|webp)$/i.test(f.name)) return true;
       return false;
     });
-    if (!selected.some((f) => f.name === 'bundle.json')) {
+    if (!manifestUri && !selected.some((f) => f.name === 'bundle.json')) {
       throw new Error(`Remote bundle ${bundleRelDir} on ${baseUrl} is missing bundle.json`);
     }
 
@@ -540,6 +579,11 @@ export class ArtifactGatewayClient {
     let bytesDownloaded = 0;
     const filesDownloaded = [];
     try {
+      if (manifestUri) {
+        const mdl = await this._downloadArtifactToFile(baseUrl, manifestUri, path.join(tmpBuildDir, 'bundle.json'));
+        bytesDownloaded += mdl.bytes;
+        filesDownloaded.push({ name: 'bundle.json', bytes: mdl.bytes, sha256: mdl.sha256, relUri: manifestUri });
+      }
       for (const entry of selected) {
         const relUri = entry.rel_uri || `${bundleRelDir}/${entry.name}`;
         const dl = await this._downloadArtifactToFile(baseUrl, relUri, path.join(tmpBuildDir, entry.name));
@@ -584,6 +628,8 @@ export class ArtifactGatewayClient {
       return {
         stageDir: targetDir,
         bundleRelDir,
+        manifestUri: manifestUri || `${bundleRelDir}/bundle.json`,
+        manifestSource: manifestUri ? 'immutable_revision' : 'top_level_fallback',
         gatewayUrl: baseUrl,
         bearerAuthenticated: Boolean(this.bearerToken),
         prefetchHit: false,
@@ -602,9 +648,12 @@ export class ArtifactGatewayClient {
     const rel = deriveLeaseBundleRelDir(lease);
     const vSha = lease?.input_payload?.stages?.video?.artifact_sha256 || '';
     const cSha = lease?.input_payload?.stages?.cover?.artifact_sha256 || '';
+    const mUri = resolveLeaseManifestUri(lease);
+    const mSha = String(lease?.bundle_manifest_sha256 || lease?.input_payload?.bundle_manifest_sha256 || '').trim();
     const mode = this._isCarouselLease(lease, { isCarousel }) ? 'carousel' : (includeVideo ? 'full' : 'cover');
+    const revSuffix = (mUri || mSha) ? `|${mUri}|${mSha}` : '';
     return createHash('sha256')
-      .update(`${rel}|${mode}|${vSha}|${cSha}`, 'utf8')
+      .update(`${rel}|${mode}|${vSha}|${cSha}${revSuffix}`, 'utf8')
       .digest('hex')
       .slice(0, 16);
   }
@@ -667,9 +716,13 @@ export class ArtifactGatewayClient {
         await fsp.rm(finalDir, { recursive: true, force: true });
         await fsp.mkdir(path.dirname(finalDir), { recursive: true, mode: 0o700 });
         await fsp.rename(prefDir, finalDir);
+        const resolvedManifestUri = resolveLeaseManifestUri(lease);
+        const relDir = deriveLeaseBundleRelDir(lease);
         return {
           stageDir: finalDir,
-          bundleRelDir: deriveLeaseBundleRelDir(lease),
+          bundleRelDir: relDir,
+          manifestUri: resolvedManifestUri || `${relDir}/bundle.json`,
+          manifestSource: resolvedManifestUri ? 'immutable_revision' : 'top_level_fallback',
           gatewayUrl: this.gatewayUrl || this.stateApiUrl,
           bearerAuthenticated: Boolean(this.bearerToken),
           prefetchHit: true,
