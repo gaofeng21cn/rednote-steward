@@ -1226,7 +1226,6 @@ export async function executeClaimedMatrixLease({
             ...(isCoverOnly ? {} : { video: staged.videoFileName }),
             ...(!isCoverOnly && staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
             ...(Object.keys(declarations).length ? { declarations } : {}),
-            ...(coverUnchanged ? { mediaLineage: { coverUnchanged: true } } : {}),
             seriesId: sanitizeAsciiSeriesId(payload.series_id),
             episode: String(epNum).padStart(2, '0'),
             contentType: 'video',
