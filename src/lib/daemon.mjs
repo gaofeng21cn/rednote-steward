@@ -966,6 +966,7 @@ async function updateRuntimeLedgerMirror({
   durationSec,
   videoSha256,
   coverSha256,
+  copySha256 = null,
   replacesNoteId = null,
   liveState = 'published',
 }) {
@@ -990,7 +991,7 @@ async function updateRuntimeLedgerMirror({
           r.deleted_detected_at = nowIso;
         }
       }
-    } else if (actionKind === 'swap_cover' || actionKind === 'swap_video' || actionKind === 'swap_carousel') {
+    } else if (actionKind === 'swap_cover' || actionKind === 'swap_copy' || actionKind === 'swap_video' || actionKind === 'swap_carousel') {
       for (const r of rows) {
         if (String(r?.note_id || '') === String(noteId || '') || (sid && r?.series_id === sid && r?.item_id === iid)) {
           if (videoSha256) {
@@ -999,6 +1000,8 @@ async function updateRuntimeLedgerMirror({
             if ('sha256' in r) r.sha256 = videoSha256;
           }
           if (coverSha256) r.cover_sha256 = coverSha256;
+          if (copySha256) r.copy_sha256 = copySha256;
+          if (title) r.title = title;
           r.upgraded_at = nowIso;
           r.edit_steward_task_id = taskId;
         }
@@ -1280,7 +1283,7 @@ export async function runLocalQueueCycle({
 
 function classifyPublishDefectCode(errorOrText) {
   const txt = String(errorOrText?.message ?? errorOrText ?? '');
-  if (/SM-R3\s+(?:video|cover)\s+SHA-256\s+mismatch/i.test(txt)) return 'publish_sm_r3_digest_mismatch';
+  if (/SM-R3\s+(?:video|cover|copy)\s+SHA-256\s+mismatch/i.test(txt)) return 'publish_sm_r3_digest_mismatch';
   if (/Pre-submit\s+body\s+mismatch/i.test(txt)) return 'publish_pre_submit_body_mismatch';
   return 'publish_content_defect';
 }
@@ -1320,16 +1323,19 @@ export async function executeClaimedMatrixLease({
   const liveBinding = payload.live_binding || {};
   const sourceNoteId = String(liveBinding.note_id || '').trim().toLowerCase();
   const isCarouselSwap = actionKind === 'swap_carousel';
-  const isEditAction = actionKind === 'swap_cover' || actionKind === 'swap_video' || isCarouselSwap;
+  const isCopyOnly = actionKind === 'swap_copy';
   const isCoverOnly = actionKind === 'swap_cover';
+  const isEditAction = isCoverOnly || isCopyOnly || actionKind === 'swap_video' || isCarouselSwap;
   const complianceOk = payload.compliance_ok === undefined || payload.compliance_ok === null
     ? 1
     : Number(payload.compliance_ok);
   const forceRepublishOnEditCap = Boolean(payload.force_republish_on_edit_cap) || complianceOk === 0;
   const inputDigest = String(
-    (isCoverOnly
-      ? (payload?.stages?.cover?.artifact_sha256 || payload?.stages?.video?.artifact_sha256)
-      : (payload?.stages?.video?.artifact_sha256 || payload?.stages?.cover?.artifact_sha256))
+    (isCopyOnly
+      ? (payload?.desired_copy_sha256 || payload?.bundle_manifest_sha256 || payload?.stages?.cover?.artifact_sha256)
+      : isCoverOnly
+        ? (payload?.stages?.cover?.artifact_sha256 || payload?.stages?.video?.artifact_sha256)
+        : (payload?.stages?.video?.artifact_sha256 || payload?.stages?.cover?.artifact_sha256))
     || lease.artifact_uri
     || 'matrix-v3-digest',
   );
@@ -1470,7 +1476,7 @@ export async function executeClaimedMatrixLease({
   const resolvedStageRoot = matrixProvider?.artifacts?.stageRoot || '/tmp/opl-publish-stage';
   try {
     staged = await matrixProvider.artifacts.stageLeaseBundle(lease, {
-      includeVideo: !isCoverOnly && !isCarouselSwap,
+      includeVideo: !isCoverOnly && !isCopyOnly && !isCarouselSwap,
       isCarousel: isCarouselSwap,
     });
 
@@ -1542,9 +1548,9 @@ export async function executeClaimedMatrixLease({
             requiredTopics: [],
             optionalTopics: copy.topics,
             images: [],
-            cover: staged.coverFileName,
-            ...(isCoverOnly ? {} : { video: staged.videoFileName }),
-            ...(!isCoverOnly && staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
+            ...(isCopyOnly ? {} : { cover: staged.coverFileName }),
+            ...((isCoverOnly || isCopyOnly) ? {} : { video: staged.videoFileName }),
+            ...(!(isCoverOnly || isCopyOnly) && staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}),
             ...(Object.keys(declarations).length ? { declarations } : {}),
             seriesId: sanitizeAsciiSeriesId(payload.series_id),
             episode: String(epNum).padStart(2, '0'),
@@ -1604,9 +1610,11 @@ export async function executeClaimedMatrixLease({
       };
     }
 
-    const targetWaiverSha256 = isCoverOnly
-      ? String(staged.coverSha256 || payload?.stages?.cover?.artifact_sha256 || inputDigest)
-      : String(staged.videoSha256 || payload?.stages?.video?.artifact_sha256 || staged.coverSha256 || inputDigest);
+    const targetWaiverSha256 = isCopyOnly
+      ? String(staged.copyFileSha256 || payload?.desired_copy_sha256 || copy.copySha256 || inputDigest)
+      : isCoverOnly
+        ? String(staged.coverSha256 || payload?.stages?.cover?.artifact_sha256 || inputDigest)
+        : String(staged.videoSha256 || payload?.stages?.video?.artifact_sha256 || staged.coverSha256 || inputDigest);
 
     const resolveEditCap100024 = async ({ failedTask = null, taskIdForLedger = null, preLockedFastPath = false } = {}) => {
       const boundProfile = accountMeta?.profile || accountMeta?.bound?.profile || null;
@@ -2028,14 +2036,14 @@ export async function executeClaimedMatrixLease({
       throw new Error(`Missing verified 24-hex platform noteId after ${actionKind} on ${episodeKey}`);
     }
 
-    // Verify remote cover pixel SSIM >= 0.92
+    // Verify remote cover pixel SSIM >= 0.92 (skipped for copy-only in-place edits)
     const readbackRow = execOutcome.readback || verifiedTask?.readback || {};
-    const localCoverPath = path.join(staged.stageDir, staged.coverFileName);
+    const localCoverPath = staged.coverFileName ? path.join(staged.stageDir, staged.coverFileName) : null;
     let coverSsim = execOutcome?.verification?.remoteCoverComparison?.score
       ?? verifiedTask?.verification?.remoteCoverComparison?.score
       ?? null;
 
-    if (!isCarouselSwap && coverSsim == null && readbackRow?.cover?.url) {
+    if (!isCarouselSwap && !isCopyOnly && localCoverPath && coverSsim == null && readbackRow?.cover?.url) {
       const verifier = verifyCoverSsimFn || ((locPath, remUrl) =>
         verifyRemoteCoverMatchesLocal(locPath, remUrl, {
           fetchBytes: (u) => fetchXhsCdnCoverBytesWithSafeRedirects(u),
@@ -2055,10 +2063,13 @@ export async function executeClaimedMatrixLease({
       throw ssimErr;
     }
 
-    const liveVideoSha256 = isCoverOnly
+    const liveVideoSha256 = (isCoverOnly || isCopyOnly)
       ? String(liveBinding.live_video_sha256 || staged.videoSha256 || '')
       : String(staged.videoSha256 || '');
-    const liveCoverSha256 = String(staged.coverSha256 || '');
+    const liveCoverSha256 = isCopyOnly
+      ? String(liveBinding.live_cover_sha256 || staged.coverSha256 || '')
+      : String(staged.coverSha256 || '');
+    const liveCopySha256 = String(staged.copyFileSha256 || payload?.desired_copy_sha256 || copy.copySha256 || '');
     const publishedAt = utcNowIso();
 
     guardMachine.recordOutcome({
@@ -2092,6 +2103,7 @@ export async function executeClaimedMatrixLease({
       durationSec: durSec,
       videoSha256: liveVideoSha256,
       coverSha256: liveCoverSha256,
+      copySha256: liveCopySha256,
       replacesNoteId,
       liveState: 'published',
     });
@@ -2137,7 +2149,7 @@ export async function executeClaimedMatrixLease({
         noteId: finalNoteId,
         liveVideoSha256,
         liveCoverSha256,
-        liveCopySha256: copy.copySha256,
+        liveCopySha256,
         liveCoverSsim: coverSsim,
         replacesNoteId,
         publishedAt,
@@ -2155,7 +2167,7 @@ export async function executeClaimedMatrixLease({
       noteId: finalNoteId,
       liveVideoSha256,
       liveCoverSha256,
-      liveCopySha256: copy.copySha256,
+      liveCopySha256,
       liveCoverSsim: coverSsim,
       artifactPull: {
         gatewayUrl: staged.gatewayUrl,
@@ -2303,7 +2315,7 @@ export async function runPrimaryMatrixHttpCycle({
         const next = cands?.[0];
         if (!next?.artifact_uri) return;
         matrixProvider.artifacts.prefetchLeaseBundle(next, {
-          includeVideo: next.action_kind !== 'swap_cover' && next.action_kind !== 'swap_carousel',
+          includeVideo: !['swap_cover', 'swap_copy', 'swap_carousel'].includes(next.action_kind),
           isCarousel: next.action_kind === 'swap_carousel',
         });
       })
@@ -2469,7 +2481,7 @@ export async function runPrimaryMatrixHttpCycle({
 
   const baseKinds = Array.isArray(actionKindsFilter) && actionKindsFilter.length
     ? actionKindsFilter
-    : ['republish_deleted', 'swap_video', 'swap_cover', 'publish_new', 'swap_carousel'];
+    : ['republish_deleted', 'swap_video', 'swap_cover', 'swap_copy', 'publish_new', 'swap_carousel'];
 
   const executionResults = [];
 

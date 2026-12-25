@@ -230,7 +230,7 @@ export function compareReadback(task, row, publication = null, coverContentEvide
     }
   } else if (task.images.length) {
     checks.media = row?.mediaType === 'image' && row?.verification?.imageCount === true && row.imageCount === task.images.length;
-  } else if (baseline?.mediaType === 'video') {
+  } else if (baseline?.mediaType === 'video' || task.content_type === 'video') {
     checks.media = row?.mediaType === 'video' && row.videoPresent === true;
   } else {
     checks.media = Boolean(baseline && row?.verification?.imageCount === true && row.imageCount === baseline.imageCount && row.mediaType === baseline.mediaType);
@@ -708,7 +708,7 @@ export class Controller {
   }
   async completeReadback(task, noteId, publication = null, { reservation = null, coverEvidence = null, observedNote = null, window, remoteCoverVerifier = verifyRemoteCoverMatchesLocal, coverUnchanged = false } = {}) {
     checkNoteId(noteId);
-    const noteType = task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
+    const noteType = task.video || task.cover || task.content_type === 'video' || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
     const row = observedNote ?? rowOf(resultData(await readNote(noteId, task.browser_profile, noteType, { coverHash: Boolean(coverEvidence), window }), 'Note readback'));
     const coverContentEvidence = coverEvidence ? await verifyCoverEvidence(coverEvidence, { ...task, platform_note_id: noteId }, row) : null;
     const verification = compareReadback({ ...task, platform_note_id: noteId }, row, publication, coverContentEvidence);
@@ -1831,7 +1831,7 @@ export class Controller {
       if (absent) {
         if (!String(reason ?? '').trim()) throw new Error('--absent requires --reason describing the inspected note and composer');
         const current = rowOf(resultData(await readNote(task.source_note_id, task.browser_profile,
-          task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal', { window }), 'Unchanged edit target'));
+          task.video || task.cover || task.content_type === 'video' || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal', { window }), 'Unchanged edit target'));
         if (!unchangedNote(task.baseline_note, current)) {
           throw new Error('The edit target changed or its baseline is incomplete; inspect the saved note before retrying');
         }
@@ -1916,7 +1916,7 @@ export class Controller {
     try {
     await verifiedIdentity(account, { window });
     const publication = stagedPublication(task, events);
-    const noteType = task.video || task.cover || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
+    const noteType = task.video || task.cover || task.content_type === 'video' || task.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
     const row = rowOf(resultData(await readNote(noteId, task.browser_profile, noteType, { coverHash: Boolean(coverEvidence), window }), 'Manual publication readback'));
     const verification = compareReadback({ ...task, platform_note_id: noteId }, row, publication);
     if (!verification.checks.noteId || !verification.checks.title || !verification.checks.body || !verification.checks.topics) {
@@ -1970,7 +1970,7 @@ export class Controller {
     }
     const account = this.frozenAccount(task); this.frozenAccount(replacement);
     await verifiedIdentity(account);
-    const noteType = replacement.video || replacement.cover || replacement.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
+    const noteType = replacement.video || replacement.cover || replacement.content_type === 'video' || replacement.baseline_note?.mediaType === 'video' ? 'video' : 'normal';
     const row = rowOf(resultData(await readNote(noteId, account.profile, noteType), 'Replacement note readback'));
     if (!unchangedNote(replacement.readback, row)) throw new Error('The replacement note changed or its saved readback is incomplete; reconcile it first');
     this.withDatabase(db => transaction(db, () => {

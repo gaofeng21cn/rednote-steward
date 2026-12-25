@@ -30,10 +30,11 @@ import { openWalSqliteDb } from './sqlite-util.mjs';
 const BACKOFF_SCHEDULE_SEC = [5, 15, 60, 300];
 const HTTP_SCHEME = ['ht', 'tp', '://'].join('');
 const LAN_SCHEME = ['l', 'an', '://'].join('');
-const DEFAULT_PUBLISHER_ACTION_KINDS = Object.freeze([
+export const DEFAULT_PUBLISHER_ACTION_KINDS = Object.freeze([
   'republish_deleted',
   'swap_video',
   'swap_cover',
+  'swap_copy',
   'publish_new',
   'swap_carousel',
 ]);
@@ -117,14 +118,17 @@ export function buildPublishIdempotencyKey({
   noteId = '',
   liveVideoSha256 = '',
   liveCoverSha256 = '',
+  liveCopySha256 = '',
 } = {}) {
   const acct = String(accountId || '').trim();
   const act = String(actionKind || 'publish_new').trim() || 'publish_new';
+  const cleanCopySha = String(liveCopySha256 || '').trim().slice(0, 24);
   const canonicalSeed = canonicalize({
     account_id: acct,
     action_kind: act,
     episode_key: String(episodeKey || '').trim(),
     lease_id: String(leaseId || '').trim(),
+    ...(cleanCopySha ? { live_copy_sha256: cleanCopySha } : {}),
     live_cover_sha256: String(liveCoverSha256 || '').trim().slice(0, 24),
     live_video_sha256: String(liveVideoSha256 || '').trim().slice(0, 24),
     note_id: String(noteId || '').trim(),
@@ -438,6 +442,16 @@ export class ArtifactGatewayClient {
     const entries = await fsp.readdir(dirPath);
     const copyFileName = entries.find((n) => n === '小红书文案.txt' || n === 'copy.txt') || null;
     const stagedPostFileName = entries.includes('post.json') ? 'post.json' : null;
+    const copyFileSha256 = copyFileName ? await sha256FileHex(path.join(dirPath, copyFileName)) : '';
+    if (lease?.action_kind === 'swap_copy') {
+      if (!copyFileName && !stagedPostFileName) {
+        throw new Error(`Missing staged copy file for swap_copy in ${dirPath}`);
+      }
+      const expectedDesiredCopySha = String(lease?.input_payload?.desired_copy_sha256 || '').trim().toLowerCase();
+      if (expectedDesiredCopySha && copyFileSha256 && copyFileSha256 !== expectedDesiredCopySha) {
+        throw new Error(`SM-R3 copy SHA-256 mismatch vs desired_copy_sha256 (${copyFileSha256} !== ${expectedDesiredCopySha})`);
+      }
+    }
     const complianceAdmission = await verifyBundleComplianceAdmission(dirPath, bundleDoc, {
       profile: lease?.input_payload?.compliance_profile || null,
     });
@@ -484,6 +498,7 @@ export class ArtifactGatewayClient {
         videoFileName: null,
         subtitleFileName: null,
         copyFileName,
+        copyFileSha256,
         coverSha256: firstSlideSha,
         videoSha256: firstSlideSha,
       };
@@ -538,6 +553,7 @@ export class ArtifactGatewayClient {
       videoFileName: includeVideo ? videoFileName : null,
       subtitleFileName,
       copyFileName,
+      copyFileSha256,
       coverSha256: coverSha,
       videoSha256: videoSha,
     };
@@ -644,10 +660,13 @@ export class ArtifactGatewayClient {
     const rel = deriveLeaseBundleRelDir(lease);
     const vSha = lease?.input_payload?.stages?.video?.artifact_sha256 || '';
     const cSha = lease?.input_payload?.stages?.cover?.artifact_sha256 || '';
+    const copySha = String(lease?.input_payload?.desired_copy_sha256 || '').trim();
     const mUri = resolveLeaseManifestUri(lease);
     const mSha = String(lease?.bundle_manifest_sha256 || lease?.input_payload?.bundle_manifest_sha256 || '').trim();
-    const mode = this._isCarouselLease(lease, { isCarousel }) ? 'carousel' : (includeVideo ? 'full' : 'cover');
-    const revSuffix = (mUri || mSha) ? `|${mUri}|${mSha}` : '';
+    const mode = this._isCarouselLease(lease, { isCarousel })
+      ? 'carousel'
+      : (lease?.action_kind === 'swap_copy' ? 'copy' : (includeVideo ? 'full' : 'cover'));
+    const revSuffix = (mUri || mSha || copySha) ? `|${mUri}|${mSha}|${copySha}` : '';
     return createHash('sha256')
       .update(`${rel}|${mode}|${vSha}|${cSha}${revSuffix}`, 'utf8')
       .digest('hex')
@@ -768,6 +787,7 @@ export class TransactionalOutbox {
       noteId: payload.note_id,
       liveVideoSha256: payload.live_video_sha256,
       liveCoverSha256: payload.live_cover_sha256,
+      liveCopySha256: payload.live_copy_sha256,
     });
     const fullPayload = {
       platform: 'xiaohongshu',
@@ -1128,7 +1148,7 @@ export class MatrixHttpTaskProvider {
       receipt.preservePublishedAt === true
       || receipt.editCapLocked === true
       || receipt.editCapReviewRequired === true
-      || ['swap_video', 'swap_cover', 'swap_carousel'].includes(actionKind)
+      || ['swap_video', 'swap_cover', 'swap_copy', 'swap_carousel'].includes(actionKind)
     );
     return this.outbox.enqueueAndFlush({
       ...(task.leaseId ? { lease_id: task.leaseId } : {}),

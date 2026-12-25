@@ -312,7 +312,7 @@ CREATE INDEX IF NOT EXISTS idx_selector_breaker_state
   ON selector_circuit_breakers(state, action_name);
 `;
 
-const IN_PLACE_SWAP_ACTIONS = new Set(['swap_video', 'swap_cover', 'swap_carousel']);
+const IN_PLACE_SWAP_ACTIONS = new Set(['swap_video', 'swap_cover', 'swap_copy', 'swap_carousel']);
 
 function openGuardDb(dbPath) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
