@@ -1,7 +1,7 @@
 {
   "schema": "opl.compliance_pack.xiaohongshu.v1",
   "pack_id": "xiaohongshu_rule195",
-  "version": "2026.12.24-rev2.0",
+  "version": "2026.12.25-rev2.1",
   "profiles": [
     "off",
     "general",
@@ -71,7 +71,12 @@
       {
         "code": "uncertified_doctor_persona_claim",
         "capture_group": 1,
-        "pattern": "(?:^|[^A-Za-z])(本医生|作为(?:一名)?医生|医生亲授|医生级(?:指南|科普|解析)?|大夫我|本大夫|大夫亲授|(?<![住出医])本院|(?<![看找正规科主治])大夫(?:您|说|提醒|建议))",
+        "pattern": "(?:^|[^A-Za-z])(本医生|作为(?:一名)?医生|医生亲授|医生开讲|医生级(?:指南|科普|解析)?|大夫我|本大夫|大夫亲授|(?<![住出医])本院|(?<![看找正规科主治])大夫(?:您|说|提醒|建议))",
+        "flags": "gi"
+      },
+      {
+        "code": "medical_fear_or_remedy_hook",
+        "pattern": "祖传(?:秘方|老)?[\\u4e00-\\u9fff]{0,4}(?:丸|膏药|散|贴)|降糖神物|上班族救星|按瘫|夺命|像要猝死",
         "flags": "gi"
       },
       {

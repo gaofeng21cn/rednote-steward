@@ -219,6 +219,153 @@ export function evaluateDailyPublishQuota(
   };
 }
 
+function parseIsoMsAny(value) {
+  if (!value) return null;
+  const s = String(value).trim();
+  if (!s) return null;
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+const EDIT_ACTION_KINDS = new Set(['swap_video', 'swap_cover', 'swap_copy', 'swap_carousel']);
+
+export function isActionHeldByCooldownPolicy(cooldownPolicy, actionKind, nowMs = Date.now()) {
+  if (!cooldownPolicy || typeof cooldownPolicy !== 'object' || !cooldownPolicy.enabled) {
+    return { held: false, until: null, reason: null };
+  }
+  const writeHoldRaw = cooldownPolicy.write_hold_until;
+  const writeHoldMs = parseIsoMsAny(writeHoldRaw);
+  if (writeHoldMs !== null && writeHoldMs > nowMs) {
+    return {
+      held: true,
+      until: String(writeHoldRaw),
+      reason: String(cooldownPolicy.reason || 'write_hold_active'),
+    };
+  }
+  const holds = cooldownPolicy.action_holds;
+  if (holds && typeof holds === 'object' && actionKind in holds) {
+    const actHoldRaw = holds[actionKind];
+    const actHoldMs = parseIsoMsAny(actHoldRaw);
+    if (actHoldMs !== null && actHoldMs > nowMs) {
+      return {
+        held: true,
+        until: String(actHoldRaw),
+        reason: String(cooldownPolicy.reason || `action_hold:${actionKind}`),
+      };
+    }
+  }
+  return { held: false, until: null, reason: null };
+}
+
+export function evaluateEditQuotaBlock(
+  cooldownPolicy,
+  {
+    ledgerDoc = null,
+    lastEditAtMs = 0,
+    nowMs = Date.now(),
+    actionKind = '',
+  } = {},
+) {
+  if (!cooldownPolicy || typeof cooldownPolicy !== 'object' || !cooldownPolicy.enabled) return null;
+  if (!EDIT_ACTION_KINDS.has(String(actionKind || ''))) return null;
+
+  const effAfterMs = parseIsoMsAny(cooldownPolicy.edit_quota_effective_after);
+  if (effAfterMs !== null && nowMs < effAfterMs) {
+    return null;
+  }
+
+  const todayCst = cstDateString(nowMs);
+  const rows = Array.isArray(ledgerDoc?.rows) ? ledgerDoc.rows : [];
+  let editsToday = 0;
+  let latestLedgerEditMs = 0;
+  for (const r of rows) {
+    if (!r || typeof r !== 'object') continue;
+    const upRaw = r.upgraded_at || r.remastered_at;
+    const upMs = parseIsoMsAny(upRaw);
+    if (upMs === null) continue;
+    if (cstDateString(upMs) === todayCst) editsToday += 1;
+    if (upMs > latestLedgerEditMs) latestLedgerEditMs = upMs;
+  }
+
+  const lastMs = Math.max(latestLedgerEditMs, Number(lastEditAtMs || 0) || 0);
+  const minIntervalSec = Number(cooldownPolicy.min_edit_interval_sec ?? 0);
+  if (Number.isFinite(minIntervalSec) && minIntervalSec > 0 && lastMs > 0 && nowMs >= lastMs) {
+    if ((nowMs - lastMs) < minIntervalSec * 1000) {
+      return 'cooldown_edit_interval_guard';
+    }
+  }
+
+  const rawCap = cooldownPolicy.daily_edit_quota_guard;
+  if (rawCap !== undefined && rawCap !== null && rawCap !== '') {
+    const dailyEditCap = Math.max(0, Math.trunc(Number(rawCap)));
+    if (Number.isFinite(dailyEditCap) && editsToday >= dailyEditCap) {
+      return 'cooldown_daily_edit_quota_reached';
+    }
+  }
+  return null;
+}
+
+export function evaluateTrafficAutoFreeze(cooldownPolicy, { metricsDoc = null, nowMs = Date.now() } = {}) {
+  const empty = { frozen: false, reason: null, medianViews24h: null, exposureWowPct: null };
+  if (!cooldownPolicy || typeof cooldownPolicy !== 'object' || !cooldownPolicy.enabled) return empty;
+  if (!metricsDoc || typeof metricsDoc !== 'object') return empty;
+
+  const toFiniteOrNull = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  };
+
+  const exposureWowPct = toFiniteOrNull(metricsDoc.exposure_wow_pct ?? metricsDoc.summary?.exposure_wow_pct);
+  let medianViews24h = toFiniteOrNull(metricsDoc.median_views_24h ?? metricsDoc.summary?.median_views_24h);
+
+  if (medianViews24h === null) {
+    const rawRows = metricsDoc.rows ?? metricsDoc.notes ?? metricsDoc.items ?? [];
+    const rows = Array.isArray(rawRows) ? rawRows : (rawRows && typeof rawRows === 'object' ? Object.values(rawRows) : []);
+    const cutoffMs = nowMs - 72 * 3600_000;
+    const recentViews = [];
+    for (const r of rows) {
+      if (!r || typeof r !== 'object') continue;
+      const pubRaw = String(r.published_at || r.created_at || '').trim();
+      const pubMs = pubRaw
+        ? Date.parse(pubRaw.includes('T') ? pubRaw : `${pubRaw.slice(0, 16).replace(' ', 'T')}:00+08:00`)
+        : NaN;
+      if (!Number.isFinite(pubMs) || pubMs < cutoffMs || pubMs > nowMs) continue;
+      const views = toFiniteOrNull(r.views ?? r.read_count ?? r.view_count);
+      if (views !== null) recentViews.push(views);
+    }
+    if (recentViews.length >= 3) {
+      recentViews.sort((a, b) => a - b);
+      const mid = Math.floor(recentViews.length / 2);
+      medianViews24h = recentViews.length % 2 === 1
+        ? recentViews[mid]
+        : (recentViews[mid - 1] + recentViews[mid]) / 2;
+    }
+  }
+
+  const wowThreshold = toFiniteOrNull(cooldownPolicy.auto_freeze_exposure_wow_pct);
+  if (wowThreshold !== null && exposureWowPct !== null && exposureWowPct <= wowThreshold) {
+    return {
+      frozen: true,
+      reason: `traffic_auto_freeze:exposure_wow_${exposureWowPct}pct`,
+      medianViews24h,
+      exposureWowPct,
+    };
+  }
+
+  const medThreshold = toFiniteOrNull(cooldownPolicy.auto_freeze_median_views_24h);
+  if (medThreshold !== null && medianViews24h !== null && medianViews24h <= medThreshold) {
+    return {
+      frozen: true,
+      reason: `traffic_auto_freeze:median_views_${medianViews24h}`,
+      medianViews24h,
+      exposureWowPct,
+    };
+  }
+
+  return { frozen: false, reason: null, medianViews24h, exposureWowPct };
+}
+
 export async function ensureOpencliBridgeHealthy() {
   const st = await runOpencli(['daemon', 'status'], { timeoutMs: 12_000 });
   if (String(st.stdout || '').includes('Daemon: running')) {
@@ -374,6 +521,7 @@ export async function resolveManagedAccountsMetadata({
     const baseCap = Number(
       cEntry?.platforms?.xiaohongshu?.daily_publish_quota_guard
       ?? cEntry?.daily_quota_guard
+      ?? hMeta.daily_publish_quota_guard
       ?? profilePreset.dailyQuotaGuard
       ?? 50,
     );
@@ -422,6 +570,9 @@ export async function resolveManagedAccountsMetadata({
         ?? null
       ),
       warmup_policy: warmupPolicy,
+      cooldown_policy: (cEntry.cooldown_policy && typeof cEntry.cooldown_policy === 'object')
+        ? cEntry.cooldown_policy
+        : ((hMeta.cooldown_policy && typeof hMeta.cooldown_policy === 'object') ? hMeta.cooldown_policy : null),
       hub_account_snapshot: hAcct,
     };
   }
@@ -2084,6 +2235,8 @@ export async function executeClaimedMatrixLease({
 
     if (isEditAction) {
       sessionState.liveEditsVerified[accountId] = (sessionState.liveEditsVerified[accountId] || 0) + 1;
+      sessionState.lastEditAtMs = sessionState.lastEditAtMs || {};
+      sessionState.lastEditAtMs[accountId] = Date.now();
     } else {
       sessionState.publishesVerified[accountId] = (sessionState.publishesVerified[accountId] || 0) + 1;
     }
@@ -2306,6 +2459,7 @@ export async function runPrimaryMatrixHttpCycle({
   activeSession.publishesVerified = activeSession.publishesVerified || {};
   activeSession.prefetchHits = activeSession.prefetchHits || {};
   activeSession.lastWriteAtMs = activeSession.lastWriteAtMs || {};
+  activeSession.lastEditAtMs = activeSession.lastEditAtMs || {};
 
   function triggerAccountPrefetch(aid, allowedKinds) {
     if (dryRun || !matrixProvider?.peekPublishLeases || !matrixProvider?.artifacts?.prefetchLeaseBundle) return;
@@ -2376,6 +2530,15 @@ export async function runPrimaryMatrixHttpCycle({
     const ledgerPath = path.join(stateDir, 'ledgers', aid, 'content_ledger.json');
     const ledgerDoc = await readJsonSafe(ledgerPath, null);
     const stats = countLedgerStats(ledgerDoc || { rows: [] }, todayCst);
+    const cpol = adoc.cooldown_policy || null;
+    let metricsDoc = null;
+    if (cpol?.enabled && (cpol.auto_freeze_median_views_24h != null || cpol.auto_freeze_exposure_wow_pct != null)) {
+      metricsDoc = (await readJsonSafe(path.join(stateDir, 'ledgers', aid, 'metrics', 'xhs_metrics_snapshot.json'), null))
+        || (await readJsonSafe(path.join(stateDir, 'ledgers', aid, 'xhs_metrics_snapshot.json'), null));
+    }
+    const trafficFreeze = evaluateTrafficAutoFreeze(cpol, { metricsDoc, nowMs });
+    const heldActions = ['republish_deleted', 'swap_video', 'swap_cover', 'swap_copy', 'publish_new', 'swap_carousel', 'original_backfill']
+      .filter((k) => isActionHeldByCooldownPolicy(cpol, k, nowMs).held);
     const stagePol = resolveWarmupStagePolicy(adoc, nowMs);
     const warmupBlock = evaluateWarmupPublishBlock(adoc, {
       latestPublishedMs: stats.latestPublishedMs,
@@ -2443,6 +2606,9 @@ export async function runPrimaryMatrixHttpCycle({
       warmup_guard: warmupBlock || (stagePol.enabled ? 'active_ok' : 'off'),
       cooldown_state: effCooldownState,
       cooldown_until: effCooldownUntil,
+      cooldown_policy_active: Boolean(cpol?.enabled),
+      held_actions: heldActions,
+      traffic_auto_freeze: trafficFreeze,
       dispatch_state: adoc.status === 'deferred'
         ? 'deferred_not_started'
         : (!ownedByStation
@@ -2473,7 +2639,9 @@ export async function runPrimaryMatrixHttpCycle({
       eligibleAccounts.push({
         aid,
         adoc: { ...adoc, bound: bRec },
-        canPublishNew: quota.canPublishNew,
+        ledgerDoc,
+        trafficFreeze,
+        canPublishNew: quota.canPublishNew && !trafficFreeze.frozen,
         canRepublishDeleted: quota.canRepublishDeleted,
       });
     }
@@ -2488,14 +2656,17 @@ export async function runPrimaryMatrixHttpCycle({
   if (matrixProvider.client.configured && eligibleAccounts.length) {
     // Dispatch concurrently across isolated account Chrome profiles under per-account OS flock()
     const accountDispatchQueue = new PQueue({ concurrency: Math.max(1, eligibleAccounts.length) });
-    const perAccountOutcomes = await Promise.all(eligibleAccounts.map(({ aid, adoc, canPublishNew, canRepublishDeleted }) => accountDispatchQueue.add(async () => {
+    const perAccountOutcomes = await Promise.all(eligibleAccounts.map(({ aid, adoc, ledgerDoc, trafficFreeze, canPublishNew, canRepublishDeleted }) => accountDispatchQueue.add(async () => {
       const pacingTargetMs = minWriteIntervalMs != null
         ? Number(minWriteIntervalMs)
         : (45_000 + Math.floor(Math.random() * 10_000));
       const lastWrite = Number(activeSession.lastWriteAtMs[aid] || 0);
+      const lastEdit = Number(activeSession.lastEditAtMs[aid] || 0);
       const allowedKinds = baseKinds.filter((k) => {
+        if (isActionHeldByCooldownPolicy(adoc.cooldown_policy, k, nowMs).held) return false;
         if (k === 'publish_new' && !canPublishNew) return false;
         if (k === 'republish_deleted' && !canRepublishDeleted) return false;
+        if (evaluateEditQuotaBlock(adoc.cooldown_policy, { ledgerDoc, lastEditAtMs: lastEdit, nowMs, actionKind: k })) return false;
         if (guardMachine.isActionCircuitOpen(k).open) return false;
         return true;
       });
@@ -2507,7 +2678,9 @@ export async function runPrimaryMatrixHttpCycle({
       }
 
       if (!allowedKinds.length) {
-        accountsStatus[aid].dispatch_state = (canPublishNew || canRepublishDeleted) ? 'all_actions_circuit_open' : 'warmup_or_daily_cap_edits_only_idle';
+        accountsStatus[aid].dispatch_state = adoc.cooldown_policy?.enabled
+          ? (trafficFreeze?.frozen ? trafficFreeze.reason : 'cooldown_policy_held_idle')
+          : ((canPublishNew || canRepublishDeleted) ? 'all_actions_circuit_open' : 'warmup_or_daily_cap_edits_only_idle');
         return null;
       }
 
@@ -2689,6 +2862,7 @@ export async function runDaemon(options = {}) {
     liveEditsVerified: {},
     publishesVerified: {},
     lastWriteAtMs: {},
+    lastEditAtMs: {},
   };
   const onSig = () => { stopping = true; };
   process.once('SIGTERM', onSig);
