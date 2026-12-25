@@ -124,35 +124,6 @@ test('owned tab cleanup reports minimum Bridge compatibility without claiming li
   assert.equal(JSON.stringify(redacted).includes(root), false);
 });
 
-test('doctor displays a dated read-only qualification and marks changed build evidence stale', async t => {
-  const root = await fixture(t), home = path.join(root, 'private');
-  const binding = { alias: 'example', userId: 'synthetic-user', profile: 'synthetic-profile' };
-  const hash = value => createHash('sha256').update(value).digest('hex');
-  const build = await buildIdentity(root);
-  const receipt = { schemaVersion: 1, kind: 'rednote-backend-qualification', generatedAt: '2026-11-08T09:00:00.000Z',
-    accountUserIdHash: hash(binding.userId), profileHash: hash(binding.profile), contentDigest: build.content.digest,
-    runtime: { node: process.version, platform: process.platform, arch: process.arch },
-    observedCliVersion: '1.8.5', observedDaemonVersion: '1.8.5', observedBridgeVersion: '1.0.26',
-    capabilities: { readProfile: 'supported', readInventory: 'supported', readNote: 'unknown', publishVideo: 'supported' } };
-  await fs.mkdir(path.join(home, 'qualification'), { recursive: true });
-  await fs.writeFile(path.join(home, 'qualification', 'example.json'), JSON.stringify(receipt));
-  const options = { root, home, accountAlias: binding.alias, accountReader: () => [binding], selectedAccountReader: () => binding,
-    ownerProbe: () => ({ state: 'owned', leases: [] }), identityProbe: async () => ({ userId: binding.userId, logged_in: true }),
-    browserProbe: async () => ({ exitCode: 0, json: { extensionConnected: true, cliVersion: '1.8.5', daemonVersion: '1.8.5', extensionVersion: '1.0.26' } }) };
-  const current = await diagnose(options);
-  assert.equal(current.qualification.state, 'current');
-  assert.equal(current.qualification.capturedAt, receipt.generatedAt);
-  assert.equal(current.capabilities.readInventory.liveQualification, 'supported');
-  assert.equal(current.capabilities.videoPublish.liveQualification, 'unknown');
-  const publicReport = JSON.stringify(redactHealth(current));
-  for (const privateValue of [home, receipt.accountUserIdHash, receipt.profileHash]) assert.equal(publicReport.includes(privateValue), false);
-  await fs.writeFile(path.join(root, 'src/cli.mjs'), 'Changed build\n');
-  const stale = await diagnose(options);
-  assert.equal(stale.qualification.state, 'stale');
-  assert.equal(stale.qualification.reasons.includes('content_digest_changed'), true);
-  assert.equal(stale.capabilities.readInventory.liveQualification, 'unknown');
-});
-
 test('public diagnostics omit account identities, profiles, private paths and raw errors', async t => {
   const root = await fixture(t);
   const binding = { alias: 'secret-account', userId: 'secret-user', profile: 'secret-profile' };

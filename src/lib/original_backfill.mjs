@@ -18,19 +18,22 @@ import { readJsonFileSafe, resolveAccountIdentity } from './collection_sync.mjs'
 import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError } from './flock.mjs';
 import { atomicWriteJsonFile } from './outbox.mjs';
 
-export function pub03AccountFgLockPath(accountId) {
+export function publisherAccountFgLockPath(accountId) {
   const safe = String(accountId || 'default').trim().replace(/[^a-zA-Z0-9_.-]+/g, '_');
-  return path.join('/tmp', `opl-pub03-fg-${safe}.lock`);
+  return path.join('/tmp', `opl-publisher-fg-${safe}.lock`);
 }
 
-export function pub03UrgentVideoFlagPath(accountId) {
+export function publisherUrgentVideoFlagPath(accountId) {
   const safe = String(accountId || 'default').trim().replace(/[^a-zA-Z0-9_.-]+/g, '_');
-  return path.join('/tmp', `opl-pub03-urgent-video-${safe}.active`);
+  return path.join('/tmp', `opl-publisher-urgent-video-${safe}.active`);
 }
+
+export const pub03AccountFgLockPath = publisherAccountFgLockPath;
+export const pub03UrgentVideoFlagPath = publisherUrgentVideoFlagPath;
 
 export async function isUrgentVideoSessionActive(accountId, maxAgeSec = 180) {
   const nowMs = Date.now();
-  for (const fp of [pub03UrgentVideoFlagPath(accountId), '/tmp/opl-pub03-urgent-video-edit.active']) {
+  for (const fp of [publisherUrgentVideoFlagPath(accountId), '/tmp/opl-publisher-urgent-video-edit.active']) {
     try {
       const st = await fsp.stat(fp);
       if ((nowMs - st.mtimeMs) < maxAgeSec * 1000) return true;

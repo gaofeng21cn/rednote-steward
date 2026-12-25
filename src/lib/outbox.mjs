@@ -21,8 +21,11 @@ import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { Readable } from 'node:stream';
-import { DatabaseSync } from 'node:sqlite';
+import { canonicalize } from 'json-canonicalize';
+import PQueue from 'p-queue';
+import writeFileAtomic from 'write-file-atomic';
 import { verifyBundleComplianceAdmission } from './compliance.mjs';
+import { openWalSqliteDb } from './sqlite-util.mjs';
 
 const BACKOFF_SCHEDULE_SEC = [5, 15, 60, 300];
 const HTTP_SCHEME = ['ht', 'tp', '://'].join('');
@@ -46,8 +49,9 @@ export function isoPlusSeconds(baseIso, deltaSec) {
 
 export function resolveOutboxDbPath(explicitPath = null) {
   if (explicitPath) return path.resolve(explicitPath);
-  if (process.env.OPL_PUB_OUTBOX_DB?.trim()) return path.resolve(process.env.OPL_PUB_OUTBOX_DB.trim());
-  return path.join(os.homedir(), '.local', 'share', 'opl-pub03', 'state_outbox.sqlite');
+  const envPath = (process.env.OPL_OUTBOX_DB || process.env.OPL_PUB_OUTBOX_DB || '').trim();
+  if (envPath) return path.resolve(envPath);
+  return path.join(os.homedir(), '.local', 'share', 'opl-publisher', 'state_outbox.sqlite');
 }
 
 export function resolveStateApiUrl(explicitUrl = null) {
@@ -113,18 +117,20 @@ export function buildPublishIdempotencyKey({
   noteId = '',
   liveVideoSha256 = '',
   liveCoverSha256 = '',
-}) {
-  const seed = [
-    String(accountId).trim(),
-    String(episodeKey).trim(),
-    String(actionKind).trim(),
-    String(leaseId || '').trim(),
-    String(noteId || '').trim(),
-    String(liveVideoSha256 || '').slice(0, 24),
-    String(liveCoverSha256 || '').slice(0, 24),
-  ].join('|');
-  const digest = createHash('sha256').update(seed, 'utf8').digest('hex').slice(0, 24);
-  return `puback:${String(accountId).trim()}:${String(actionKind).trim()}:${digest}`;
+} = {}) {
+  const acct = String(accountId || '').trim();
+  const act = String(actionKind || 'publish_new').trim() || 'publish_new';
+  const canonicalSeed = canonicalize({
+    account_id: acct,
+    action_kind: act,
+    episode_key: String(episodeKey || '').trim(),
+    lease_id: String(leaseId || '').trim(),
+    live_cover_sha256: String(liveCoverSha256 || '').trim().slice(0, 24),
+    live_video_sha256: String(liveVideoSha256 || '').trim().slice(0, 24),
+    note_id: String(noteId || '').trim(),
+  });
+  const digest = createHash('sha256').update(canonicalSeed, 'utf8').digest('hex').slice(0, 24);
+  return `puback:${acct}:${act}:${digest}`;
 }
 
 export async function sha256FileHex(filePath) {
@@ -219,17 +225,7 @@ CREATE INDEX IF NOT EXISTS idx_outbox_status_retry
 `;
 
 function openOutboxDb(dbPath, { readOnly = false } = {}) {
-  if (readOnly && !fs.existsSync(dbPath)) return null;
-  if (!readOnly) fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(dbPath, { readOnly, timeout: 5000 });
-  db.exec('PRAGMA busy_timeout = 5000;');
-  if (!readOnly) {
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA synchronous = NORMAL;');
-    db.exec('PRAGMA foreign_keys = ON;');
-    db.exec(OUTBOX_DDL);
-  }
-  return db;
+  return openWalSqliteDb(dbPath, { readOnly, timeout: 5000, ddl: OUTBOX_DDL });
 }
 
 export class StateHubHttpClient {
@@ -753,7 +749,7 @@ export class TransactionalOutbox {
   constructor({ dbPath = null, client = null } = {}) {
     this.dbPath = resolveOutboxDbPath(dbPath);
     this.client = client || new StateHubHttpClient();
-    this._flushQueue = Promise.resolve();
+    this._flushQueue = new PQueue({ concurrency: 1 });
     const db = openOutboxDb(this.dbPath);
     db.close();
   }
@@ -806,10 +802,7 @@ export class TransactionalOutbox {
   }
 
   async flushPending(opts = {}) {
-    const run = () => this._flushPendingSerial(opts);
-    const next = this._flushQueue.then(run, run);
-    this._flushQueue = next.catch(() => {});
-    return next;
+    return this._flushQueue.add(() => this._flushPendingSerial(opts));
   }
 
   async _flushPendingSerial({ limit = 32, ignoreRetrySchedule = false, nowMs = Date.now() } = {}) {
@@ -925,15 +918,8 @@ export class TransactionalOutbox {
 export async function atomicWriteJsonFile(targetPath, payload) {
   const resolved = path.resolve(targetPath);
   await fsp.mkdir(path.dirname(resolved), { recursive: true, mode: 0o700 });
-  const tmp = path.join(path.dirname(resolved), `.${path.basename(resolved)}.${process.pid}.${Date.now()}.tmp`);
-  const fh = await fsp.open(tmp, 'w', 0o600);
-  try {
-    await fh.writeFile(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    await fh.sync();
-  } finally {
-    await fh.close();
-  }
-  await fsp.rename(tmp, resolved);
+  await writeFileAtomic(resolved, `${JSON.stringify(payload, null, 2)}
+`, { mode: 0o600 });
 }
 
 /**

@@ -3,25 +3,27 @@ import * as fs from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Command } from 'commander';
 import { Controller } from './lib/controller.mjs';
 import { addAccount, listAccounts, stateRoot, getAccount, transferAccountBinding } from './lib/config.mjs';
 import { inspectPackage } from './lib/package.mjs';
 import { readAccount, rowOf, runOpencli } from './lib/opencli.mjs';
-import { createReviewWorkspace } from './lib/workspace.mjs';
 import { diagnose, redactHealth } from './lib/health.mjs';
 import { inspectAccountOwner } from './lib/owner.mjs';
 import { createBackup, previewRestore, restoreBackup } from './lib/backup.mjs';
-import { previewLegacyImport, applyLegacyImport } from './lib/migration.mjs';
 import { inspectMediaMetadata } from './lib/lineage.mjs';
 
 const REPEATABLE_OPTIONS = new Set(['keep-id', 'keep-title', 'topic']);
 const STATUS_FLAG_COMMANDS = new Set(['setup', 'collection-sync', 'collection_sync', 'board-sync', 'board_sync']);
 
-function parseArgs(argv, command) {
-  const positionals = [], options = {};
-  const flags = new Set([
+function buildCommanderOptionParser(command) {
+  const cmd = new Command(command || 'xhs-ops')
+    .allowUnknownOption(false)
+    .allowExcessArguments(true)
+    .helpOption(false);
+  const boolFlags = [
     'json','help','dry-run','now','all','absent','repair','skill','mcp','skip-integrations','skip-browser-setup',
-    'status','uninstall','browser-extension','redact','prepare-only','apply','ffprobe',
+    'uninstall','browser-extension','redact','prepare-only','apply','ffprobe',
     'force','allow-retry','allow-cover-retry','retry','no-retry','no-run',
     'keep-untitled','no-keep-active-tasks','pause-on-breakpoint','no-pause-on-breakpoint',
     'parallel','open','no-creator-tabs','no-auto-heal','auto-repair-cover','no-auto-repair-cover',
@@ -30,25 +32,70 @@ function parseArgs(argv, command) {
     'audit-only','include-older','180d-only','no-verify-live',
     'ensure-collections','migrate-and-backfill','backfill','prune-empty-legacy','continuous','if-unassigned',
     'ensure-boards','reorder-touch',
-  ]);
-  for (let index = 0; index < argv.length; index++) {
-    const token = argv[index];
-    if (token === '--') { positionals.push(...argv.slice(index + 1)); break; }
-    if (!token.startsWith('--')) { positionals.push(token); continue; }
-    const separator = token.indexOf('=');
-    const key = token.slice(2, separator < 0 ? undefined : separator);
-    const assign = value => {
-      if (REPEATABLE_OPTIONS.has(key)) {
-        options[key] = [...(options[key] || []), value];
+  ];
+  for (const f of boolFlags) {
+    cmd.option(`--${f}`);
+  }
+  if (STATUS_FLAG_COMMANDS.has(command)) {
+    cmd.option('--status');
+  } else {
+    cmd.option('--status <value>');
+  }
+  for (const rep of REPEATABLE_OPTIONS) {
+    cmd.option(`--${rep} <value>`, '', (val, prev = []) => [...prev, val]);
+  }
+  const valueFlags = [
+    'account','accounts','accounts-config','action-kinds','assign-note','at','authorization',
+    'batch','batch-size','bearer-token','board','body','boundary','bundle-dir','collection',
+    'collection-id','compliance','content-type','copy','cover','cover-evidence','cover-timeout',
+    'creator-name','days','declarations','delay-ms','desc','description','domain-id','episode',
+    'episodes','expect-account','file','fingerprint','from-home','from-task','interval-sec',
+    'keep-recent-hours','ledger','legacy-collection-id','limit','log','maintenance-status',
+    'max-delete','max-notes','max-seconds','min-age-seconds','min-interval-sec','name','narration',
+    'note-id','note-title','note-type','notes','only-label','order','out','out-file','outbox-db',
+    'output','package','pages','path-mappings','per-board-seed','plan','plan-file','platform-cover',
+    'privacy','profile','profiles-root','provider','queue-file','reason','receipt','receipts',
+    'receipts-file','replacement-task','revision','runtime-dir','series','series-id','since-hours',
+    'snapshot','source','specs','srt','stage-root','state-api-url','state-dir','state-file',
+    'superseded-note-id','target','targets','targets-file','taxonomy','title','type','user-id',
+    'video','images','image','watermark','window','artifact-gateway-url',
+  ];
+  for (const vf of valueFlags) {
+    cmd.option(`--${vf} <value>`);
+  }
+  return cmd;
+}
+
+function parseArgs(argv, command) {
+  const positionals = [];
+  const options = {};
+  const cmd = buildCommanderOptionParser(command);
+  cmd.exitOverride();
+  // Preserve exact dash-to-kebab option keys expected by downstream handlers
+  const normalizedArgv = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const tok = argv[i];
+    if (tok === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    normalizedArgv.push(tok);
+  }
+  cmd.parse(normalizedArgv, { from: 'user' });
+  positionals.unshift(...cmd.args);
+  const rawValues = cmd.optsWithGlobals();
+  for (const opt of cmd.options) {
+    const longKey = opt.long.replace(/^--/, '');
+    const attr = opt.attributeName();
+    const isNegated = opt.negate;
+    const src = cmd.getOptionValueSource(attr);
+    if (src && src !== 'default') {
+      if (isNegated) {
+        options[longKey] = true;
       } else {
-        options[key] = value;
+        options[longKey] = rawValues[attr];
       }
-    };
-    if (separator >= 0) { assign(token.slice(separator + 1)); continue; }
-    if (flags.has(key) && !(key === 'status' && !STATUS_FLAG_COMMANDS.has(command)) && !(key === 'ffprobe' && command === 'media-compare')) { options[key] = true; continue; }
-    const next = argv[index + 1];
-    if (!next || next.startsWith('--')) throw new Error(`--${key} requires a value`);
-    assign(next); index++;
+    }
   }
   return { positionals, options };
 }
@@ -116,7 +163,7 @@ Usage:
   xhs-ops boards list|notes|ensure|assign|reorder --account ALIAS [--board ID_OR_TITLE] [--title TEXT] [--specs JSON] [--notes ID,...] [--order ID,...]
   xhs-ops collections list|notes|ensure|assign|remove|delete|sort --account ALIAS [--collection ID_OR_TITLE] [--title TEXT] [--desc TEXT] [--specs JSON] [--plan JSON] [--notes ID,...] [--with-notes] [--delete-empty-unlisted]
   xhs-ops original audit|declare --account ALIAS [--days 180|--all] [--notes ID[:video|normal],...] [--plan FILE] [--limit 20] [--delay-ms 2200] [--dry-run] [--out FILE]
-  xhs-ops profile show|update --account ALIAS [--nickname TEXT] [--desc TEXT] [--red-id ID] [--gender 1|2] [--avatar FILE]
+  xhs-ops profile show --account ALIAS [--window background|foreground]
   xhs-ops comments mentions|verify|reply --account ALIAS [--pages 5] [--targets JSON_OR_FILE] [--plan JSON_OR_FILE] [--out FILE]
   xhs-ops cancel TASK_ID [--reason TEXT]
   xhs-ops supersede TASK_ID --replacement-task TASK_ID --reason TEXT
@@ -141,13 +188,7 @@ Usage:
   xhs-ops catalog inspection --account ALIAS [--limit 6]
   xhs-ops backup --out DIRECTORY
   xhs-ops restore BACKUP_DIRECTORY [--target EMPTY_DIRECTORY] [--path-mappings JSON] [--apply]
-  xhs-ops import-legacy SOURCE --account ALIAS [--source-account OLD_ALIAS] [--target DIRECTORY] [--path-mappings JSON] [--expected-digest HASH --apply]
   xhs-ops media-info FILE [--ffprobe]
-  xhs-ops media-compare LOCAL_APPROVED PLATFORM_READBACK [--output FILE]
-  xhs-ops qualify --account ALIAS [--backend-label LABEL] [--repeats N] [--limit N]
-  xhs-ops compare-qualifications FILE...
-  xhs-ops audit --account ALIAS [--limit 120]
-  xhs-ops scaffold AUDIT_JSON --out DIRECTORY [--limit 4]
   xhs-ops report [--account ALIAS] [--limit 50]
 
 Commands return JSON. The host may record an existing batch or standing
@@ -382,7 +423,7 @@ export async function main(argv = process.argv.slice(2)) {
   else if (command === 'supersede') result = await controller.supersede(requireValue(positionals[0], 'supersede TASK_ID'), {
     replacementId: requireValue(options['replacement-task'], 'supersede --replacement-task TASK_ID'), reason: requireValue(options.reason, 'supersede --reason TEXT'),
   });
-  else if (['collect', 'audit'].includes(command)) result = await controller.collect(requireValue(options.account, `${command} --account ALIAS`), integer(options.limit, 120), { audit: command === 'audit', window: options.window });
+  else if (command === 'collect') result = await controller.collect(requireValue(options.account, 'collect --account ALIAS'), integer(options.limit, 120), { window: options.window });
   else if (command === 'metrics-history') result = controller.metricsHistory({ account: requireValue(options.account, 'metrics-history --account ALIAS'), noteId: options['note-id'], limit: integer(options.limit, 50) });
   else if (command === 'catalog') {
     const [subcommand = 'list', id] = positionals;
@@ -415,47 +456,7 @@ export async function main(argv = process.argv.slice(2)) {
     const input = { backupRoot: path.resolve(requireValue(positionals[0], 'restore BACKUP_DIRECTORY')), stateRoot: path.resolve(options.target || controller.root), pathMappings: await jsonOption(options['path-mappings'], '--path-mappings', []) };
     result = options.apply ? await restoreBackup(input) : await previewRestore(input);
   }
-  else if (command === 'import-legacy') {
-    const alias = requireValue(options.account, 'import-legacy SOURCE --account ALIAS');
-    const account = options['user-id'] || options.profile ? { alias, userId: requireValue(options['user-id'], 'import-legacy SOURCE --account ALIAS --user-id ID --profile PROFILE'), profile: requireValue(options.profile, 'import-legacy SOURCE --account ALIAS --user-id ID --profile PROFILE') } : getAccount(alias);
-    const input = { source: path.resolve(requireValue(positionals[0], 'import-legacy SOURCE --account ALIAS')), stateRoot: path.resolve(options.target || controller.root), account,
-      sourceAccount: options['source-account'], pathMappings: await jsonOption(options['path-mappings'], '--path-mappings', []),
-      ...(options.apply ? { apply: true, expectedSourceDigest: requireValue(options['expected-digest'], 'import-legacy SOURCE --expected-digest HASH --apply') } : {}) };
-    result = options.apply ? await applyLegacyImport(input) : await previewLegacyImport(input);
-  }
   else if (command === 'media-info') result = { ok: true, metadata: await inspectMediaMetadata(path.resolve(requireValue(positionals[0], 'media-info FILE')), { ffprobe: Boolean(options.ffprobe) }) };
-  else if (command === 'media-compare') {
-    if (positionals.length < 2) {
-      throw new Error('Usage: xhs-ops media-compare LOCAL_APPROVED PLATFORM_READBACK');
-    }
-    const { compareVideoFiles } = await import('./lib/video-compare.mjs');
-    result = await compareVideoFiles(
-      path.resolve(positionals[0]),
-      path.resolve(positionals[1]),
-      {
-        ssimThreshold: options['ssim-threshold'],
-        audioPsnrThreshold: options['audio-psnr-threshold'],
-        durationTolerance: options['duration-tolerance'],
-        ffmpeg: options.ffmpeg,
-        ffprobe: options.ffprobe,
-        evidenceDirectory: options['evidence-dir'] || (options.output ? `${path.resolve(options.output)}.frames` : undefined),
-      },
-    );
-    if (options.output) {
-      const output = path.resolve(options.output);
-      result = { ...result, output };
-      await fs.writeFile(output, `${JSON.stringify(result, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-    }
-  }
-  else if (command === 'qualify') {
-    const { qualifyBackend } = await import('./lib/qualification.mjs');
-    result = await qualifyBackend({ accountAlias: requireValue(options.account, 'qualify --account ALIAS'), backendLabel: options['backend-label'] || 'bundled', repeats: integer(options.repeats, 3, 20), limit: integer(options.limit, 30, 1000) });
-  }
-  else if (command === 'compare-qualifications') {
-    if (!positionals.length) throw new Error('Usage: xhs-ops compare-qualifications FILE...');
-    const { compareQualifications } = await import('./lib/qualification.mjs');
-    result = await compareQualifications({ paths: positionals.map(value => path.resolve(value)) });
-  }
   else if (command === 'boards') {
     const [subcommand = 'list'] = positionals;
     const alias = requireValue(options.account, `boards ${subcommand} --account ALIAS`);
@@ -580,29 +581,11 @@ export async function main(argv = process.argv.slice(2)) {
     const alias = requireValue(options.account, `profile ${subcommand} --account ALIAS`);
     if (subcommand === 'show' || subcommand === 'read') {
       result = await controller.profileShow(alias, { window: options.window || 'background' });
-    } else if (command === 'profile' && subcommand === 'update') {
-      result = await controller.profileUpdate(alias, {
-        nickname: options.nickname || '',
-        desc: options.desc ?? null,
-        redId: options['red-id'] || '',
-        gender: options.gender || '',
-        avatar: options.avatar ? path.resolve(options.avatar) : '',
-        window: options.window || 'background',
-      });
     } else {
-      throw new Error(`Unknown profile command: ${subcommand}`);
+      throw new Error(`Unknown profile command: ${subcommand}; expected show`);
     }
   }
   else if (command === 'report') result = controller.report({ account: options.account, limit: integer(options.limit, 50) });
-  else if (command === 'scaffold') {
-    const input = requireValue(positionals[0], 'scaffold AUDIT_JSON --out DIRECTORY');
-    const audit = JSON.parse(await fs.readFile(input, 'utf8'));
-    if (!Array.isArray(audit.candidates)) throw new Error('Audit JSON must contain candidates');
-    const root = path.resolve(requireValue(options.out, 'scaffold AUDIT_JSON --out DIRECTORY'));
-    const created = [];
-    for (const row of audit.candidates.slice(0, integer(options.limit, 4))) created.push(await createReviewWorkspace({ root, row, existingNoteId: row.id }));
-    result = { ok: true, root, created };
-  }
   else if (command === 'daemon') {
     const { runDaemon } = await import('./lib/daemon.mjs');
     result = await runDaemon(options);

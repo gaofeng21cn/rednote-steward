@@ -2,11 +2,21 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { canonicalize } from 'json-canonicalize';
+import removeMarkdown from 'remove-markdown';
+import SrtParser2 from 'srt-parser-2';
 import { inspectPackage, unicodeLength } from './package.mjs';
 
 const PACK_URL = new URL('../../compliance_packs/xiaohongshu_rule195.json', import.meta.url);
+const SANITIZE_DEFAULTS_URL = new URL('../../compliance_packs/sanitize_defaults.json', import.meta.url);
 const RAW_PACK_BYTES = readFileSync(PACK_URL);
 const RAW_PACK = Object.freeze(JSON.parse(RAW_PACK_BYTES.toString('utf8')));
+const SANITIZE_DEFAULTS = Object.freeze(
+  existsSync(SANITIZE_DEFAULTS_URL)
+    ? JSON.parse(readFileSync(SANITIZE_DEFAULTS_URL, 'utf8'))
+    : {},
+);
+const SRT_PARSER = new SrtParser2();
 
 export const ACTIVE_POLICY_SHA256 = createHash('sha256').update(RAW_PACK_BYTES).digest('hex');
 export const ACTIVE_POLICY_REV = String(RAW_PACK.version || '');
@@ -26,7 +36,12 @@ export function loadCompliancePack() {
 }
 
 export function resolveActivePolicyPack({ packPath = null } = {}) {
-  const candidate = String(packPath || process.env.OPL_RULE195_PACK_PATH || '').trim();
+  const candidate = String(
+    packPath
+    || process.env.OPL_RULE195_PACK_PATH
+    || process.env.OPL_COMPLIANCE_PACK_PATH
+    || '',
+  ).trim();
   if (candidate && existsSync(candidate)) {
     const rawBytes = readFileSync(candidate);
     const parsed = JSON.parse(rawBytes.toString('utf8'));
@@ -72,12 +87,15 @@ const DEBUNK_SUFFIX_RE = new RegExp(R195.medical_superlative.debunk_suffix_patte
 const R195_DIRECT_RULES = R195.direct_rules.map((r) => [r.code, compileRule(r)]);
 const STAGE_INJECTION_VISUAL_RE = compileRule(R195.visual_surface_rule);
 
-const BROKEN_COMMA_MAP = RAW_PACK.mid_word_broken_comma_map || {};
-const BROKEN_COMMA_KEYS = Object.keys(BROKEN_COMMA_MAP).sort((a, b) => b.length - a.length);
-const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const BROKEN_COMMA_RE = BROKEN_COMMA_KEYS.length
-  ? new RegExp(BROKEN_COMMA_KEYS.map(escapeRegex).join('|'), 'g')
-  : null;
+function loadOptionalSanitizeOverlay() {
+  const overlayPath = String(process.env.OPL_COMPLIANCE_SANITIZE_OVERLAY_PATH || '').trim();
+  if (!overlayPath || !existsSync(overlayPath)) return null;
+  try {
+    return JSON.parse(readFileSync(overlayPath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
 
 const compileSanitizeRulePair = (entry) => {
   if (Array.isArray(entry) && entry[0] instanceof RegExp) {
@@ -90,8 +108,38 @@ const compileSanitizeRulePair = (entry) => {
 };
 
 const SHARED_SANITIZE_RULES = (RAW_PACK.shared_sanitize_rules || []).map(compileSanitizeRulePair);
-const MED_SANITIZE_RULES = (RAW_PACK.medical_sanitize_rules || []).map(compileSanitizeRulePair);
-const HUM_SANITIZE_RULES = (RAW_PACK.humanities_sanitize_rules || []).map(compileSanitizeRulePair);
+const DEFAULT_MED_SANITIZE_RULES = [
+  ...(RAW_PACK.medical_sanitize_rules || []),
+  ...(SANITIZE_DEFAULTS.medical_sanitize_rules || []),
+].map(compileSanitizeRulePair);
+const DEFAULT_HUM_SANITIZE_RULES = [
+  ...(RAW_PACK.humanities_sanitize_rules || []),
+  ...(SANITIZE_DEFAULTS.humanities_sanitize_rules || []),
+].map(compileSanitizeRulePair);
+
+const BROKEN_COMMA_MAP = {
+  ...(SANITIZE_DEFAULTS.mid_word_broken_comma_map || {}),
+  ...(RAW_PACK.mid_word_broken_comma_map || {}),
+};
+const BROKEN_COMMA_KEYS = Object.keys(BROKEN_COMMA_MAP).sort((a, b) => b.length - a.length);
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const BROKEN_COMMA_RE = BROKEN_COMMA_KEYS.length
+  ? new RegExp(BROKEN_COMMA_KEYS.map(escapeRegex).join('|'), 'g')
+  : null;
+
+function resolveProfileSanitizeRules(kind) {
+  const overlay = loadOptionalSanitizeOverlay();
+  if (kind === 'medical') {
+    const extra = Array.isArray(overlay?.medical_sanitize_rules)
+      ? overlay.medical_sanitize_rules.map(compileSanitizeRulePair)
+      : [];
+    return extra.length ? [...extra, ...DEFAULT_MED_SANITIZE_RULES] : DEFAULT_MED_SANITIZE_RULES;
+  }
+  const extra = Array.isArray(overlay?.humanities_sanitize_rules)
+    ? overlay.humanities_sanitize_rules.map(compileSanitizeRulePair)
+    : [];
+  return extra.length ? [...extra, ...DEFAULT_HUM_SANITIZE_RULES] : DEFAULT_HUM_SANITIZE_RULES;
+}
 
 function resolveBrandTemplate(str, brandName) {
   const resolved = String(brandName || process.env.OPL_BRAND_NAME || '科普').trim() || '科普';
@@ -110,8 +158,6 @@ export function applyCopyRewriteRules(text, rules, { brandName = '' } = {}) {
 }
 
 const SRT_TIMING_LINE_RE = /^(?:\d+|WEBVTT\b.*|\d{1,2}:\d{2}:\d{2}[,.]\d{2,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[,.]\d{2,3}.*)$/i;
-const PROTO_RE_PART = ['ht', 'tps?:\\/\\/'].join('');
-const RAW_MD_LINK_CLEAN_RE = new RegExp(`\\[([^\\]\\n]{1,80})\\]\\((?:${PROTO_RE_PART}|\\/)[^)\\s]+\\)`, 'g');
 
 export class ComplianceError extends Error {
   constructor(violations, profile = 'general') {
@@ -142,16 +188,36 @@ export function normalizeComplianceProfile(profile, fallback = 'off') {
   return value;
 }
 
+export function getBrokenCommaMap() {
+  const overlay = loadOptionalSanitizeOverlay();
+  return {
+    ...BROKEN_COMMA_MAP,
+    ...(overlay?.mid_word_broken_comma_map && typeof overlay.mid_word_broken_comma_map === 'object'
+      ? overlay.mid_word_broken_comma_map
+      : {}),
+  };
+}
+
 export function healMidWordBrokenCommas(text) {
-  if (!text || !BROKEN_COMMA_RE || !String(text).includes('，')) return String(text ?? '');
-  return String(text).replace(BROKEN_COMMA_RE, (m) => BROKEN_COMMA_MAP[m] ?? m);
+  if (!text || !String(text).includes('，')) return String(text ?? '');
+  let out = String(text);
+  const overlay = loadOptionalSanitizeOverlay();
+  if (overlay?.mid_word_broken_comma_map && typeof overlay.mid_word_broken_comma_map === 'object') {
+    for (const [k, v] of Object.entries(overlay.mid_word_broken_comma_map)) {
+      if (k && out.includes(k)) out = out.replaceAll(k, String(v));
+    }
+  }
+  if (BROKEN_COMMA_RE) {
+    out = out.replace(BROKEN_COMMA_RE, (m) => BROKEN_COMMA_MAP[m] ?? m);
+  }
+  return out;
 }
 
 export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint = '', brandName = '', extraRules = null } = {}) {
   if (!text) return String(text ?? '');
   let out = healMidWordBrokenCommas(String(text));
   out = applyCopyRewriteRules(out, SHARED_SANITIZE_RULES, { brandName });
-  out = applyCopyRewriteRules(out, MED_SANITIZE_RULES, { brandName });
+  out = applyCopyRewriteRules(out, resolveProfileSanitizeRules('medical'), { brandName });
   if (Array.isArray(extraRules) && extraRules.length) {
     out = applyCopyRewriteRules(out, extraRules, { brandName });
   }
@@ -169,18 +235,29 @@ export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint
   return out;
 }
 
+function stripMarkdownPreservingTopics(input) {
+  let out = String(input ?? '').replace(/#([^\s#]{1,40})\[话题\]#/g, '#$1');
+  const protectedTopics = [];
+  out = out.replace(/(^|\s)(#[^\s#]{1,40})/g, (_, lead, tag) => {
+    const token = `@@XHS_TOPIC_${protectedTopics.length}@@`;
+    protectedTopics.push(tag);
+    return `${lead}${token}`;
+  });
+  out = removeMarkdown(out, { stripListLeaders: false, useImgAltText: true });
+  protectedTopics.forEach((tag, idx) => {
+    out = out.replaceAll(`@@XHS_TOPIC_${idx}@@`, tag);
+  });
+  return out;
+}
+
 function sanitizeHumanitiesBlock(block, { stripMarkdown = true, brandName = '', extraRules = null } = {}) {
   if (!block) return String(block ?? '');
   let out = healMidWordBrokenCommas(String(block));
   if (stripMarkdown) {
-    out = out.replace(RAW_MD_LINK_CLEAN_RE, '$1');
-    out = out.replace(/\*\*([^*\n]{1,120})\*\*/g, '$1');
-    out = out.replace(/`([^`\n]{1,120})`/g, '$1');
-    out = out.replace(/^\s*#{1,6}\s+/gm, '');
-    out = out.replace(/#([^\s#]{1,40})\[话题\]#/g, '#$1');
+    out = stripMarkdownPreservingTopics(out);
   }
   out = applyCopyRewriteRules(out, SHARED_SANITIZE_RULES, { brandName });
-  out = applyCopyRewriteRules(out, HUM_SANITIZE_RULES, { brandName });
+  out = applyCopyRewriteRules(out, resolveProfileSanitizeRules('humanities'), { brandName });
   if (Array.isArray(extraRules) && extraRules.length) {
     out = applyCopyRewriteRules(out, extraRules, { brandName });
   }
@@ -222,7 +299,7 @@ export function sanitizeHumanitiesEditorialText(text, { maxLen = null, isSrt = f
       if (!ln.trim() || SRT_TIMING_LINE_RE.test(ln.trim())) return ln;
       return sanitizeHumanitiesBlock(ln, { stripMarkdown: false, brandName, extraRules });
     });
-    return linesOut.join('\n') + (raw.endsWith('\n') && !linesOut.at(-1)?.endsWith('\n') ? '' : '');
+    return linesOut.join('\n');
   }
   let out = sanitizeHumanitiesBlock(raw, { stripMarkdown: true, brandName, extraRules }).replace(/[ \t]{2,}/g, ' ').trim();
   if (maxLen != null && unicodeLength(out) > maxLen) {
@@ -274,7 +351,15 @@ export function sanitizeTextForProfile(
 }
 
 function stripSubtitleTimingLines(raw) {
-  return String(raw ?? '')
+  const input = String(raw ?? '');
+  if (!input.trim()) return '';
+  if (!/^\s*WEBVTT\b/i.test(input)) {
+    const cues = SRT_PARSER.fromSrt(input);
+    if (Array.isArray(cues) && cues.length > 0) {
+      return cues.map((c) => String(c.text || '').trim()).filter(Boolean).join('\n');
+    }
+  }
+  return input
     .split(/\r?\n/)
     .filter(line => {
       const t = line.trim();
@@ -490,20 +575,8 @@ export async function assertPackageCompliance(inputOrContent, { profile = 'gener
   return report;
 }
 
-function canonicalJsonValue(val) {
-  if (Array.isArray(val)) return val.map(canonicalJsonValue);
-  if (val && typeof val === 'object') {
-    const out = {};
-    for (const k of Object.keys(val).sort()) {
-      out[k] = canonicalJsonValue(val[k]);
-    }
-    return out;
-  }
-  return val;
-}
-
 export function canonicalJsonSha256(payload) {
-  const encoded = JSON.stringify(canonicalJsonValue(payload));
+  const encoded = canonicalize(payload);
   return createHash('sha256').update(encoded, 'utf8').digest('hex');
 }
 

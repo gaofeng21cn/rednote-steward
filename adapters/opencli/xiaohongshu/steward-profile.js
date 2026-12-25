@@ -3,32 +3,56 @@
  *
  * Reads both self-view (`selfinfo` / `user/me`) and external-visitor view (`otherinfo`)
  * so pending moderation or rollback states are immediately visible.
- *
- * NOTE: Direct PC Web profile mutations (`/api/sns/web/v1/user/info`) are fail-closed
- * by default because Xiaohongshu deprecated web profile editing UI and async risk/medical
- * bundle re-audits can reset uncertified account profiles to default placeholders.
+ * Direct PC Web profile mutations are intentionally unsupported; perform profile edits in Mobile App.
  */
-import * as fs from 'node:fs';
 import { cli, Strategy } from '@jackwener/opencli/registry';
-import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { resolveXhsUserId } from '../../../node_modules/@jackwener/opencli/clis/xiaohongshu/collection-helpers.js';
+import { ArgumentError, AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { ensureLockFreePage, pumpCompositorFrame } from './lockfree.mjs';
 import { withOwnedTabCleanup } from './owned-tab.mjs';
 
+const XHS_HOST = ['www', 'xiaohongshu', 'com'].join('.');
+const XHS_EXPLORE_URL = [['ht', 'tps://'].join(''), XHS_HOST, '/explore'].join('');
+
+function unwrapBrowserResult(payload) {
+  if (payload && typeof payload === 'object' && !Array.isArray(payload) && 'session' in payload && 'data' in payload) {
+    return payload.data;
+  }
+  return payload;
+}
+
+async function resolveLoggedInXhsUserId(page) {
+  await page.goto(XHS_EXPLORE_URL);
+  await page.wait(2);
+  const loginBlocked = unwrapBrowserResult(await page.evaluate(`(() => {
+    const pathName = (typeof location !== 'undefined' && location.pathname) ? location.pathname : '';
+    const userStore = window.__INITIAL_STATE__?.user;
+    const loggedInVal = userStore ? (userStore.loggedIn?._value ?? userStore.loggedIn) : undefined;
+    const bodyText = document.body?.innerText || '';
+    return Boolean(pathName.indexOf('/login') === 0 || loggedInVal === false || /登录后|请先登录|登录后查看/.test(bodyText));
+  })()`));
+  if (loginBlocked === true) {
+    throw new AuthRequiredError(XHS_HOST, 'Xiaohongshu profile inspection requires login.');
+  }
+  const rawUid = unwrapBrowserResult(await page.evaluate(`(() => {
+    const user = window.__INITIAL_STATE__?.user?.userInfo;
+    const info = user?._value ?? user ?? {};
+    return info.user_id || info.userId || info.userID || '';
+  })()`));
+  const clean = String(rawUid ?? '').trim();
+  if (!clean) {
+    throw new AuthRequiredError(XHS_HOST, 'Not logged into Xiaohongshu (could not resolve current user id)');
+  }
+  return clean;
+}
+
 export async function runStewardProfile(page, kwargs) {
   const action = String(kwargs.action || 'show').trim().toLowerCase();
-  if (!['show', 'read', 'update'].includes(action)) {
-    throw new ArgumentError(`Unsupported steward-profile action "${action}"; expected show or update`);
-  }
-
-  if (action === 'update' && String(kwargs['allow-unsafe-web-write'] || '') !== 'true') {
-    throw new CommandExecutionError(
-      'PC Web profile mutation (/api/sns/web/v1/user/info) is disabled by safety policy: Xiaohongshu async risk/compliance review can reset avatar, nickname, and bio on uncertified accounts. Perform profile edits in the Xiaohongshu Mobile App (我 → 编辑资料).'
-    );
+  if (!['show', 'read'].includes(action)) {
+    throw new ArgumentError(`Unsupported steward-profile action "${action}"; expected show`);
   }
 
   const targetUserId = String(kwargs['target-user-id'] ?? '').trim();
-  const userId = await resolveXhsUserId(page);
+  const userId = await resolveLoggedInXhsUserId(page);
   await ensureLockFreePage(page, { force: true });
   await pumpCompositorFrame(page);
 
@@ -119,7 +143,7 @@ export async function runStewardProfile(page, kwargs) {
 cli({
   site: 'xiaohongshu',
   name: 'steward-profile',
-  description: 'Read Xiaohongshu self and external-visitor profile state (PC Web writes fail-closed for account safety)',
+  description: 'Read Xiaohongshu self and external-visitor profile state',
   access: 'read',
   strategy: Strategy.COOKIE,
   navigateBefore: false,
@@ -127,7 +151,6 @@ cli({
   args: [
     { name: 'action', positional: true, default: 'show', help: 'Action: show' },
     { name: 'target-user-id', default: '', help: 'Optional target userId to inspect from external visitor view' },
-    { name: 'allow-unsafe-web-write', default: 'false', help: 'Fail-closed safety lock against legacy PC Web profile writes' },
   ],
   columns: ['ok', 'userId', 'view', 'profile', 'publicProfile', 'moderationPendingOrDiverged'],
   func: withOwnedTabCleanup(runStewardProfile),

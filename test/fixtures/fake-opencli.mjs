@@ -63,6 +63,15 @@ else if (command === 'draft-delete') {
 }
 else if (command === 'creator-notes-summary') output([{ id: '000000000000000000000001', title: 'Example', views: 500, collects: 2, comments: 7 }]);
 else if (['steward-publish','edit-note'].includes(command)) {
+  if (command === 'edit-note') {
+    const existingForBaseline = (state.notes || []).find(n => n.noteId === args[2]);
+    if (existingForBaseline && (
+      !(args.includes('--images') && existingForBaseline.mediaType === 'video')
+      && !((args.includes('--video') || args.includes('--cover')) && existingForBaseline.mediaType === 'image')
+    )) {
+      progress('selected', { kind: 'edit', noteId: args[2], baselineNote: existingForBaseline });
+    }
+  }
   if (process.env.FAKE_MODE === 'typed-error') {
     output({ error: { code: 'selector_drift', message: 'Synthetic publish control changed' } });
     process.exit(1);
@@ -184,9 +193,7 @@ else if (['steward-publish','edit-note'].includes(command)) {
     if (process.env.FAKE_MODE !== 'keep-cover') row.cover = { url: selected };
     save();
   }
-  if (process.env.FAKE_INLINE_SESSION === '1' && command === 'edit-note') {
-    progress('selected', { kind: 'edit', noteId: id, baselineNote: previous });
-  }
+
   if (['unknown','unknown-cover','keep-cover'].includes(process.env.FAKE_MODE)) { process.stderr.write('Connection lost after submission\n'); process.exitCode = 1; }
   else output([{ status: 'submitted', noteId: id,
     ...(process.env.FAKE_INLINE_SESSION === '1' && command === 'edit-note' ? { observedNote: row } : {}),

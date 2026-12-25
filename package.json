@@ -1,6 +1,6 @@
 {
   "name": "rednote-steward",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Local publishing and account operations for Xiaohongshu, with a shared CLI and MCP server.",
   "type": "module",
   "license": "Apache-2.0",
@@ -45,8 +45,18 @@
     "check:manifest": "node scripts/release-manifest.mjs --check"
   },
   "dependencies": {
+    "@jackwener/opencli": "1.8.5",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "zod": "4.6.7",
-    "@jackwener/opencli": "1.8.5"
+    "commander": "15.1.0",
+    "json-canonicalize": "3.0.1",
+    "p-queue": "10.0.0",
+    "p-retry": "9.0.0",
+    "proper-lockfile": "4.1.2",
+    "remove-markdown": "0.8.4",
+    "sharp": "0.35.6",
+    "srt-parser-2": "1.2.5",
+    "ssim.js": "5.0.1",
+    "write-file-atomic": "8.0.0",
+    "zod": "4.6.7"
   }
 }

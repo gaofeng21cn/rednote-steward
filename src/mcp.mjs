@@ -284,35 +284,9 @@ tool('state_restore', 'Preview or restore a backup into an empty state directory
   backupPath: packagePath, target: packagePath.optional(), pathMappings: z.array(z.object({ from: packagePath, to: packagePath })).default([]), apply: z.boolean().default(false),
 }, ({ backupPath, target, pathMappings, apply }) => callCli(['restore',backupPath,...(target ? ['--target',target] : []),
   '--path-mappings',JSON.stringify(pathMappings),...(apply ? ['--apply'] : [])]), { readOnly: false });
-tool('legacy_import', 'Preview or explicitly import a known legacy ledger as history. Imported unresolved records stay blocked and nothing is auto-published.', {
-  source: packagePath, account, sourceAccount: z.string().optional(), target: packagePath.optional(),
-  pathMappings: z.array(z.object({ from: packagePath, to: packagePath })).default([]), expectedDigest: z.string().optional(), apply: z.boolean().default(false),
-}, ({ source, account, sourceAccount, target, pathMappings, expectedDigest, apply }) => callCli(['import-legacy',source,'--account',account,
-  ...(sourceAccount ? ['--source-account',sourceAccount] : []),...(target ? ['--target',target] : []), '--path-mappings',JSON.stringify(pathMappings),
-  ...(expectedDigest ? ['--expected-digest',expectedDigest] : []),...(apply ? ['--apply'] : [])]), { readOnly: false });
 tool('media_info', 'Inspect local dimensions, container and optional ffprobe streams without altering approved media.', {
   path: packagePath, ffprobe: z.boolean().default(false),
 }, ({ path, ffprobe }) => callCli(['media-info',path,...(ffprobe ? ['--ffprobe'] : [])]));
-tool('media_compare', 'Compare approved video bytes with a downloaded platform readback using full-duration visual, audio and duration checks.', {
-  localPath: packagePath,
-  platformPath: packagePath,
-  ssimThreshold: z.number().min(0).max(1).default(0.995),
-  audioPsnrThreshold: z.number().min(0).default(30),
-  durationTolerance: z.number().min(0).default(0.25),
-  evidenceDirectory: packagePath.optional(),
-}, ({ localPath, platformPath, ssimThreshold, audioPsnrThreshold, durationTolerance, evidenceDirectory }) => callCli([
-  'media-compare', localPath, platformPath,
-  '--ssim-threshold', String(ssimThreshold),
-  '--audio-psnr-threshold', String(audioPsnrThreshold),
-  '--duration-tolerance', String(durationTolerance),
-  ...(evidenceDirectory ? ['--evidence-dir', evidenceDirectory] : []),
-]));
-tool('backend_qualify', 'Benchmark read-only identity and inventory probes for the explicitly selected local backend. Publishing capabilities remain untested.', {
-  account, backendLabel: z.string().default('bundled'), repeats: z.number().int().min(1).max(20).default(3), limit,
-}, ({ account, backendLabel, repeats, limit }) => callCli(['qualify','--account',account,'--backend-label',backendLabel,'--repeats',String(repeats),'--limit',String(limit)]), { readOnly: false, browser: true });
-tool('backend_compare', 'Compare saved read-only backend qualification receipts for the same hashed account/profile.', {
-  paths: z.array(packagePath).min(2).max(20),
-}, ({ paths }) => callCli(['compare-qualifications',...paths]));
 tool('drafts_audit', 'Audit creator drafts with active-task and explicit ID/title preservation whitelists.', {
   account,
   type: z.string().default('all'),
@@ -381,8 +355,6 @@ tool('queue_execute', 'Execute due authorized tasks for one bounded batch or acc
       taskIds: intended.map(task => task.id), message: 'Use tasks_list and task_get for per-task outcomes; start is not submission.' };
   } finally { await log.close(); }
 }, { readOnly: false, browser: true });
-tool('account_audit', 'Read metrics and surface review candidates for the requested account.', { account, limit, window: windowMode.optional() },
-  ({ account, limit, window }) => callCli(['audit', '--account', account, '--limit', String(limit), ...(window ? ['--window', window] : [])]), { browser: true });
 tool('queue_heal', 'Reclaim orphaned pre-submission dead-worker running tasks and release stale account write blockers safely.', {
   account: account.optional(),
 }, ({ account }) => callCli(['heal', ...(account ? ['--account', account] : [])]), { readOnly: false });

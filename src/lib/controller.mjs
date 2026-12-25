@@ -1,14 +1,13 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { openWalSqliteDb } from './sqlite-util.mjs';
 import { existsSync } from 'node:fs';
 import { reviewItem, reviewRevision } from './review.mjs';
 import { stateRoot, privateDirectory, getAccount, listAccounts } from './config.mjs';
 import { openDatabase, transaction, addEvent, rowToTask, claimTask, claimNextTask, taskPause, setTaskPhase, recordWorkerLaunch } from './db.mjs';
 import { inspectPackage, verifyFrozenPackage, normalizeText } from './package.mjs';
 import { publishArgs, editArgs, readInventory, readNote, readMetrics, runOpencli, verifiedIdentity, invalidateVerifiedIdentity, rowOf } from './opencli.mjs';
-import { auditRows, reviewCandidates } from './audit.mjs';
 import { videoSourceChanged, videoSourceIdentity } from './media.mjs';
 import { createCoverEvidence, verifyCoverEvidence, verifyRemoteCoverMatchesLocal } from './cover-evidence.mjs';
 import { acquireAccountWrite, inspectAccountOwner, resolveAccountWrite } from './owner.mjs';
@@ -19,7 +18,7 @@ import { assignBoardNotes, ensureBoards, listBoardNotes, listBoards, reorderBoar
 import { assignCollectionNotes, deleteCollections, ensureCollections, listCollectionNotes, listCollections, removeCollectionNotes, sortCollectionNotes } from './collections.mjs';
 import { auditCommentMentions, replyComments, verifyCommentThreads } from './comments.mjs';
 import { auditOriginalDeclarations, declareOriginalNotes } from './original.mjs';
-import { showProfile, updateProfile } from './profile.mjs';
+import { showProfile } from './profile.mjs';
 import { autoBindAccounts, ensureBrowserProfiles } from './browser-profiles.mjs';
 import { importInventory, catalogNotes, updateCatalogNote, consolidateCatalogNotes, catalogReceipts, upsertSeries, seriesOverview,
   inspectionCandidates, getAccountPolicy, setAccountPolicy, getInspectionCursor, setInspectionCursor } from './catalog.mjs';
@@ -262,9 +261,8 @@ export class Controller {
   database() { return openDatabase(this.dbPath); }
   withDatabase(fn) { const db = this.database(); try { return fn(db); } finally { db.close(); } }
   withReadDatabase(fn, empty = { ok: true, notes: [] }) {
-    if (!existsSync(this.dbPath)) return empty;
-    const db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: 5000 });
-    db.exec('PRAGMA busy_timeout = 5000');
+    const db = openWalSqliteDb(this.dbPath, { readOnly: true, timeout: 5000 });
+    if (!db) return empty;
     try { return fn(db); } finally { db.close(); }
   }
   init() {
@@ -306,8 +304,7 @@ export class Controller {
       return { ok: true, items: [] };
     }
     // A preview neither initializes/migrates the database nor adds review state.
-    const db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: 5000 });
-    db.exec('PRAGMA busy_timeout = 5000');
+    const db = openWalSqliteDb(this.dbPath, { readOnly: true, timeout: 5000 });
     let snapshots;
     try {
       db.exec('BEGIN');
@@ -1019,9 +1016,7 @@ export class Controller {
       this.phase(id, 'preflight');
       await verifyFrozenPackage(task);
       await verifiedIdentity(account, { window, home: this.root });
-      const useInlineEditBaseline = task.kind === 'edit'
-        && process.env.XHS_OPS_INLINE_EDIT_BASELINE !== '0'
-        && (!process.env.XHS_OPS_OPENCLI_BIN || process.env.XHS_OPS_INLINE_EDIT_BASELINE === '1');
+      const isInlineEdit = task.kind === 'edit';
       let beforeIds = null, beforeNote = null;
       const markSubmissionStarted = (resolvedBeforeIds, resolvedBeforeNote) => {
         if (writeStarted) return;
@@ -1092,24 +1087,15 @@ export class Controller {
         }
         beforeIds = rows.map(row => String(row.id));
         markSubmissionStarted(beforeIds, null);
-      } else if (!useInlineEditBaseline) {
-        beforeNote = rowOf(resultData(await readNote(task.source_note_id, account.profile, task.video || task.cover ? 'video' : 'normal', { window }), 'Pre-edit note'));
-        if (beforeNote?.noteId !== task.source_note_id) throw new Error('Pre-edit note ID mismatch');
-        if (task.images.length && beforeNote.mediaType === 'video') throw new Error('Video notes cannot replace media with images');
-        if ((task.video || task.cover) && beforeNote.mediaType !== 'video') throw new Error('Video replacement and custom covers require an existing video note');
-        if (task.cover && !task.video && !videoSourceIdentity(beforeNote.video?.src)) {
-          throw new Error('The saved video source must be readable before changing its cover');
-        }
-        markSubmissionStarted(null, beforeNote);
       }
-      this.phase(id, 'adapter_started', { prepareOnly, ...(useInlineEditBaseline ? { inlineEditBaseline: true } : {}) });
+      this.phase(id, 'adapter_started', { prepareOnly, ...(isInlineEdit ? { inlineEditBaseline: true } : {}) });
       const args = task.kind === 'edit'
         ? editArgs(task, { prepareOnly, keepTab: prepareOnly, window, coverTimeout })
         : publishArgs(task, { prepareOnly, keepTab: prepareOnly, window, coverTimeout });
       const response = await runOpencli(args, { profile: account.profile, timeoutMs: task.video || task.cover ? 1_200_000 : 300_000,
         onSpawn: pid => this.withDatabase(db => db.prepare('UPDATE tasks SET adapter_pid=? WHERE id=?').run(pid, id)),
         onProgress: event => {
-          if (useInlineEditBaseline) {
+          if (isInlineEdit) {
             if (event?.phase === 'selected' && event?.detail?.baselineNote?.noteId === task.source_note_id && !beforeNote) {
               beforeNote = event.detail.baselineNote;
               if (!writeStarted) {
@@ -1319,17 +1305,15 @@ export class Controller {
       };
       const cleanTerminalReject = !writeStarted || deletedManuscriptRejected || mediaKindMismatchRejected || securityRateLimitRejected || noteEditCapRejected;
       const state = cleanTerminalReject ? 'failed' : 'needs_review';
-      const terminalPhase = !writeStarted
-        ? 'preflight_failed'
-        : deletedManuscriptRejected
-          ? 'deleted_manuscript_requires_republish'
-          : mediaKindMismatchRejected
-            ? 'media_kind_mismatch'
-            : securityRateLimitRejected
-              ? 'security_rate_limit_300013'
-              : noteEditCapRejected
-                ? 'note_edit_cap_100024'
-                : null;
+      const terminalPhase = deletedManuscriptRejected
+        ? 'deleted_manuscript_requires_republish'
+        : mediaKindMismatchRejected
+          ? 'media_kind_mismatch'
+          : securityRateLimitRejected
+            ? 'security_rate_limit_300013'
+            : noteEditCapRejected
+              ? 'note_edit_cap_100024'
+              : (!writeStarted ? 'preflight_failed' : null);
       this.update(id, state, { last_error: error.message, last_error_code: error.code || null,
         last_error_detail_json: serialize(Object.keys(detail).length ? detail : null),
         ...(terminalPhase ? { phase: terminalPhase, phase_at: now() } : {}) }, state,
@@ -1657,7 +1641,6 @@ export class Controller {
   originalAudit(alias, options = {}) { return auditOriginalDeclarations(alias, { ...options, home: this.root }); }
   originalDeclare(alias, options = {}) { return declareOriginalNotes(alias, { ...options, home: this.root }); }
   profileShow(alias, options = {}) { return showProfile(alias, { ...options, home: this.root }); }
-  profileUpdate(alias, options = {}) { return updateProfile(alias, { ...options, home: this.root }); }
   browserEnsure(options = {}) { return ensureBrowserProfiles(options); }
   accountAutoBind(options = {}) { return autoBindAccounts(options); }
   async executeParallel({
@@ -2007,13 +1990,11 @@ export class Controller {
       reason: `Exact note is owned by verified replacement ${replacementId}; original task is superseded, not verified` });
     return { ok: true, taskId: id, state: 'superseded', replacementId, platformNoteId: noteId, verified: false, publishedByThisCall: false };
   }
-  async collect(alias, limit = 120, { audit = false, window } = {}) {
+  async collect(alias, limit = 120, { window } = {}) {
     const account = getAccount(alias);
     await verifiedIdentity(account, { window });
     const rows = resultData(await readMetrics(limit, account.profile, { window }), 'Metrics');
     if (!Array.isArray(rows)) throw new Error('Metrics did not return an array');
-    if (audit) return { ok: true, account: alias, capturedAt: now(), scanned: rows.length,
-      candidates: reviewCandidates(auditRows(rows)), policy: 'Review signals preserve the author’s intent; they do not authorize edits.' };
     const capturedAt = now();
     const current = this.withDatabase(db => rows.map(row => {
       const task = db.prepare(`SELECT id,fingerprint,state FROM tasks WHERE account_user_id=?

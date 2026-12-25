@@ -11,7 +11,7 @@
  */
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
-import { loadCompliancePack } from './compliance.mjs';
+import { getBrokenCommaMap } from './compliance.mjs';
 import { stateRoot } from './config.mjs';
 import { resolveAccountIdentity } from './collection_sync.mjs';
 import { withKernelFlock } from './flock.mjs';
@@ -262,8 +262,7 @@ export async function diagnoseEpisodeProsodyAndTypos({
   copyPath = '',
   narrationPath = '',
 } = {}) {
-  const pack = loadCompliancePack();
-  const brokenCommaMap = pack.mid_word_broken_comma_map || {};
+  const brokenCommaMap = getBrokenCommaMap();
   const brokenCommaKeys = Object.keys(brokenCommaMap);
   const cleanWords = brokenCommaKeys.map((k) => brokenCommaMap[k]).filter((w) => w && w.length >= 2);
 
