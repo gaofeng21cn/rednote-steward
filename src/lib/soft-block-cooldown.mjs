@@ -398,7 +398,14 @@ export class AccountSoftBlockStateMachine {
   getEpisodeState(
     episodeKey,
     accountId = 'default',
-    { inputDigest = null, actionKind = null, boundNoteId = null, liveBindingState = null, nowMs = Date.now() } = {},
+    {
+      inputDigest = null,
+      actionKind = null,
+      boundNoteId = null,
+      liveBindingState = null,
+      forceRepublishOnEditCap = false,
+      nowMs = Date.now(),
+    } = {},
   ) {
     const nowIso = new Date(nowMs).toISOString();
     const cleanBoundNoteId = boundNoteId ? String(boundNoteId).trim().toLowerCase() : '';
@@ -442,8 +449,12 @@ export class AccountSoftBlockStateMachine {
       }
       // Terminal monotonicity (SM-R1): published_verified is permanent for publish_new and same-digest
       // callbacks; when a newer master bundle digest arrives for an in-place swap (swap_video / swap_cover /
-      // swap_carousel), advance epoch and re-open eligibility for that upgraded digest only.
-      if (row.state === 'published_verified' && IN_PLACE_SWAP_ACTIONS.has(String(actionKind || '')) && inputDigest && row.verified_digest !== String(inputDigest)) {
+      // swap_carousel) OR mandatory compliance republish is latched, advance epoch and re-open eligibility.
+      if (
+        row.state === 'published_verified'
+        && IN_PLACE_SWAP_ACTIONS.has(String(actionKind || ''))
+        && ((inputDigest && row.verified_digest !== String(inputDigest)) || forceRepublishOnEditCap === true)
+      ) {
         const nextEpoch = Number(row.epoch) + 1;
         db.prepare(`
           UPDATE episode_guard_states
@@ -467,8 +478,11 @@ export class AccountSoftBlockStateMachine {
           eligible: allowRepublish,
         };
       }
-      // Auto-unquarantine when input_digest changes (Guardrail #3 parity)
-      if (row.state === 'quarantined' && inputDigest && row.quarantined_digest && row.quarantined_digest !== inputDigest) {
+      // Auto-unquarantine when input_digest changes or mandatory compliance republish is latched
+      if (
+        row.state === 'quarantined'
+        && ((inputDigest && row.quarantined_digest && row.quarantined_digest !== inputDigest) || forceRepublishOnEditCap === true)
+      ) {
         const nextEpoch = Number(row.epoch) + 1;
         db.prepare(`
           UPDATE episode_guard_states
@@ -506,7 +520,14 @@ export class AccountSoftBlockStateMachine {
     episodeKey,
     accountId,
     terminalState = 'published_verified',
-    { expectedEpoch = null, allowRepublishPromotion = false, verifiedDigest = null, boundNoteId = null, nowMs = Date.now() } = {},
+    {
+      expectedEpoch = null,
+      allowRepublishPromotion = false,
+      allowForceEditCapDelete = false,
+      verifiedDigest = null,
+      boundNoteId = null,
+      nowMs = Date.now(),
+    } = {},
   ) {
     if (!['published_verified', 'deleted_on_platform'].includes(terminalState)) {
       throw new Error(`Invalid terminal state: ${terminalState}`);
@@ -526,6 +547,7 @@ export class AccountSoftBlockStateMachine {
         existing
         && (
           (existing.state === 'deleted_on_platform' && terminalState === 'published_verified' && allowRepublishPromotion)
+          || (existing.state === 'published_verified' && terminalState === 'deleted_on_platform' && allowForceEditCapDelete)
           || noteRotatedFromExisting
         ),
       );

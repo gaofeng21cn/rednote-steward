@@ -15,10 +15,14 @@ import {
 import { addAccount } from '../src/lib/config.mjs';
 import { Controller } from '../src/lib/controller.mjs';
 import {
+  archiveNoteCommentsBeforeEditCapDelete,
   evaluateDailyPublishQuota,
+  evaluateEditCap100024Strategy,
   executeClaimedMatrixLease,
+  resolveMetricsForEditCap,
   runPrimaryMatrixHttpCycle,
 } from '../src/lib/daemon.mjs';
+import { MatrixHttpTaskProvider } from '../src/lib/outbox.mjs';
 import { AccountSoftBlockStateMachine } from '../src/lib/soft-block-cooldown.mjs';
 
 const TINY_PNG = Buffer.from(
@@ -794,6 +798,572 @@ test('WP-V3.2-fix: legacy quarantined 100024 auto-acks editCapLocked and converg
   } finally {
     if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
     if (prevOwner === undefined) delete process.env.XHS_OPS_OWNER_HOME; else process.env.XHS_OPS_OWNER_HOME = prevOwner;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('2x2 Edit-Cap 100024 Matrix: live single-note probe, snapshot fallback, fail-closed null, 4-tier routing, SM-R3 comment archive & published_at preservation', async () => {
+  // 1) Pure 2x2 strategy matrix checks across all 4 tiers + fail-closed null metrics
+  assert.deepEqual(
+    evaluateEditCap100024Strategy({ complianceOk: 1, forceRepublishOnEditCap: false, metrics: { views: 88, likes: 12, collects: 4, comments: 0 } }),
+    {
+      tier: 1,
+      action: 'auto_delete_republish',
+      mandatoryComplianceUpgrade: false,
+      hasMetrics: true,
+      reason: 'low_engagement_zero_comments_auto_republish',
+    },
+  );
+  assert.equal(
+    evaluateEditCap100024Strategy({ complianceOk: 0, forceRepublishOnEditCap: true, metrics: { views: 90, likes: 20, collects: 20, comments: 0 } }).action,
+    'auto_delete_republish',
+  );
+  assert.deepEqual(
+    evaluateEditCap100024Strategy({ complianceOk: 1, forceRepublishOnEditCap: false, metrics: { views: 196, likes: 3, collects: 1, comments: 5 } }),
+    {
+      tier: 2,
+      action: 'waive_preserve_aligned',
+      mandatoryComplianceUpgrade: false,
+      hasMetrics: true,
+      reason: 'routine_upgrade_preserve_engagement_watermark_waiver',
+    },
+  );
+  assert.equal(
+    evaluateEditCap100024Strategy({ complianceOk: 1, forceRepublishOnEditCap: false, metrics: null }).action,
+    'waive_preserve_aligned',
+  );
+  assert.deepEqual(
+    evaluateEditCap100024Strategy({ complianceOk: 0, forceRepublishOnEditCap: false, metrics: { views: 450, likes: 42, collects: 18, comments: 5 } }),
+    {
+      tier: 3,
+      action: 'archive_comments_and_republish',
+      mandatoryComplianceUpgrade: true,
+      hasMetrics: true,
+      reason: 'compliance_upgrade_moderate_engagement_archive_and_republish',
+    },
+  );
+  assert.deepEqual(
+    evaluateEditCap100024Strategy({ complianceOk: 1, forceRepublishOnEditCap: true, metrics: { views: 5200, likes: 240, collects: 95, comments: 12 } }),
+    {
+      tier: 4,
+      action: 'hold_viral_review',
+      mandatoryComplianceUpgrade: true,
+      hasMetrics: true,
+      reason: 'compliance_upgrade_viral_engagement_hold_for_review',
+    },
+  );
+  assert.equal(
+    evaluateEditCap100024Strategy({ complianceOk: 0, forceRepublishOnEditCap: true, metrics: { views: 1800, likes: 80, collects: 30, comments: 20 } }).action,
+    'hold_viral_review',
+  );
+  assert.equal(
+    evaluateEditCap100024Strategy({ complianceOk: 0, forceRepublishOnEditCap: false, metrics: null }).action,
+    'hold_viral_review',
+  );
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'v32b-2x2-100024-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const lockDir = path.join(tmp, 'locks');
+    await fs.mkdir(path.join(stateDir, 'ledgers', 'demo-creator', 'metrics'), { recursive: true });
+    await fs.mkdir(lockDir, { recursive: true });
+
+    const noteGraves06 = '6a9d31b8000000002601e1ff';
+    await fs.writeFile(
+      path.join(stateDir, 'ledgers', 'demo-creator', 'metrics', 'xhs_metrics_snapshot.json'),
+      JSON.stringify({
+        rows: [{ note_id: noteGraves06, views: 120, likes: 1, collects: 0, comments: 0 }],
+      }),
+      'utf8',
+    );
+
+    // 2) Live card probe overrides stale 0-comment local snapshot; fallback & fail-closed work deterministically
+    const liveProbe = await resolveMetricsForEditCap({
+      stateDir,
+      accountId: 'demo-creator',
+      noteId: noteGraves06,
+      queryTitle: '准备怀孕，先把治疗接上',
+      boundProfile: 'demo-profile',
+      runOpencliFn: async (args) => {
+        assert.equal(args[1], 'steward-card-metrics');
+        assert.equal(args[args.indexOf('--note-id') + 1], noteGraves06);
+        assert.equal(args[args.indexOf('--query') + 1], '准备怀孕，先把治疗接上');
+        return {
+          exitCode: 0,
+          json: {
+            ok: true,
+            notes: [{ id: noteGraves06, title: '准备怀孕，先把治疗接上', metrics: { views: 196, likes: 3, collects: 1, comments: 5 } }],
+          },
+        };
+      },
+    });
+    assert.equal(liveProbe.source, 'live_card_probe');
+    assert.deepEqual(liveProbe.metrics, { views: 196, likes: 3, collects: 1, comments: 5 });
+
+    const fallbackProbe = await resolveMetricsForEditCap({
+      stateDir,
+      accountId: 'demo-creator',
+      noteId: noteGraves06,
+      boundProfile: 'demo-profile',
+      runOpencliFn: async () => ({ exitCode: 1, stderr: 'browser timeout' }),
+    });
+    assert.equal(fallbackProbe.source, 'local_snapshot');
+    assert.equal(fallbackProbe.metrics.views, 120);
+
+    const failClosedProbe = await resolveMetricsForEditCap({
+      stateDir,
+      accountId: 'demo-creator',
+      noteId: '999999999999999999999999',
+      boundProfile: 'demo-profile',
+      runOpencliFn: async () => ({ exitCode: 1 }),
+    });
+    assert.equal(failClosedProbe.source, 'unavailable');
+    assert.equal(failClosedProbe.metrics, null);
+
+    // 3) End-to-end Tier 2 watermark waiver -> Outbox omits published_at -> Pre-locked Tier 3 SM-R3 comment archive before delete-note
+    const gm = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+    const stageSeed = path.join(tmp, 'seed');
+    await fs.mkdir(stageSeed, { recursive: true });
+    const coverSha = createHash('sha256').update(TINY_PNG).digest('hex');
+    const videoShaV2 = createHash('sha256').update(TINY_MP4).digest('hex');
+    await fs.writeFile(path.join(stageSeed, '封面.png'), TINY_PNG);
+    await fs.writeFile(path.join(stageSeed, 'video.mp4'), TINY_MP4);
+    await fs.writeFile(path.join(stageSeed, '小红书文案.txt'), '【标题】\n准备怀孕，先把治疗接上\n\n【正文】\n甲亢备孕科普正文。\n', 'utf8');
+    const baseBundle = {
+      schema: 'opl.content_bundle.v1',
+      media_kind: 'video',
+      title: '准备怀孕，先把治疗接上',
+      xhs_title: '准备怀孕，先把治疗接上',
+      files: { '封面.png': { sha256: coverSha }, 'video.mp4': { sha256: videoShaV2 } },
+    };
+    await fs.writeFile(path.join(stageSeed, 'bundle.json'), JSON.stringify(baseBundle), 'utf8');
+    const evalFiles = await collectBundleEvaluatedFilesSha256(stageSeed, baseBundle);
+    const bundleDoc = {
+      ...baseBundle,
+      compliance_receipt: {
+        policy_rev: ACTIVE_POLICY_REV,
+        policy_sha256: ACTIVE_POLICY_SHA256,
+        validator_ver: RULE195_VALIDATOR_VER,
+        evaluated_files_sha256: evalFiles,
+        compliance_digest: computeComplianceDigest({
+          policySha256: ACTIVE_POLICY_SHA256,
+          validatorVer: RULE195_VALIDATOR_VER,
+          title: '准备怀孕，先把治疗接上',
+          xhsTitle: '准备怀孕，先把治疗接上',
+          evaluatedFilesSha256: evalFiles,
+        }),
+      },
+    };
+    await fs.writeFile(path.join(stageSeed, 'bundle.json'), JSON.stringify(bundleDoc), 'utf8');
+
+    const hubPostedPayloads = [];
+    const realProvider = new MatrixHttpTaskProvider({
+      apiUrl: 'http://127.0.0.1:18950',
+      bearerToken: 'tok-test',
+      outboxDbPath: path.join(tmp, 'outbox.sqlite'),
+      stageRoot: tmp,
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/v1/live-bindings/ack')) {
+          hubPostedPayloads.push(JSON.parse(String(init.body)));
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (String(url).endsWith('/v1/leases/release') || String(url).endsWith('/v1/leases/heartbeat')) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      },
+    });
+    realProvider.artifacts.stageLeaseBundle = async () => {
+      const runDir = await fs.mkdtemp(path.join(tmp, 'run-stage-'));
+      for (const fn of ['封面.png', 'video.mp4', '小红书文案.txt', 'bundle.json']) {
+        await fs.copyFile(path.join(stageSeed, fn), path.join(runDir, fn));
+      }
+      return {
+        stageDir: runDir,
+        bundleDoc,
+        coverFileName: '封面.png',
+        videoFileName: 'video.mp4',
+        copyFileName: '小红书文案.txt',
+        coverSha256: coverSha,
+        videoSha256: videoShaV2,
+        filesDownloaded: ['封面.png', 'video.mp4', '小红书文案.txt', 'bundle.json'],
+        bytesDownloaded: 128,
+      };
+    };
+
+    let ingestCalls = 0;
+    let executeCalls = 0;
+    const fakeController100024 = {
+      healAccountBlockersLive: async () => ({ ok: true }),
+      healAccountBlockers: () => ({ ok: true }),
+      checkpoint: () => ({ paused: false, blockers: [], counts: {} }),
+      plan: () => ({ tasks: [] }),
+      ingest: async () => {
+        ingestCalls += 1;
+        return { ok: true, taskId: `task_100024_${ingestCalls}`, state: 'draft' };
+      },
+      approve: () => ({ ok: true }),
+      execute: async () => {
+        executeCalls += 1;
+        return {
+          ok: false,
+          taskId: `task_100024_${ingestCalls}`,
+          state: 'failed',
+          errorCode: 'note_edit_cap_100024',
+          error: '修改次数已达上限，不可继续修改 (code=100024)',
+        };
+      },
+      show: () => ({
+        task: {
+          id: `task_100024_${ingestCalls}`,
+          state: 'failed',
+          phase: 'note_edit_cap_100024',
+          last_error_code: 'note_edit_cap_100024',
+          write_started_at: '2026-12-25T07:00:00Z',
+        },
+      }),
+      cancel: async () => ({ ok: true }),
+    };
+
+    const epGraves06 = 'demo-creator:graves_paper_theatre:06_a_pregnancy_plan';
+    const accountMeta = {
+      account_id: 'demo-creator',
+      alias: 'demo',
+      profile: 'demo-profile',
+      bound: { profile: 'demo-profile' },
+      complianceProfile: 'general',
+      defaultTopics: ['医学科普'],
+      anchorTopic: '医学科普',
+    };
+
+    // Step 3A: Routine upgrade hits 100024 -> live probe finds 5 comments -> Tier 2 watermark waiver
+    const tier2Out = await executeClaimedMatrixLease({
+      lease: {
+        lease_id: 'lease-tier2-waive',
+        claim_token: 'tok-tier2',
+        episode_key: epGraves06,
+        action_kind: 'swap_video',
+        input_payload: {
+          series_id: 'graves_paper_theatre',
+          item_id: '06_a_pregnancy_plan',
+          compliance_ok: 1,
+          force_republish_on_edit_cap: false,
+          live_binding: {
+            note_id: noteGraves06,
+            live_state: 'published',
+            published_at: '2026-09-06 17:26',
+          },
+          stages: { video: { artifact_sha256: videoShaV2 }, cover: { artifact_sha256: coverSha } },
+        },
+      },
+      accountMeta,
+      matrixProvider: realProvider,
+      guardMachine: gm,
+      controller: fakeController100024,
+      stateDir,
+      lockDir,
+      sessionState: { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} },
+      runOpencliFn: async (args) => {
+        if (args[1] === 'steward-card-metrics') {
+          return {
+            exitCode: 0,
+            json: { ok: true, notes: [{ id: noteGraves06, metrics: { views: 196, likes: 3, collects: 1, comments: 5 } }] },
+          };
+        }
+        throw new Error(`Unexpected opencli command during Tier 2 waiver: ${args.join(' ')}`);
+      },
+    });
+    assert.equal(tier2Out.ok, true);
+    assert.equal(tier2Out.editCapTier, 2);
+    assert.equal(tier2Out.editCapStrategy, 'waive_preserve_aligned');
+    assert.equal(tier2Out.editCapWaivedSha256, videoShaV2);
+    assert.equal(tier2Out.editCapReviewRequired, false);
+    assert.equal(tier2Out.metricsSource, 'live_card_probe');
+    assert.equal(hubPostedPayloads.length, 1);
+    assert.equal(hubPostedPayloads[0].edit_cap_locked, true);
+    assert.equal(hubPostedPayloads[0].edit_cap_waived_sha256, videoShaV2);
+    assert.equal(hubPostedPayloads[0].edit_cap_review_required, false);
+    assert.equal('published_at' in hubPostedPayloads[0], false, 'Tier 2 waiver ack must omit published_at to preserve original 2026-09-06 17:26');
+    assert.equal(ingestCalls, 1);
+    assert.equal(executeCalls, 1);
+
+    // Step 3B: Compliance rev update breaks waiver (compliance_ok=0, force_republish_on_edit_cap=true, edit_cap_locked=1)
+    // First verify fail-closed: if comment archive fails, delete-note MUST NOT run!
+    let deleteCalls = 0;
+    const tier3ArchiveFail = await executeClaimedMatrixLease({
+      lease: {
+        lease_id: 'lease-tier3-archive-fail',
+        claim_token: 'tok-tier3-fail',
+        episode_key: epGraves06,
+        action_kind: 'swap_video',
+        input_payload: {
+          series_id: 'graves_paper_theatre',
+          item_id: '06_a_pregnancy_plan',
+          compliance_ok: 0,
+          force_republish_on_edit_cap: true,
+          live_binding: {
+            note_id: noteGraves06,
+            live_state: 'published',
+            edit_cap_locked: 1,
+          },
+          stages: { video: { artifact_sha256: videoShaV2 }, cover: { artifact_sha256: coverSha } },
+        },
+      },
+      accountMeta,
+      matrixProvider: realProvider,
+      guardMachine: gm,
+      controller: fakeController100024,
+      stateDir,
+      lockDir,
+      sessionState: { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} },
+      runOpencliFn: async (args) => {
+        if (args[1] === 'steward-card-metrics') {
+          return {
+            exitCode: 0,
+            json: { ok: true, notes: [{ id: noteGraves06, metrics: { views: 196, likes: 3, collects: 1, comments: 5 } }] },
+          };
+        }
+        if (args[1] === 'steward-comments') {
+          return { exitCode: 1, stderr: 'pinia store unavailable' };
+        }
+        if (args[1] === 'delete-note') {
+          deleteCalls += 1;
+        }
+        return { exitCode: 1 };
+      },
+    });
+    assert.equal(tier3ArchiveFail.ok, false);
+    assert.equal(deleteCalls, 0, 'delete-note must NEVER execute if comment archive fails');
+    assert.equal(ingestCalls, 1, 'Pre-locked edit_cap_locked=1 must skip doomed edit-note ingest/upload');
+    assert.equal(executeCalls, 1);
+
+    // Clear backoff and verify Tier 3 happy path: archives 5 comments to disk (SM-R3 readback) BEFORE delete-note
+    gm.resetEpisodeToEligible(epGraves06, 'demo-creator', { boundNoteId: noteGraves06, reason: 'retry_archive_ready' });
+    const orderedSteps = [];
+    const archiveFilePath = path.join(stateDir, 'ledgers', 'demo-creator', 'archived_edit_cap_comments.json');
+    const tier3Out = await executeClaimedMatrixLease({
+      lease: {
+        lease_id: 'lease-tier3-ok',
+        claim_token: 'tok-tier3-ok',
+        episode_key: epGraves06,
+        action_kind: 'swap_video',
+        input_payload: {
+          series_id: 'graves_paper_theatre',
+          item_id: '06_a_pregnancy_plan',
+          compliance_ok: 0,
+          force_republish_on_edit_cap: true,
+          live_binding: {
+            note_id: noteGraves06,
+            live_state: 'published',
+            edit_cap_locked: 1,
+          },
+          stages: { video: { artifact_sha256: videoShaV2 }, cover: { artifact_sha256: coverSha } },
+        },
+      },
+      accountMeta,
+      matrixProvider: realProvider,
+      guardMachine: gm,
+      controller: fakeController100024,
+      stateDir,
+      lockDir,
+      sessionState: { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} },
+      runOpencliFn: async (args) => {
+        if (args[1] === 'steward-card-metrics') {
+          orderedSteps.push('probe_metrics');
+          return {
+            exitCode: 0,
+            json: { ok: true, notes: [{ id: noteGraves06, metrics: { views: 196, likes: 3, collects: 1, comments: 5 } }] },
+          };
+        }
+        if (args[1] === 'steward-comments') {
+          orderedSteps.push('archive_comments');
+          return {
+            exitCode: 0,
+            json: [{
+              items: [
+                { note_id: noteGraves06, comment_id: 'c1', user_nickname: '备孕读者A', comment_content: '请问TSH降到多少可以备孕？', timestamp: 1700000001 },
+                { note_id: noteGraves06, comment_id: 'c2', user_nickname: '备孕读者B', comment_content: '太及时了感谢医生！', timestamp: 1700000002 },
+                { note_id: 'ffffffffffffffffffffffff', comment_id: 'other', user_nickname: '其他', comment_content: '无关评论' },
+              ],
+            }],
+          };
+        }
+        if (args[1] === 'delete-note') {
+          // Verify archive file ALREADY exists on disk BEFORE delete-note executes (SM-R3)
+          const preDeleteArchive = JSON.parse(await fs.readFile(archiveFilePath, 'utf8'));
+          assert.equal(preDeleteArchive.entries.length, 1);
+          assert.equal(preDeleteArchive.entries[0].comments.length, 2);
+          orderedSteps.push('delete_note');
+          deleteCalls += 1;
+          return { exitCode: 0, json: [{ status: 'deleted', note_id: noteGraves06 }] };
+        }
+        throw new Error(`Unexpected cmd: ${args.join(' ')}`);
+      },
+    });
+    assert.equal(tier3Out.ok, true);
+    assert.equal(tier3Out.preLockedFastPath, true);
+    assert.equal(tier3Out.autoDeletedEditCap100024, true);
+    assert.equal(tier3Out.editCapTier, 3);
+    assert.equal(tier3Out.editCapStrategy, 'archive_comments_and_republish');
+    assert.deepEqual(orderedSteps, ['probe_metrics', 'archive_comments', 'delete_note']);
+    assert.equal(ingestCalls, 1, 'Pre-locked fast-path still skipped doomed edit-note');
+    assert.equal(hubPostedPayloads.at(-1).action_kind, 'republish_deleted');
+    assert.equal(hubPostedPayloads.at(-1).live_state, 'deleted_on_platform');
+
+    // Step 3C: Tier 4 viral compliance hold -> parks edit_cap_review_required=true with 0 deletions
+    const noteViral = '7b9d31b8000000002601e200';
+    const tier4Out = await executeClaimedMatrixLease({
+      lease: {
+        lease_id: 'lease-tier4-viral',
+        claim_token: 'tok-tier4-viral',
+        episode_key: 'demo-creator:graves_paper_theatre:07_viral_episode',
+        action_kind: 'swap_video',
+        input_payload: {
+          series_id: 'graves_paper_theatre',
+          item_id: '07_viral_episode',
+          compliance_ok: 0,
+          force_republish_on_edit_cap: true,
+          live_binding: {
+            note_id: noteViral,
+            live_state: 'published',
+            edit_cap_locked: 1,
+          },
+          stages: { video: { artifact_sha256: videoShaV2 }, cover: { artifact_sha256: coverSha } },
+        },
+      },
+      accountMeta,
+      matrixProvider: realProvider,
+      guardMachine: gm,
+      controller: fakeController100024,
+      stateDir,
+      lockDir,
+      sessionState: { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} },
+      runOpencliFn: async (args) => {
+        if (args[1] === 'steward-card-metrics') {
+          return {
+            exitCode: 0,
+            json: { ok: true, notes: [{ id: noteViral, metrics: { views: 8900, likes: 320, collects: 140, comments: 36 } }] },
+          };
+        }
+        throw new Error(`delete-note or comments must not run on Tier 4 viral hold: ${args.join(' ')}`);
+      },
+    });
+    assert.equal(tier4Out.ok, true);
+    assert.equal(tier4Out.editCapTier, 4);
+    assert.equal(tier4Out.editCapStrategy, 'hold_viral_review');
+    assert.equal(tier4Out.editCapReviewRequired, true);
+    assert.equal(tier4Out.editCapWaivedSha256, null);
+    assert.equal(hubPostedPayloads.at(-1).edit_cap_locked, true);
+    assert.equal(hubPostedPayloads.at(-1).edit_cap_review_required, true);
+    assert.equal(hubPostedPayloads.at(-1).edit_cap_waived_sha256, null);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('SM-R4 Adversarial (a/b/c): concurrent archive flock contention, mid-flight review backoff resume, and post-terminal late callback rejection', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'v32b-smr4-2x2-'));
+  try {
+    const stateDir = path.join(tmp, 'state');
+    const lockDir = path.join(tmp, 'locks');
+    await fs.mkdir(lockDir, { recursive: true });
+    const gm = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+
+    // SM-R4(a): Concurrent contention across kernel flock on archiveNoteCommentsBeforeEditCapDelete (0 lost entries)
+    const noteA = '11111111111111111111111a';
+    const noteB = '22222222222222222222222b';
+    const noteC = '33333333333333333333333c';
+    await Promise.all([
+      archiveNoteCommentsBeforeEditCapDelete({
+        stateDir,
+        lockDir,
+        accountId: 'demo-creator',
+        boundProfile: 'demo-profile',
+        noteId: noteA,
+        episodeKey: 'demo-creator:s01:01',
+        metrics: { comments: 1 },
+        runOpencliFn: async () => ({ exitCode: 0, json: [{ items: [{ note_id: noteA, comment_id: 'ca1', comment_content: 'A' }] }] }),
+      }),
+      archiveNoteCommentsBeforeEditCapDelete({
+        stateDir,
+        lockDir,
+        accountId: 'demo-creator',
+        boundProfile: 'demo-profile',
+        noteId: noteB,
+        episodeKey: 'demo-creator:s01:02',
+        metrics: { comments: 1 },
+        runOpencliFn: async () => ({ exitCode: 0, json: [{ items: [{ note_id: noteB, comment_id: 'cb1', comment_content: 'B' }] }] }),
+      }),
+      archiveNoteCommentsBeforeEditCapDelete({
+        stateDir,
+        lockDir,
+        accountId: 'demo-creator',
+        boundProfile: 'demo-profile',
+        noteId: noteC,
+        episodeKey: 'demo-creator:s01:03',
+        metrics: { comments: 1 },
+        runOpencliFn: async () => ({ exitCode: 0, json: [{ items: [{ note_id: noteC, comment_id: 'cc1', comment_content: 'C' }] }] }),
+      }),
+    ]);
+    const archivedDoc = JSON.parse(
+      await fs.readFile(path.join(stateDir, 'ledgers', 'demo-creator', 'archived_edit_cap_comments.json'), 'utf8'),
+    );
+    assert.equal(archivedDoc.entries.length, 3, 'Concurrent flock writers must serialize cleanly with zero lost note archives');
+
+    // SM-R4(b): Mid-flight interrupted delete (note_in_review_retry_later) parks in retry_backoff and resumes idempotently
+    const epResume = 'demo-creator:s01:08_resume';
+    const t0 = Date.parse('2026-12-25T08:00:00Z');
+    const errReview = new Error('note_delete_pending_review auto-delete unconfirmed');
+    errReview.code = 'note_delete_pending_review';
+    const midFlight = gm.recordOutcome({
+      accountId: 'demo-creator',
+      episodeKey: epResume,
+      inputDigest: 'dig-resume',
+      actionName: 'swap_video',
+      boundNoteId: noteA,
+      error: errReview,
+      nowMs: t0,
+    });
+    assert.equal(midFlight.accountAction, 'defer_delete_until_review_clears');
+    assert.equal(gm.getEpisodeState(epResume, 'demo-creator', { nowMs: t0 + 60_000 }).eligible, false);
+    const resumed = gm.getEpisodeState(epResume, 'demo-creator', { nowMs: t0 + 6 * 60_000 });
+    assert.equal(resumed.eligible, true, 'After review backoff expires, episode must idempotently resume to eligible');
+
+    // SM-R4(c): Post-terminal out-of-order late event / stale epoch callback leaves terminal state strictly intact
+    const sealed = gm.sealEpisodeTerminal(epResume, 'demo-creator', 'published_verified', {
+      verifiedDigest: 'dig-waived-v2',
+      boundNoteId: noteA,
+      nowMs: t0 + 7 * 60_000,
+    });
+    assert.equal(sealed.sealed, true);
+    assert.equal(sealed.state, 'published_verified');
+
+    const lateQuarantine = gm.quarantineEpisode(epResume, 'demo-creator', {
+      inputDigest: 'dig-waived-v2',
+      reason: 'late_out_of_order_error',
+      nowMs: t0 + 8 * 60_000,
+    });
+    assert.equal(lateQuarantine.rejectedPostTerminal, true);
+
+    const lateFailure = gm.recordOutcome({
+      accountId: 'demo-creator',
+      episodeKey: epResume,
+      inputDigest: 'dig-waived-v2',
+      actionName: 'swap_video',
+      expectedEpisodeEpoch: 1,
+      error: new Error('late stale worker failure'),
+      nowMs: t0 + 8 * 60_000,
+    });
+    assert.equal(lateFailure.rejectedPostTerminal, true);
+
+    const lateDeleteWithoutForce = gm.sealEpisodeTerminal(epResume, 'demo-creator', 'deleted_on_platform', {
+      boundNoteId: noteA,
+      allowForceEditCapDelete: false,
+      nowMs: t0 + 9 * 60_000,
+    });
+    assert.equal(lateDeleteWithoutForce.unchanged, true);
+    assert.equal(lateDeleteWithoutForce.state, 'published_verified');
+  } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });

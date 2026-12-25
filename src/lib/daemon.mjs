@@ -678,6 +678,21 @@ export async function healAccountQueueBeforeDispatch(controller, alias, { stageR
   } catch {}
 }
 
+function normalizeEngagementRow(r) {
+  if (!r || typeof r !== 'object') return null;
+  const src = (r.metrics && typeof r.metrics === 'object') ? r.metrics : r;
+  const toInt = (val) => {
+    const n = Number(val ?? 0);
+    return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
+  };
+  return {
+    views: toInt(src.views ?? src.view_count ?? src.read_count),
+    likes: toInt(src.likes ?? src.liked_count ?? src.like_count),
+    collects: toInt(src.collects ?? src.collected_count ?? src.collect_count),
+    comments: toInt(src.comments ?? src.comment_count),
+  };
+}
+
 export async function lookupMetricsForEditCap({ stateDir, accountId, noteId, matrixRoot = process.env.OPL_MATRIX_ROOT || null } = {}) {
   const targetId = String(noteId || '').trim().toLowerCase();
   if (!accountId || !/^[a-f0-9]{24}$/.test(targetId)) return null;
@@ -700,19 +715,241 @@ export async function lookupMetricsForEditCap({ stateDir, accountId, noteId, mat
     for (const r of rows) {
       if (!r || typeof r !== 'object') continue;
       if (String(r.note_id || r.id || '').trim().toLowerCase() !== targetId) continue;
-      const toInt = (val) => {
-        const n = Number(val ?? 0);
-        return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
-      };
-      return {
-        views: toInt(r.views ?? r.view_count ?? r.read_count),
-        likes: toInt(r.likes ?? r.liked_count ?? r.like_count),
-        collects: toInt(r.collects ?? r.collected_count ?? r.collect_count),
-        comments: toInt(r.comments ?? r.comment_count),
-      };
+      return normalizeEngagementRow(r);
     }
   }
   return null;
+}
+
+export async function resolveMetricsForEditCap({
+  stateDir,
+  accountId,
+  noteId,
+  queryTitle = '',
+  boundProfile = null,
+  windowMode = 'background',
+  runOpencliFn = runOpencli,
+  matrixRoot = process.env.OPL_MATRIX_ROOT || null,
+} = {}) {
+  const targetId = String(noteId || '').trim().toLowerCase();
+  if (!accountId || !/^[a-f0-9]{24}$/.test(targetId)) {
+    return { metrics: null, source: 'unavailable' };
+  }
+  if (boundProfile && typeof runOpencliFn === 'function') {
+    const queryKw = String(queryTitle || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/[？?！!。，,、：:；;]+$/g, '')
+      .trim()
+      .slice(0, 12);
+    try {
+      const probeArgs = [
+        'xiaohongshu',
+        'steward-card-metrics',
+        '--note-id',
+        targetId,
+        ...(queryKw ? ['--query', queryKw] : []),
+        '--window',
+        windowMode,
+        '-f',
+        'json',
+      ];
+      const probeRes = await runOpencliFn(probeArgs, { timeoutMs: 45_000, profile: boundProfile });
+      if (probeRes?.exitCode === 0 && probeRes?.json) {
+        const unwrapped = Array.isArray(probeRes.json) ? probeRes.json[0] : probeRes.json;
+        const noteList = Array.isArray(unwrapped?.notes)
+          ? unwrapped.notes
+          : (Array.isArray(probeRes.json) ? probeRes.json : []);
+        const hit = noteList.find(
+          (n) => n && typeof n === 'object' && String(n.id || n.note_id || '').trim().toLowerCase() === targetId,
+        );
+        if (hit) {
+          const parsed = normalizeEngagementRow(hit);
+          if (parsed) {
+            return { metrics: parsed, source: 'live_card_probe' };
+          }
+        }
+      }
+    } catch {}
+  }
+  const snapMetrics = await lookupMetricsForEditCap({ stateDir, accountId, noteId: targetId, matrixRoot });
+  if (snapMetrics) {
+    return { metrics: snapMetrics, source: 'local_snapshot' };
+  }
+  return { metrics: null, source: 'unavailable' };
+}
+
+export function evaluateEditCap100024Strategy({
+  complianceOk = 1,
+  forceRepublishOnEditCap = false,
+  metrics = null,
+} = {}) {
+  const mandatoryComplianceUpgrade = Number(complianceOk ?? 1) === 0 || forceRepublishOnEditCap === true;
+  const hasMetrics = Boolean(
+    metrics
+    && typeof metrics === 'object'
+    && Number.isFinite(Number(metrics.comments))
+    && Number.isFinite(Number(metrics.likes))
+    && Number.isFinite(Number(metrics.collects)),
+  );
+  if (!hasMetrics) {
+    if (!mandatoryComplianceUpgrade) {
+      return {
+        tier: 2,
+        action: 'waive_preserve_aligned',
+        mandatoryComplianceUpgrade: false,
+        hasMetrics: false,
+        reason: 'routine_upgrade_metrics_unavailable_fail_closed_waiver',
+      };
+    }
+    return {
+      tier: 4,
+      action: 'hold_viral_review',
+      mandatoryComplianceUpgrade: true,
+      hasMetrics: false,
+      reason: 'compliance_upgrade_metrics_unavailable_fail_closed_review',
+    };
+  }
+  const comments = Math.max(0, Math.trunc(Number(metrics.comments)));
+  const likes = Math.max(0, Math.trunc(Number(metrics.likes)));
+  const collects = Math.max(0, Math.trunc(Number(metrics.collects)));
+  if (comments === 0 && likes <= 20 && collects <= 20) {
+    return {
+      tier: 1,
+      action: 'auto_delete_republish',
+      mandatoryComplianceUpgrade,
+      hasMetrics: true,
+      reason: 'low_engagement_zero_comments_auto_republish',
+    };
+  }
+  if (!mandatoryComplianceUpgrade) {
+    return {
+      tier: 2,
+      action: 'waive_preserve_aligned',
+      mandatoryComplianceUpgrade: false,
+      hasMetrics: true,
+      reason: 'routine_upgrade_preserve_engagement_watermark_waiver',
+    };
+  }
+  if (comments >= 1 && comments < 20 && likes < 200 && collects < 200) {
+    return {
+      tier: 3,
+      action: 'archive_comments_and_republish',
+      mandatoryComplianceUpgrade: true,
+      hasMetrics: true,
+      reason: 'compliance_upgrade_moderate_engagement_archive_and_republish',
+    };
+  }
+  return {
+    tier: 4,
+    action: 'hold_viral_review',
+    mandatoryComplianceUpgrade: true,
+    hasMetrics: true,
+    reason: 'compliance_upgrade_viral_engagement_hold_for_review',
+  };
+}
+
+export async function archiveNoteCommentsBeforeEditCapDelete({
+  stateDir,
+  lockDir,
+  accountId,
+  boundProfile,
+  noteId,
+  episodeKey,
+  title = '',
+  metrics = null,
+  windowMode = 'background',
+  runOpencliFn = runOpencli,
+} = {}) {
+  const targetId = String(noteId || '').trim().toLowerCase();
+  if (!stateDir || !lockDir || !accountId || !boundProfile || !/^[a-f0-9]{24}$/.test(targetId)) {
+    const argErr = new Error(`note_edit_cap_100024 comment archive missing required context for ${targetId || 'unknown'}`);
+    argErr.code = 'note_edit_cap_100024';
+    throw argErr;
+  }
+  const probeRes = await runOpencliFn(
+    ['xiaohongshu', 'steward-comments', 'mentions', '--pages', '5', '--window', windowMode, '-f', 'json'],
+    { timeoutMs: 60_000, profile: boundProfile },
+  );
+  const payload = Array.isArray(probeRes?.json) ? probeRes.json[0] : probeRes?.json;
+  if (probeRes?.exitCode !== 0 || !payload || typeof payload !== 'object' || payload.error) {
+    const probeErr = new Error(
+      `note_edit_cap_100024 comment archive probe failed for ${targetId}: exit=${probeRes?.exitCode} err=${payload?.error || 'invalid_payload'}`,
+    );
+    probeErr.code = 'note_edit_cap_100024';
+    throw probeErr;
+  }
+  const rawItems = Array.isArray(payload.items) ? payload.items : [];
+  const matchedComments = rawItems
+    .filter((it) => it && typeof it === 'object' && String(it.note_id || '').trim().toLowerCase() === targetId)
+    .map((it) => ({
+      comment_id: String(it.comment_id || ''),
+      notification_id: String(it.notification_id || ''),
+      user_id: String(it.user_id || ''),
+      user_nickname: String(it.user_nickname || ''),
+      comment_content: String(it.comment_content || ''),
+      target_comment: String(it.target_comment || ''),
+      timestamp: Number(it.timestamp || 0),
+      note_xsec_token: String(it.note_xsec_token || ''),
+    }));
+
+  const archivePath = path.join(stateDir, 'ledgers', accountId, 'archived_edit_cap_comments.json');
+  const safeAcct = String(accountId).replace(/[^A-Za-z0-9_.-]/g, '_');
+  const lockPath = path.join(lockDir, `comment-archive-${safeAcct}.flock`);
+  const archivedAt = utcNowIso();
+  await withKernelFlock(lockPath, { nonBlocking: false, timeoutMs: 10_000, ownerTag: `comment-archive:${accountId}` }, async () => {
+    const existingDoc = (await readJsonSafe(archivePath, null)) || {
+      schema: 'rednote.archived_edit_cap_comments.v1',
+      account_id: accountId,
+      entries: [],
+    };
+    const entries = Array.isArray(existingDoc.entries) ? existingDoc.entries : [];
+    const prevEntry = entries.find((e) => e && String(e.note_id || '').toLowerCase() === targetId);
+    const mergedMap = new Map();
+    for (const oldC of (prevEntry?.comments || [])) {
+      const key = String(oldC?.comment_id || oldC?.notification_id || JSON.stringify(oldC));
+      mergedMap.set(key, oldC);
+    }
+    for (const newC of matchedComments) {
+      const key = String(newC?.comment_id || newC?.notification_id || JSON.stringify(newC));
+      mergedMap.set(key, newC);
+    }
+    const mergedComments = [...mergedMap.values()];
+    const nextEntries = entries.filter((e) => !e || String(e.note_id || '').toLowerCase() !== targetId);
+    nextEntries.push({
+      note_id: targetId,
+      episode_key: String(episodeKey || ''),
+      account_id: accountId,
+      note_title: String(title || ''),
+      metrics_at_archive: metrics,
+      expected_comment_count: Number(metrics?.comments ?? 0),
+      archived_comments_count: mergedComments.length,
+      archived_at: archivedAt,
+      comments: mergedComments,
+    });
+    const nextDoc = {
+      schema: 'rednote.archived_edit_cap_comments.v1',
+      account_id: accountId,
+      updated_at: archivedAt,
+      entries: nextEntries,
+    };
+    await atomicWriteJsonFile(archivePath, nextDoc);
+    // SM-R3 mandatory disk readback verification before allowing destructive delete-note
+    const verifyDoc = await readJsonSafe(archivePath, null);
+    const verifiedEntry = Array.isArray(verifyDoc?.entries)
+      ? verifyDoc.entries.find((e) => e && String(e.note_id || '').toLowerCase() === targetId && e.episode_key === String(episodeKey || ''))
+      : null;
+    if (!verifiedEntry || !Array.isArray(verifiedEntry.comments)) {
+      const rbErr = new Error(`SM-R3 readback verification failed for comment archive ${archivePath} on ${targetId}`);
+      rbErr.code = 'note_edit_cap_100024';
+      throw rbErr;
+    }
+  });
+  return {
+    archivePath,
+    archivedCommentsCount: matchedComments.length,
+    archivedAt,
+  };
 }
 
 async function updateRuntimeLedgerMirror({
@@ -1071,6 +1308,7 @@ export async function executeClaimedMatrixLease({
   dryRun = false,
   verifyCoverSsimFn = null,
   enablePostPublishHooks = true,
+  runOpencliFn = runOpencli,
 }) {
   const leaseId = String(lease.lease_id || '');
   const claimToken = String(lease.claim_token || '');
@@ -1084,9 +1322,14 @@ export async function executeClaimedMatrixLease({
   const isCarouselSwap = actionKind === 'swap_carousel';
   const isEditAction = actionKind === 'swap_cover' || actionKind === 'swap_video' || isCarouselSwap;
   const isCoverOnly = actionKind === 'swap_cover';
+  const complianceOk = payload.compliance_ok === undefined || payload.compliance_ok === null
+    ? 1
+    : Number(payload.compliance_ok);
+  const forceRepublishOnEditCap = Boolean(payload.force_republish_on_edit_cap) || complianceOk === 0;
   const inputDigest = String(
-    payload?.stages?.video?.artifact_sha256
-    || payload?.stages?.cover?.artifact_sha256
+    (isCoverOnly
+      ? (payload?.stages?.cover?.artifact_sha256 || payload?.stages?.video?.artifact_sha256)
+      : (payload?.stages?.video?.artifact_sha256 || payload?.stages?.cover?.artifact_sha256))
     || lease.artifact_uri
     || 'matrix-v3-digest',
   );
@@ -1096,6 +1339,7 @@ export async function executeClaimedMatrixLease({
     actionKind,
     boundNoteId: sourceNoteId || null,
     liveBindingState: String(liveBinding.live_state || ''),
+    forceRepublishOnEditCap: Boolean(liveBinding.edit_cap_review_required) ? false : forceRepublishOnEditCap,
   });
   if (!epGuard.eligible) {
     const lastErrStr = String(epGuard.lastError || '');
@@ -1103,6 +1347,7 @@ export async function executeClaimedMatrixLease({
     if (
       epGuard.state === 'quarantined'
       && isEditCap100024
+      && !forceRepublishOnEditCap
       && /^[a-f0-9]{24}$/.test(sourceNoteId)
       && leaseId
       && claimToken
@@ -1117,10 +1362,11 @@ export async function executeClaimedMatrixLease({
           actionKind,
         },
         {
-          idempotencyKey: `editcap100024:${accountId}:${episodeKey}:${sourceNoteId}`,
+          idempotencyKey: `editcap100024:${accountId}:${episodeKey}:${sourceNoteId}:${inputDigest.slice(0, 16)}`,
           liveState: 'published',
           noteId: sourceNoteId,
           editCapLocked: true,
+          editCapWaivedSha256: inputDigest,
         },
       ).catch(() => ({ ok: false, acked: false }));
       if (isEditCapLockAckAccepted(lockAck)) {
@@ -1133,6 +1379,7 @@ export async function executeClaimedMatrixLease({
           skipped: true,
           preservedEditCap100024: true,
           editCapLockedAcked: true,
+          editCapWaivedSha256: inputDigest,
           leaseId,
           episodeKey,
           accountId,
@@ -1357,7 +1604,257 @@ export async function executeClaimedMatrixLease({
       };
     }
 
+    const targetWaiverSha256 = isCoverOnly
+      ? String(staged.coverSha256 || payload?.stages?.cover?.artifact_sha256 || inputDigest)
+      : String(staged.videoSha256 || payload?.stages?.video?.artifact_sha256 || staged.coverSha256 || inputDigest);
+
+    const resolveEditCap100024 = async ({ failedTask = null, taskIdForLedger = null, preLockedFastPath = false } = {}) => {
+      const boundProfile = accountMeta?.profile || accountMeta?.bound?.profile || null;
+      let baselineTitle = '';
+      if (failedTask?.baseline_note_json) {
+        try {
+          const parsedBaseline = typeof failedTask.baseline_note_json === 'string'
+            ? JSON.parse(failedTask.baseline_note_json)
+            : failedTask.baseline_note_json;
+          baselineTitle = String(parsedBaseline?.title || '').trim();
+        } catch {}
+      }
+      const probeQueryTitle = baselineTitle || copy.title || String(payload.title || '');
+      const { metrics, source: metricsSource } = await resolveMetricsForEditCap({
+        stateDir,
+        accountId,
+        noteId: sourceNoteId,
+        queryTitle: probeQueryTitle,
+        boundProfile,
+        windowMode: 'background',
+        runOpencliFn,
+      });
+      const strategy = evaluateEditCap100024Strategy({
+        complianceOk,
+        forceRepublishOnEditCap,
+        metrics,
+      });
+
+      const canExecutePlatformDelete = Boolean(
+        !dryRun
+        && boundProfile
+        && /^[a-f0-9]{24}$/.test(sourceNoteId)
+        && (strategy.action === 'auto_delete_republish' || strategy.action === 'archive_comments_and_republish'),
+      );
+
+      if (!canExecutePlatformDelete) {
+        const effectiveStrategy = (strategy.action === 'auto_delete_republish' || strategy.action === 'archive_comments_and_republish')
+          ? (
+            strategy.mandatoryComplianceUpgrade
+              ? { ...strategy, tier: 4, action: 'hold_viral_review', reason: 'compliance_upgrade_missing_profile_fail_closed_review' }
+              : { ...strategy, tier: 2, action: 'waive_preserve_aligned', reason: 'routine_upgrade_missing_profile_fail_closed_waiver' }
+          )
+          : strategy;
+        const isReviewHold = effectiveStrategy.action === 'hold_viral_review';
+        let lockAck = null;
+        if (/^[a-f0-9]{24}$/.test(sourceNoteId) && leaseId && claimToken && typeof matrixProvider.acknowledgeTask === 'function') {
+          const idemTag = isReviewHold
+            ? `editcap100024:review:${accountId}:${episodeKey}:${sourceNoteId}:${leaseId}`
+            : `editcap100024:waive:${accountId}:${episodeKey}:${sourceNoteId}:${targetWaiverSha256.slice(0, 16)}`;
+          lockAck = await matrixProvider.acknowledgeTask(
+            {
+              leaseId,
+              claimToken,
+              episodeKey,
+              accountId,
+              actionKind,
+            },
+            {
+              idempotencyKey: idemTag,
+              liveState: 'published',
+              noteId: sourceNoteId,
+              editCapLocked: true,
+              editCapWaivedSha256: isReviewHold ? null : targetWaiverSha256,
+              editCapReviewRequired: isReviewHold,
+            },
+          ).catch(() => ({ ok: false, acked: false }));
+        }
+        if (isEditCapLockAckAccepted(lockAck)) {
+          guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
+            verifiedDigest: targetWaiverSha256,
+            boundNoteId: sourceNoteId,
+          });
+          return {
+            ok: true,
+            skipped: true,
+            preLockedFastPath,
+            preservedEditCap100024: true,
+            editCapLockedAcked: true,
+            editCapTier: effectiveStrategy.tier,
+            editCapStrategy: effectiveStrategy.action,
+            editCapWaivedSha256: isReviewHold ? null : targetWaiverSha256,
+            editCapReviewRequired: isReviewHold,
+            metrics,
+            metricsSource,
+            classification: {
+              kind: 'soft_block',
+              category: 'note_edit_cap_100024',
+              quarantineEpisode: false,
+              pauseAccountOnly: false,
+            },
+            reason: effectiveStrategy.reason,
+            leaseId,
+            episodeKey,
+            accountId,
+            alias,
+            actionKind,
+            noteId: sourceNoteId,
+            outboxAck: lockAck,
+          };
+        }
+        guardMachine.quarantineEpisode(episodeKey, accountId, {
+          inputDigest,
+          reason: `note_edit_cap_100024_${effectiveStrategy.reason}`,
+          boundNoteId: sourceNoteId || null,
+        });
+        if (leaseId && claimToken) {
+          await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
+        }
+        return {
+          ok: false,
+          skipped: true,
+          preLockedFastPath,
+          preservedEditCap100024: true,
+          editCapTier: effectiveStrategy.tier,
+          editCapStrategy: effectiveStrategy.action,
+          metrics,
+          metricsSource,
+          classification: {
+            kind: 'soft_block',
+            category: 'note_edit_cap_100024',
+            quarantineEpisode: false,
+            pauseAccountOnly: false,
+          },
+          reason: effectiveStrategy.reason,
+          leaseId,
+          episodeKey,
+          accountId,
+          alias,
+          actionKind,
+          noteId: sourceNoteId,
+        };
+      }
+
+      let commentArchiveReceipt = null;
+      if (strategy.action === 'archive_comments_and_republish') {
+        commentArchiveReceipt = await archiveNoteCommentsBeforeEditCapDelete({
+          stateDir,
+          lockDir,
+          accountId,
+          boundProfile,
+          noteId: sourceNoteId,
+          episodeKey,
+          title: baselineTitle || copy.title,
+          metrics,
+          windowMode: 'background',
+          runOpencliFn,
+        });
+      }
+
+      const normQuery = (raw) => String(raw || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/[？?！!。，,、：:；;]+$/g, '')
+        .trim()
+        .slice(0, 12);
+      const queryCandidates = [];
+      for (const cand of [baselineTitle, copy.title]) {
+        const q = normQuery(cand);
+        if (q && !queryCandidates.includes(q)) queryCandidates.push(q);
+      }
+      if (!queryCandidates.length) queryCandidates.push('');
+
+      let delRes = null;
+      let delRow = null;
+      let deletedConfirmed = false;
+      for (let qi = 0; qi < queryCandidates.length; qi += 1) {
+        const queryKw = queryCandidates[qi];
+        const delArgs = [
+          'xiaohongshu',
+          'delete-note',
+          sourceNoteId,
+          ...(queryKw ? ['--query', queryKw] : []),
+          '--execute',
+          '--max-scrolls',
+          '60',
+          '--window',
+          windowMode,
+          '-f',
+          'json',
+        ];
+        delRes = await runOpencliFn(delArgs, { timeoutMs: 120_000, profile: boundProfile });
+        delRow = Array.isArray(delRes?.json) ? delRes.json[0] : delRes?.json;
+        deletedConfirmed = delRes?.exitCode === 0 && String(delRow?.status || '').toLowerCase() === 'deleted';
+        if (deletedConfirmed) break;
+        const diagText = `${delRes?.stderr || ''}\n${delRes?.stdout || ''}`;
+        if (/note_in_review_retry_later/i.test(diagText)) break;
+        if (delRes?.exitCode !== 66) break;
+      }
+      if (!deletedConfirmed) {
+        const diagText = `${delRes?.stderr || ''}\n${delRes?.stdout || ''}`;
+        const isPendingReviewOrMissing = delRes?.exitCode === 66
+          || /note_in_review_retry_later|审核中|not found in 已发布|not visible in the 已发布/i.test(diagText);
+        const errPrefix = isPendingReviewOrMissing ? 'note_delete_pending_review' : 'note_edit_cap_100024';
+        const delErr = new Error(
+          `${errPrefix} auto-delete unconfirmed for ${sourceNoteId}: exit=${delRes?.exitCode} status=${delRow?.status || 'unknown'}`,
+        );
+        delErr.code = errPrefix;
+        throw delErr;
+      }
+
+      guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', {
+        boundNoteId: sourceNoteId || null,
+        allowForceEditCapDelete: true,
+      });
+      await updateRuntimeLedgerMirror({
+        stateDir,
+        lockDir,
+        accountId,
+        accountMeta,
+        lease,
+        actionKind: 'republish_deleted',
+        noteId: sourceNoteId,
+        taskId: taskIdForLedger,
+        title: copy.title,
+        topics: copy.topics,
+        durationSec: durSec,
+        videoSha256: staged.videoSha256,
+        coverSha256: staged.coverSha256,
+        liveState: 'deleted_on_platform',
+      });
+      const ackDeleted = await matrixProvider.acknowledgeTask(
+        { leaseId, claimToken, episodeKey, accountId, actionKind: 'republish_deleted' },
+        { liveState: 'deleted_on_platform', noteId: sourceNoteId, publishedAt: utcNowIso() },
+      );
+      return {
+        ok: true,
+        preLockedFastPath,
+        autoDeletedEditCap100024: true,
+        editCapTier: strategy.tier,
+        editCapStrategy: strategy.action,
+        commentArchiveReceipt,
+        metrics,
+        metricsSource,
+        leaseId,
+        episodeKey,
+        accountId,
+        alias,
+        actionKind,
+        noteId: sourceNoteId,
+        outboxAck: ackDeleted,
+      };
+    };
+
     await healAccountQueueBeforeDispatch(controller, alias, { stageRoot: resolvedStageRoot });
+
+    if (isEditAction && Boolean(liveBinding.edit_cap_locked)) {
+      return await resolveEditCap100024({ preLockedFastPath: true });
+    }
 
     const batchId = `mwp4_${actionKind}_${accountId.replace(/[^A-Za-z0-9_]/g, '_')}`;
     const ing = await controller.ingest(postJsonPath, {
@@ -1408,7 +1905,10 @@ export async function executeClaimedMatrixLease({
 
       if (isEditAction && (errCode === 'deleted_manuscript_requires_republish' || DELETED_NOTE_SIGNAL_RE.test(errMsg))) {
         const delAckAction = isCarouselSwap ? 'swap_carousel' : 'republish_deleted';
-        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', { boundNoteId: sourceNoteId || null });
+        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', {
+          boundNoteId: sourceNoteId || null,
+          allowForceEditCapDelete: true,
+        });
         await updateRuntimeLedgerMirror({
           stateDir,
           lockDir,
@@ -1486,186 +1986,7 @@ export async function executeClaimedMatrixLease({
         if (['draft', 'queued', 'paused', 'needs_review'].includes(failedTask?.state) && !failedTask?.write_started_at) {
           await controller.cancel(taskId, { reason: 'Aborting edit task on code=100024 edit cap' }).catch(() => {});
         }
-
-        const metrics = await lookupMetricsForEditCap({ stateDir, accountId, noteId: sourceNoteId });
-        const boundProfile = accountMeta?.profile || accountMeta?.bound?.profile || null;
-        const canAutoDelete = Boolean(
-          !dryRun
-          && metrics
-          && metrics.likes <= 20
-          && metrics.collects <= 20
-          && metrics.comments === 0
-          && boundProfile
-          && /^[a-f0-9]{24}$/.test(sourceNoteId),
-        );
-        if (!canAutoDelete) {
-          let lockAck = null;
-          if (/^[a-f0-9]{24}$/.test(sourceNoteId) && leaseId && claimToken && typeof matrixProvider.acknowledgeTask === 'function') {
-            lockAck = await matrixProvider.acknowledgeTask(
-              {
-                leaseId,
-                claimToken,
-                episodeKey,
-                accountId,
-                actionKind,
-              },
-              {
-                idempotencyKey: `editcap100024:${accountId}:${episodeKey}:${sourceNoteId}`,
-                liveState: 'published',
-                noteId: sourceNoteId,
-                editCapLocked: true,
-              },
-            ).catch(() => ({ ok: false, acked: false }));
-          }
-          if (isEditCapLockAckAccepted(lockAck)) {
-            guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
-              verifiedDigest: inputDigest,
-              boundNoteId: sourceNoteId,
-            });
-            return {
-              ok: true,
-              skipped: true,
-              preservedEditCap100024: true,
-              editCapLockedAcked: true,
-              classification: {
-                kind: 'soft_block',
-                category: 'note_edit_cap_100024',
-                quarantineEpisode: false,
-                pauseAccountOnly: false,
-              },
-              reason: 'note_edit_cap_100024_preserve_high_engagement',
-              metrics,
-              leaseId,
-              episodeKey,
-              accountId,
-              alias,
-              actionKind,
-              noteId: sourceNoteId,
-              outboxAck: lockAck,
-            };
-          }
-          guardMachine.quarantineEpisode(episodeKey, accountId, {
-            inputDigest,
-            reason: 'note_edit_cap_100024_preserve_high_engagement',
-            boundNoteId: sourceNoteId || null,
-          });
-          if (leaseId && claimToken) {
-            await matrixProvider.heartbeatLease(leaseId, claimToken, { extendSec: 3600 }).catch(() => {});
-          }
-          return {
-            ok: false,
-            skipped: true,
-            preservedEditCap100024: true,
-            classification: {
-              kind: 'soft_block',
-              category: 'note_edit_cap_100024',
-              quarantineEpisode: false,
-              pauseAccountOnly: false,
-            },
-            reason: 'note_edit_cap_100024_preserve_high_engagement',
-            metrics,
-            leaseId,
-            episodeKey,
-            accountId,
-            alias,
-            actionKind,
-            noteId: sourceNoteId,
-          };
-        }
-
-        const normQuery = (raw) => String(raw || '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .replace(/[？?！!。，,、：:；;]+$/g, '')
-          .trim()
-          .slice(0, 12);
-        let baselineTitle = '';
-        if (failedTask?.baseline_note_json) {
-          try {
-            const parsedBaseline = typeof failedTask.baseline_note_json === 'string'
-              ? JSON.parse(failedTask.baseline_note_json)
-              : failedTask.baseline_note_json;
-            baselineTitle = String(parsedBaseline?.title || '').trim();
-          } catch {}
-        }
-        const queryCandidates = [];
-        for (const cand of [baselineTitle, copy.title]) {
-          const q = normQuery(cand);
-          if (q && !queryCandidates.includes(q)) queryCandidates.push(q);
-        }
-        if (!queryCandidates.length) queryCandidates.push('');
-
-        let delRes = null;
-        let delRow = null;
-        let deletedConfirmed = false;
-        for (let qi = 0; qi < queryCandidates.length; qi += 1) {
-          const queryKw = queryCandidates[qi];
-          const delArgs = [
-            'xiaohongshu',
-            'delete-note',
-            sourceNoteId,
-            ...(queryKw ? ['--query', queryKw] : []),
-            '--execute',
-            '--max-scrolls',
-            '60',
-            '--window',
-            windowMode,
-            '-f',
-            'json',
-          ];
-          delRes = await runOpencli(delArgs, { timeoutMs: 120_000, profile: boundProfile });
-          delRow = Array.isArray(delRes?.json) ? delRes.json[0] : delRes?.json;
-          deletedConfirmed = delRes?.exitCode === 0 && String(delRow?.status || '').toLowerCase() === 'deleted';
-          if (deletedConfirmed) break;
-          const diagText = `${delRes?.stderr || ''}\n${delRes?.stdout || ''}`;
-          if (/note_in_review_retry_later/i.test(diagText)) break;
-          if (delRes?.exitCode !== 66) break;
-        }
-        if (!deletedConfirmed) {
-          const diagText = `${delRes?.stderr || ''}\n${delRes?.stdout || ''}`;
-          const isPendingReviewOrMissing = delRes?.exitCode === 66
-            || /note_in_review_retry_later|审核中|not found in 已发布|not visible in the 已发布/i.test(diagText);
-          const errPrefix = isPendingReviewOrMissing ? 'note_delete_pending_review' : 'note_edit_cap_100024';
-          const delErr = new Error(
-            `${errPrefix} auto-delete unconfirmed for ${sourceNoteId}: exit=${delRes?.exitCode} status=${delRow?.status || 'unknown'}`,
-          );
-          delErr.code = errPrefix;
-          throw delErr;
-        }
-
-        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', { boundNoteId: sourceNoteId || null });
-        await updateRuntimeLedgerMirror({
-          stateDir,
-          lockDir,
-          accountId,
-          accountMeta,
-          lease,
-          actionKind: 'republish_deleted',
-          noteId: sourceNoteId,
-          taskId,
-          title: copy.title,
-          topics: copy.topics,
-          durationSec: durSec,
-          videoSha256: staged.videoSha256,
-          coverSha256: staged.coverSha256,
-          liveState: 'deleted_on_platform',
-        });
-        const ackDeleted = await matrixProvider.acknowledgeTask(
-          { leaseId, claimToken, episodeKey, accountId, actionKind: 'republish_deleted' },
-          { liveState: 'deleted_on_platform', noteId: sourceNoteId, publishedAt: utcNowIso() },
-        );
-        return {
-          ok: true,
-          autoDeletedEditCap100024: true,
-          metrics,
-          leaseId,
-          episodeKey,
-          accountId,
-          alias,
-          actionKind,
-          noteId: sourceNoteId,
-          outboxAck: ackDeleted,
-        };
+        return await resolveEditCap100024({ failedTask, taskIdForLedger: taskId, preLockedFastPath: false });
       }
 
       // Check live reconcile before declaring failure if write had already started (`SM-R3`),
