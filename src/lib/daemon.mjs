@@ -1048,6 +1048,16 @@ function classifyPublishDefectCode(errorOrText) {
   return 'publish_content_defect';
 }
 
+function isEditCapLockAckAccepted(ack) {
+  return Boolean(
+    ack
+    && (
+      (Number(ack.delivered || 0) > 0 && Number(ack.rejected || 0) === 0)
+      || (ack.ok === true && ack.acked !== false)
+    ),
+  );
+}
+
 export async function executeClaimedMatrixLease({
   lease,
   accountMeta,
@@ -1113,7 +1123,7 @@ export async function executeClaimedMatrixLease({
           editCapLocked: true,
         },
       ).catch(() => ({ ok: false, acked: false }));
-      if (lockAck?.ok && (lockAck?.acked !== false)) {
+      if (isEditCapLockAckAccepted(lockAck)) {
         guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
           verifiedDigest: inputDigest,
           boundNoteId: sourceNoteId,
@@ -1507,7 +1517,7 @@ export async function executeClaimedMatrixLease({
               },
             ).catch(() => ({ ok: false, acked: false }));
           }
-          if (lockAck?.ok && (lockAck?.acked !== false)) {
+          if (isEditCapLockAckAccepted(lockAck)) {
             guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
               verifiedDigest: inputDigest,
               boundNoteId: sourceNoteId,
