@@ -53,6 +53,9 @@ if (cmd === 'edit-note') {
   const hasVideo = args.includes('--video');
   const hasCover = args.includes('--cover');
   const prev = state.notes.find((n) => n.noteId === nid);
+  if (prev && process.env.XHS_OPS_PROGRESS === '1') {
+    process.stderr.write('@@REDNOTE_PROGRESS@@' + JSON.stringify({ phase: 'selected', detail: { kind: 'edit', noteId: nid, baselineNote: prev } }) + '\\n');
+  }
   const topics = opt('--topics').split(',').filter(Boolean).map((name, i) => ({ id: 't' + (i + 1), name }));
 
   if (!hasVideo && hasCover) {
@@ -200,7 +203,6 @@ test('WP-V3.2-5 (5B & 5C): swap_video skips repairCover when cover unchanged & S
     process.env.XHS_OPS_OWNER_HOME = ownerDir;
     process.env.XHS_OPS_OPENCLI_BIN = binPath;
     process.env.SYNTH_STATE_FILE = stateFile;
-    process.env.XHS_OPS_INLINE_EDIT_BASELINE = '0';
     addAccount({ alias: 'demo', userId: 'demo-uid-001', profile: 'demo-profile', name: 'Demo Creator' });
 
     const noteIdA = 'aaaaaaaaaaaaaaaaaaaaaaaa';

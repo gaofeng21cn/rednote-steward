@@ -127,8 +127,6 @@ XHS_OPS_HOME="$HOME/.local/share/rednote-steward-restored" xhs-ops restore ./ste
 旧 xhs-ops SQLite 或 schema-3 JSON ledger 先预览再导入。多账号文件要明确选择 `source-account`；预览会校验媒体映射并返回 source digest。应用时必须使用该次预览的 digest 和明确的目标目录；历史任务保留历史状态，未决任务保留 `needs_review`，不会授权或发布：
 
 ```bash
-xhs-ops import-legacy ./old-ledger.json --account travel
-xhs-ops import-legacy ./old-ledger.json --account travel --target "$HOME/.local/share/rednote-steward-migrated" \
   --expected-digest SOURCE_DIGEST --apply
 ```
 
@@ -137,7 +135,6 @@ xhs-ops import-legacy ./old-ledger.json --account travel --target "$HOME/.local/
 平台资源路径变化时，先下载同 ID 回读视频，再与已批准的本机视频做内容比较：
 
 ```bash
-xhs-ops media-compare /绝对路径/本机成片.mp4 /绝对路径/平台回读.mp4 \
   --output ./平台视频比较.json
 ```
 
@@ -154,8 +151,6 @@ OpenCLI、Browser Bridge 和账号能力随 release manifest 记录。升级后�
 升级固定浏览器运行时前，先对真实账号和后端做只读资格检查并比较结果。资格检查不会发布测试内容：
 
 ```bash
-xhs-ops qualify --account travel --backend-label bundled --repeats 3
-xhs-ops compare-qualifications ./qualification-a.json ./qualification-b.json
 ```
 
 

@@ -14,7 +14,8 @@ import {
   computeComplianceDigest,
   verifyBundleComplianceAdmission,
 } from '../src/lib/compliance.mjs';
-import { ArtifactGatewayClient } from '../src/lib/outbox.mjs';
+import { ArtifactGatewayClient, buildPublishIdempotencyKey, resolveOutboxDbPath } from '../src/lib/outbox.mjs';
+import { loadCompliancePack } from '../src/lib/compliance.mjs';
 
 function makeTinyJpeg() {
   return Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
@@ -72,7 +73,9 @@ async function buildFixtureBundle(tmpRoot, { copyText, srtText, policySha256 = A
 }
 
 test('V3.2 Publish Admission Gate verifies fresh receipt and blocks stale/tampered Rule #195 bundles', async () => {
-  assert.equal(ACTIVE_POLICY_REV, '2026.12.24-rev1.7');
+  assert.equal(ACTIVE_POLICY_REV, '2026.12.24-rev2.0');
+  const rawPackStr = JSON.stringify(loadCompliancePack());
+  assert.equal(rawPackStr.includes('replacement_py'), false);
   assert.equal(ACTIVE_POLICY_SHA256.length, 64);
 
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'rednote-v32-gate-'));
@@ -132,5 +135,38 @@ test('V3.2 Publish Admission Gate verifies fresh receipt and blocks stale/tamper
     );
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Cross-language 7-field RFC 8785 Outbox idempotency key & default opl-publisher DB path parity', () => {
+  const key = buildPublishIdempotencyKey({
+    accountId: 'acct_demo',
+    episodeKey: 'acct_demo:series_01:ep_02',
+    actionKind: 'swap_video',
+    leaseId: 'lease_abc123',
+    noteId: '68542ecd000000001c032755',
+    liveVideoSha256: '1111222233334444555566667777888899990000aaaabbbbccccdddd',
+    liveCoverSha256: 'aaaabbbbccccddddeeeeffff00001111222233334444555566667777',
+  });
+  assert.equal(key, 'puback:acct_demo:swap_video:110b71f01984e5905f971adb');
+  const keyDifferentLease = buildPublishIdempotencyKey({
+    accountId: 'acct_demo',
+    episodeKey: 'acct_demo:series_01:ep_02',
+    actionKind: 'swap_video',
+    leaseId: 'lease_xyz789',
+    noteId: '68542ecd000000001c032755',
+    liveVideoSha256: '1111222233334444555566667777888899990000aaaabbbbccccdddd',
+    liveCoverSha256: 'aaaabbbbccccddddeeeeffff00001111222233334444555566667777',
+  });
+  assert.notEqual(key, keyDifferentLease);
+  const prevA = process.env.OPL_OUTBOX_DB;
+  const prevB = process.env.OPL_PUB_OUTBOX_DB;
+  try {
+    delete process.env.OPL_OUTBOX_DB;
+    delete process.env.OPL_PUB_OUTBOX_DB;
+    assert.ok(resolveOutboxDbPath().endsWith('/.local/share/opl-publisher/state_outbox.sqlite'));
+  } finally {
+    if (prevA !== undefined) process.env.OPL_OUTBOX_DB = prevA;
+    if (prevB !== undefined) process.env.OPL_PUB_OUTBOX_DB = prevB;
   }
 });

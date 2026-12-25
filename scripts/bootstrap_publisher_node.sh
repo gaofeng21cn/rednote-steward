@@ -40,7 +40,7 @@ IFS=',' read -r -a SLOTS <<< "${ACCOUNTS_SLOTS}"
 for s in "${SLOTS[@]}"; do
   [ -n "$s" ] && mkdir -p "${PROFILES_ROOT}/${s}"
 done
-mkdir -p "$HOME/xhs-ops-runtime/runs" "$HOME/.local/share/rednote-steward" "$HOME/.local/share/opl-pub03" "$HOME/Library/LaunchAgents"
+mkdir -p "$HOME/xhs-ops-runtime/runs" "$HOME/.local/share/rednote-steward" "$HOME/.local/share/opl-publisher" "$HOME/Library/LaunchAgents"
 xhs-ops installation status --json
 REMOTE
 

@@ -18,6 +18,7 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import PQueue from 'p-queue';
 import { runBoardSyncForAccount } from './board_sync.mjs';
 import { runCollectionSyncForAccount } from './collection_sync.mjs';
 import {
@@ -1755,7 +1756,7 @@ export async function executeClaimedMatrixLease({
       await healAccountQueueBeforeDispatch(controller, alias, { stageRoot: resolvedStageRoot }).catch(() => {});
     }
     if (outcome?.classification?.category === 'security_rate_limit_300013' && outcome?.cooldownUntil) {
-      const sbFlag = path.join(os.tmpdir(), `opl-pub03-softblock-${String(accountId || 'default').replace(/[^A-Za-z0-9_.-]+/g, '_')}.active`);
+      const sbFlag = path.join(os.tmpdir(), `opl-publisher-softblock-${String(accountId || 'default').replace(/[^A-Za-z0-9_.-]+/g, '_')}.active`);
       await atomicWriteJsonFile(sbFlag, {
         account_id: accountId,
         reason: 'security_rate_limit_300013',
@@ -1931,10 +1932,11 @@ export async function runPrimaryMatrixHttpCycle({
       nowMs,
     });
     const guardSt = guardMachine.getAccountState(aid, { nowMs });
-    const extSbPath = useSharedPub03Locks
-      ? path.join(os.tmpdir(), `opl-pub03-softblock-${String(aid || 'default').replace(/[^A-Za-z0-9_.-]+/g, '_')}.active`)
+    const safeAid = String(aid || 'default').replace(/[^A-Za-z0-9_.-]+/g, '_');
+    const extSbDoc = useSharedPub03Locks
+      ? ((await readJsonSafe(path.join(os.tmpdir(), `opl-publisher-softblock-${safeAid}.active`), null))
+        || (await readJsonSafe(path.join(os.tmpdir(), `opl-pub03-softblock-${safeAid}.active`), null)))
       : null;
-    const extSbDoc = extSbPath ? await readJsonSafe(extSbPath, null) : null;
     let extSbUntilIso = null;
     if (extSbDoc && typeof extSbDoc === 'object') {
       const rMs = extSbDoc.resume_at
@@ -2035,7 +2037,8 @@ export async function runPrimaryMatrixHttpCycle({
 
   if (matrixProvider.client.configured && eligibleAccounts.length) {
     // Dispatch concurrently across isolated account Chrome profiles under per-account OS flock()
-    const perAccountOutcomes = await Promise.all(eligibleAccounts.map(async ({ aid, adoc, canPublishNew, canRepublishDeleted }) => {
+    const accountDispatchQueue = new PQueue({ concurrency: Math.max(1, eligibleAccounts.length) });
+    const perAccountOutcomes = await Promise.all(eligibleAccounts.map(({ aid, adoc, canPublishNew, canRepublishDeleted }) => accountDispatchQueue.add(async () => {
       const pacingTargetMs = minWriteIntervalMs != null
         ? Number(minWriteIntervalMs)
         : (45_000 + Math.floor(Math.random() * 10_000));
@@ -2117,7 +2120,7 @@ export async function runPrimaryMatrixHttpCycle({
       } finally {
         await multiLock.release();
       }
-    }));
+    })));
 
     for (const item of perAccountOutcomes) {
       if (item) executionResults.push(item);

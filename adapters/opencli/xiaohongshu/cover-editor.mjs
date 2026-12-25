@@ -223,36 +223,30 @@ function selectionStateScript(filename, previousSources, action = 'read') {
     if (!visible(dialog)) return null;
     const input = document.querySelector(${JSON.stringify(INPUT_SELECTOR)});
     if (input && (!dialog.contains(input) || (input.files?.length > 0 && input.files[0]?.name !== ${JSON.stringify(filename)}))) return null;
-    const thumbnail = Array.from(dialog.querySelectorAll('img')).find(img => {
+    const freshPreview = Array.from(dialog.querySelectorAll('img')).find(img => {
       const source = img.currentSrc || img.src || '';
-      return (img.classList?.contains('uploaded-thumbnail-img') || source.startsWith('blob:')) &&
-        source && img.complete && img.naturalWidth > 0 && !${JSON.stringify(previousSources)}.includes(source);
+      return source.startsWith('blob:') && img.complete && img.naturalWidth > 0 && !${JSON.stringify(previousSources)}.includes(source);
     });
     const dialogButtons = Array.from(dialog.querySelectorAll('button, [role="button"]'));
     const clearBtn = dialogButtons.find(el => visible(el) && el.getAttribute?.('aria-label') === '清除已上传封面')
       || (typeof dialog.querySelector === 'function'
         ? (() => { const el = dialog.querySelector('[aria-label="清除已上传封面"]'); return visible(el) ? el : null; })()
         : null);
-    if (!thumbnail && !clearBtn) return null;
+    if (!freshPreview && !clearBtn) return null;
     const buttons = dialogButtons
       .filter(el => visible(el) && !el.disabled && !(typeof el.hasAttribute === 'function' && el.hasAttribute('disabled')) &&
         el.getAttribute?.('aria-disabled') !== 'true' && /^(确定|完成|保存)$/.test((el.innerText || '').trim()));
     if (buttons.length !== 1) return null;
-    if (thumbnail) {
-      ${action === 'select' ? "if (typeof thumbnail.click === 'function') thumbnail.click();" : action === 'confirm' ? 'buttons[0].click();' : ''}
-      ${action === 'locate-thumbnail' ? "thumbnail.setAttribute?.('data-steward-cover-choice', 'true');" : ''}
-    } else {
-      ${action === 'confirm' ? 'buttons[0].click();' : ''}
-    }
+    ${action === 'confirm' ? 'buttons[0].click();' : ''}
     ${action === 'locate-confirm' ? "buttons[0].setAttribute?.('data-steward-cover-confirm', 'true');" : ''}
-    const thumbSrc = thumbnail ? (thumbnail.currentSrc || thumbnail.src) : 'mojito-canvas-uploaded';
+    const thumbSrc = freshPreview ? (freshPreview.currentSrc || freshPreview.src) : 'mojito-canvas-uploaded';
     return {
       filename: ${JSON.stringify(filename)},
-      hasThumbnail: Boolean(thumbnail),
-      editorMode: thumbnail ? 'legacy' : 'mojito',
+      hasThumbnail: Boolean(freshPreview),
+      editorMode: 'mojito',
       thumbnailSource: thumbSrc,
       fileSelectionEvidence: input ? 'file-input' : (clearBtn ? 'mojito-clear-button-and-ready' : 'attachment-acknowledged-and-fresh-thumbnail'),
-      thumbnailSelected: ${action === 'select'} && Boolean(thumbnail),
+      thumbnailSelected: true,
       confirmationClicked: ${action === 'confirm'},
     };
   })()`;
@@ -551,14 +545,9 @@ export async function applyCover(page, cover, {
     }, 240_000, 500, 'operator cover choice');
     selected = { ...choice, confirmationClicked: true, selectionMode: 'operator-review' };
   } else if (nativeClickEnabled) {
-    // Trusted CDP pointer clicks avoid Vue/React discarding synthetic DOM .click() selections.
-    const choice = await page.evaluate(selectionStateScript(filename, previousSources, 'locate-thumbnail'));
+    const choice = await page.evaluate(selectionStateScript(filename, previousSources));
     if (!choice) throw new CommandExecutionError('The uploaded cover choice is unavailable');
-    if (choice.hasThumbnail) {
-      await page.click('[data-steward-cover-choice="true"]');
-      await page.wait({ time: 0.5 });
-    } else if (typeof page.cdp === 'function') {
-      // Let Mojito's cropper canvas finish decoding and painting the uploaded file under lock screen.
+    if (typeof page.cdp === 'function') {
       await pumpCompositorFrame(page);
       await page.wait({ time: 0.6 });
       await pumpCompositorFrame(page);
@@ -569,14 +558,7 @@ export async function applyCover(page, cover, {
     await pumpCompositorFrame(page);
     selected = { ...choice, thumbnailSelected: true, confirmationClicked: true, selectionMode: 'cdp-native' };
   } else {
-    const readyState = await page.evaluate(selectionStateScript(filename, previousSources));
-    if (readyState?.hasThumbnail) {
-      const picked = await page.evaluate(selectionStateScript(filename, previousSources, 'select'));
-      if (!picked?.thumbnailSelected) {
-        throw new CommandExecutionError('The newly uploaded cover thumbnail could not be selected');
-      }
-      await page.wait({ time: 1 });
-    } else if (typeof page.cdp === 'function') {
+    if (typeof page.cdp === 'function') {
       await pumpCompositorFrame(page);
       await page.wait({ time: 0.6 });
       await pumpCompositorFrame(page);

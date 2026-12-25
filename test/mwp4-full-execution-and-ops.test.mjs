@@ -1080,7 +1080,7 @@ test('M-WP4 production hardening: virtual cover.jpg stage tolerance, empty read-
 
   const bearerToken = 'tok-harden-2026';
   const servers = await startLocalJsonAndArtifactServers({ token: bearerToken, bundles, leasesQueue });
-  const sbFlag = path.join(os.tmpdir(), 'opl-pub03-softblock-unit-test-300013.active');
+  const sbFlag = path.join(os.tmpdir(), 'opl-publisher-softblock-unit-test-300013.active');
 
   try {
     // 1. Empty 0-byte SQLite file must not throw on read-only pendingCount()

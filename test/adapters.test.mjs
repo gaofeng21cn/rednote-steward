@@ -1196,11 +1196,11 @@ function createPublishCoverPage({ revertAfterReapply = false, quotaToast = '' } 
       if (source.includes('[data-steward-cover-preview]')) return '[data-steward-cover-preview="true"]';
       if (source.includes('const entries = Array.from')) return { count: 1, visible: [true] };
       if (source.includes('cover-edit-entry-text')) { dialogOpen = true; return { clicked: true, target: 'cover-edit-entry' }; }
-      if (source.includes('uploaded-thumbnail-img')) {
+      if (source.includes('mojito-canvas-uploaded')) {
         return {
           filename: 'cover.png',
           hasThumbnail: true,
-          editorMode: 'legacy',
+          editorMode: 'mojito',
           thumbnailSource: 'blob:thumb',
           fileSelectionEvidence: 'file-input',
           thumbnailSelected: true,

@@ -126,3 +126,35 @@ test('bound browser cover hashing rejects failed or oversized reads', async () =
     await assert.rejects(readCoverHash(page, 'https://sns.xhscdn.com/cover.png'), /cover download failed|cover size/);
   }
 });
+
+test('in-process sharp + ssim.js compares real PNG/JPEG covers and structural mismatches with zero subprocesses', async () => {
+  const { default: sharp } = await import('sharp');
+  const width = 256;
+  const height = 192;
+  const hStripes = Buffer.alloc(width * height * 3);
+  const vStripes = Buffer.alloc(width * height * 3);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = (y * width + x) * 3;
+      const hOn = Math.floor(y / 16) % 2 === 0;
+      hStripes[idx] = hOn ? 240 : 20;
+      hStripes[idx + 1] = hOn ? 220 : 30;
+      hStripes[idx + 2] = hOn ? 180 : 40;
+      const vOn = Math.floor(x / 16) % 2 === 0;
+      vStripes[idx] = vOn ? 15 : 235;
+      vStripes[idx + 1] = vOn ? 230 : 25;
+      vStripes[idx + 2] = vOn ? 40 : 210;
+    }
+  }
+  const basePng = await sharp(hStripes, { raw: { width, height, channels: 3 } }).png().toBuffer();
+  const reencodedJpeg = await sharp(basePng).jpeg({ quality: 92 }).toBuffer();
+  const sameAspect = await compareCoverImages(basePng, reencodedJpeg);
+  assert.equal(sameAspect.method, 'image-ssim');
+  assert.equal(sameAspect.matched, true);
+  assert.ok(sameAspect.score >= 0.95);
+
+  const differentPng = await sharp(vStripes, { raw: { width, height, channels: 3 } }).png().toBuffer();
+  const mismatch = await compareCoverImages(basePng, differentPng);
+  assert.equal(mismatch.matched, false);
+  assert.ok(mismatch.score < 0.5);
+});

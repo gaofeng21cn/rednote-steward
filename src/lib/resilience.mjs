@@ -6,6 +6,23 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import pRetry from 'p-retry';
+
+export async function retryWithExponentialBackoff(taskFn, {
+  retries = 2,
+  minTimeout = 500,
+  maxTimeout = 10_000,
+  onFailedAttempt = null,
+} = {}) {
+  return pRetry(taskFn, {
+    retries,
+    factor: 2,
+    minTimeout,
+    maxTimeout,
+    randomize: true,
+    ...(typeof onFailedAttempt === 'function' ? { onFailedAttempt } : {}),
+  });
+}
 
 export const CREATOR_SEMANTIC_ANCHORS = Object.freeze({
   titleSelectors: [

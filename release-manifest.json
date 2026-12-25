@@ -2,20 +2,30 @@
   "schemaVersion": 1,
   "packageFormat": "opl.package.v2",
   "product": "rednote-steward",
-  "version": "0.8.0",
-  "sourceRevision": "9bec76c85dbeabdb1d2a6983fd04a3ced85d6a6a",
+  "version": "0.9.0",
+  "sourceRevision": "5e165ba90607f9d5ec9dc2e39bb235abc1606df0",
   "sourceDirty": true,
-  "generatedAt": "2026-12-25T00:17:29.396Z",
+  "generatedAt": "2026-12-25T01:11:54.838Z",
   "content": {
     "algorithm": "sha256",
     "canonicalization": "ordered_path_length_file_length_bytes",
-    "digest": "sha256:7735f2ed7a1da135014ade47e148190a4e9bb2da6cd5fa74302c080fb34ed61e",
-    "files": 111
+    "digest": "sha256:4e4b902957766ec27957781816aadc3df544d6bd07b8b0c7d060fc6d06ea6457",
+    "files": 105
   },
   "dependencies": {
+    "@jackwener/opencli": "1.8.5",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "zod": "4.6.7",
-    "@jackwener/opencli": "1.8.5"
+    "commander": "15.1.0",
+    "json-canonicalize": "3.0.1",
+    "p-queue": "10.0.0",
+    "p-retry": "9.0.0",
+    "proper-lockfile": "4.1.2",
+    "remove-markdown": "0.8.4",
+    "sharp": "0.35.6",
+    "srt-parser-2": "1.2.5",
+    "ssim.js": "5.0.1",
+    "write-file-atomic": "8.0.0",
+    "zod": "4.6.7"
   },
   "browserBridge": {
     "version": "1.0.26",

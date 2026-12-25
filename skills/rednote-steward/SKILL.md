@@ -66,7 +66,6 @@ For prepared medical or educational videos, use the approved media, cover, copy,
 When the existing video editor supports replacement, use an `edit` package with the same
 `sourceNoteId`, `video`, and optional `cover`. Read the video editor with `noteType: "video"`
 or `--note-type video`. Record the saved resource change separately from content agreement.
-Use `media_compare` / `media-compare` with the frozen local video and the downloaded same-note
 readback when checking the saved version: it compares SHA-256, duration, full-duration
 2 fps image samples and normalized audio. Review low-score frame evidence and keep
 `review_required` results unresolved. Preserve the active composer and reconcile an

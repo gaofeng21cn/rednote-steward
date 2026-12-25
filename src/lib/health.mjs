@@ -8,8 +8,7 @@ import { buildIdentity, readJson, PACKAGE_ROOT } from './build.mjs';
 import { getAccount, listAccounts, stateRoot } from './config.mjs';
 import { runOpencli, verifiedIdentity } from './opencli.mjs';
 import { inspectAccountOwner } from './owner.mjs';
-import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { openWalSqliteDb } from './sqlite-util.mjs';
 
 const exec = promisify(execFile);
 
@@ -39,41 +38,6 @@ function ownedTabBridgeCompatibility(version) {
   }
   return { state: comparison >= 0 ? 'compatible' : 'unavailable', minimumVersion: OWNED_TAB_MINIMUM_BRIDGE,
     observedVersion: observed };
-}
-
-const identityHash = value => createHash('sha256').update(String(value)).digest('hex');
-async function latestQualification({ home, account, build, browser }) {
-  if (!account) return { state: 'not_requested', capturedAt: null, capabilities: {} };
-  const directory = path.join(home, 'qualification');
-  let entries;
-  try { entries = await fs.readdir(directory, { withFileTypes: true }); }
-  catch (error) { if (error.code === 'ENOENT') return { state: 'absent', capturedAt: null, capabilities: {} }; throw error; }
-  const receipts = [];
-  for (const entry of entries.filter(item => item.isFile() && item.name.endsWith('.json')).slice(-1000)) {
-    const receiptPath = path.join(directory, entry.name);
-    try {
-      if ((await fs.stat(receiptPath)).size > 2 * 1024 * 1024) continue;
-      const receipt = await readJson(receiptPath);
-      if (receipt?.kind !== 'rednote-backend-qualification' || receipt.schemaVersion !== 1 ||
-        receipt.accountUserIdHash !== identityHash(account.userId) || receipt.profileHash !== identityHash(account.profile) ||
-        !Number.isFinite(Date.parse(receipt.generatedAt))) continue;
-      receipts.push({ receipt, receiptPath });
-    } catch { /* A partial or unsupported receipt is not qualification evidence. */ }
-  }
-  const latest = receipts.sort((a, b) => Date.parse(b.receipt.generatedAt) - Date.parse(a.receipt.generatedAt))[0];
-  if (!latest) return { state: 'absent', capturedAt: null, capabilities: {} };
-  const { receipt, receiptPath } = latest;
-  const reasons = [];
-  if (receipt.contentDigest !== build.content.digest) reasons.push('content_digest_changed');
-  const runtime = { node: process.version, platform: process.platform, arch: process.arch };
-  for (const [key, value] of Object.entries(runtime)) if (receipt.runtime?.[key] !== value) reasons.push(`runtime_${key}_changed`);
-  for (const [receiptKey, browserKey] of [['observedCliVersion', 'cliVersion'], ['observedDaemonVersion', 'daemonVersion'], ['observedBridgeVersion', 'extensionVersion']]) {
-    if (!receipt[receiptKey] || !browser[browserKey]) reasons.push(`${browserKey}_unknown`);
-    else if (receipt[receiptKey] !== browser[browserKey]) reasons.push(`${browserKey}_changed`);
-  }
-  const capabilities = Object.fromEntries(['readProfile', 'readInventory', 'readNote'].map(name => [name,
-    ['supported', 'unavailable', 'unknown'].includes(receipt.capabilities?.[name]) ? receipt.capabilities[name] : 'unknown']));
-  return { state: reasons.length ? 'stale' : 'current', capturedAt: receipt.generatedAt, reasons, capabilities, receipt: receiptPath };
 }
 
 function browserStatus(value) {
@@ -141,7 +105,6 @@ export async function diagnose({ accountAlias, root = PACKAGE_ROOT, home = state
   const browserResult = await browserProbe(chosen?.profile);
   const browser = browserStatus(browserResult.json);
   const ownedTabCompatibility = ownedTabBridgeCompatibility(browser.extensionVersion);
-  const qualification = await latestQualification({ home, account: chosen, build, browser });
   const bound = accountReader();
   const accounts = await Promise.all(bound.map(item => accountReport(item, {
     selected: item.alias === accountAlias, home, identityProbe, ownerProbe,
@@ -171,14 +134,11 @@ export async function diagnose({ accountAlias, root = PACKAGE_ROOT, home = state
   if (ownedTabCompatibility.state === 'unavailable') capabilities.ownedTabCleanup.repair = OWNED_TAB_BRIDGE_REPAIR;
   capabilities.accountIdentity = { implementation: 'present', liveQualification: accountAlias
     ? accounts.find(item => item.alias === accountAlias)?.identity.state === 'verified' ? 'supported' : 'unavailable' : 'unknown' };
-  capabilities.readInventory = { implementation: 'present',
-    liveQualification: qualification.state === 'current' ? qualification.capabilities.readInventory : 'unknown',
-    lastQualifiedAt: qualification.capturedAt };
+  capabilities.readInventory = { implementation: 'present', liveQualification: 'unknown', lastQualifiedAt: null };
   let state = { exists: false, schemaVersion: null, unresolved: [] };
   try {
-    await fs.access(path.join(home, 'xhs-ops.sqlite'));
-    const database = new DatabaseSync(path.join(home, 'xhs-ops.sqlite'), { readOnly: true, timeout: 5000 });
-    database.exec('PRAGMA busy_timeout = 5000');
+    const database = openWalSqliteDb(path.join(home, 'xhs-ops.sqlite'), { readOnly: true, timeout: 5000 });
+    if (!database) throw Object.assign(new Error('absent'), { code: 'ENOENT' });
     try {
       const schema = database.prepare('PRAGMA user_version').get();
       state = { exists: true, schemaVersion: schema.user_version,
@@ -194,7 +154,7 @@ export async function diagnose({ accountAlias, root = PACKAGE_ROOT, home = state
     build, installation: { installRoot, installedVersion: installReceipt?.version ?? null,
       installedSourceRevision: installReceipt?.sourceRevision ?? null, installedContentDigest: installReceipt?.contentDigest ?? null,
       currentVersion: build.version, stateRoot: home, state },
-    browser, selectedAccount: chosen?.alias ?? null, accounts, capabilities, qualification, checks,
+    browser, selectedAccount: chosen?.alias ?? null, accounts, capabilities, checks,
     next: [
       ...(browserCheck === 'failed' ? ['Open the bound Chrome profile and enable Browser Bridge, then repeat doctor.'] : []),
       ...(ownedTabCompatibility.state === 'unavailable' ? [OWNED_TAB_BRIDGE_REPAIR] : []),
@@ -221,8 +181,6 @@ export function redactHealth(report) {
     accounts: report.accounts.map(item => ({ ownerState: item.owner.state, identityState: item.identity.state,
       unresolvedLeaseCount: item.owner.leases?.length || 0 })),
     capabilities: report.capabilities,
-    qualification: { state: report.qualification.state, capturedAt: report.qualification.capturedAt,
-      reasons: report.qualification.reasons || [], capabilities: report.qualification.capabilities },
     checks: report.checks.map(item => ({ name: item.name, status: item.status })), next: report.next,
   };
 }

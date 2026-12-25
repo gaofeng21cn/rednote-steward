@@ -343,8 +343,8 @@ test('fixed modal with offsetParent=null switches to 上传封面 tab and exclud
   assert.equal(observed.tabSwitches, 1);
   assert.equal(observed.uploads, 1);
   assert.equal(result.selectionMode, 'cdp-native');
-  assert.equal(result.editorMode, 'legacy');
-  assert.deepEqual(observed.clicks, ['[data-steward-cover-choice="true"]', '[data-steward-cover-confirm="true"]']);
+  assert.equal(result.editorMode, 'mojito');
+  assert.deepEqual(observed.clicks, ['[data-steward-cover-confirm="true"]']);
 });
 
 test('Mojito cover dialog uses clear-button readiness and native CDP confirmation by default', async () => {
@@ -413,7 +413,7 @@ test('applyCover recovers when cover-edit-entry and its wrapper start hidden unt
   assert.equal(wrapperStyle.visibility, 'visible');
   assert.equal(entryStyle.display, 'flex');
   assert.equal(observed.uploads, 1);
-  assert.equal(result.editorMode, 'legacy');
+  assert.equal(result.editorMode, 'mojito');
 });
 
 test('applyCover reveals hidden ancestor style nodes via real vm evaluation', async () => {

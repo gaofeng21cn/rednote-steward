@@ -131,8 +131,6 @@ Restore writes only to an empty destination state root; set `XHS_OPS_HOME` to th
 To import an old xhs-ops SQLite or schema-3 JSON ledger, preview it first. The preview selects one source account when the file contains several, verifies media mappings and returns a source digest. Apply requires that exact digest and an explicit target; historical tasks stay historical, unresolved attempts stay `needs_review`, and no task is authorized or submitted:
 
 ```bash
-xhs-ops import-legacy ./old-ledger.json --account travel
-xhs-ops import-legacy ./old-ledger.json --account travel --target "$HOME/.local/share/rednote-steward-migrated" \
   --expected-digest SOURCE_DIGEST --apply
 ```
 
@@ -143,7 +141,6 @@ Use `xhs-ops media-info FILE --ffprobe` for optional deterministic media metadat
 Compare an approved local video with a downloaded platform readback before treating a resource-path change as a content update:
 
 ```bash
-xhs-ops media-compare /absolute/local.mp4 /absolute/platform-readback.mp4 \
   --output ./platform-video-comparison.json
 ```
 
@@ -160,8 +157,6 @@ Use `account status` to inspect the state owner and `account takeover` only afte
 Before changing the pinned browser runtime, qualify the actual account/backend combination and compare saved read-only results. Qualification does not publish a test post:
 
 ```bash
-xhs-ops qualify --account travel --backend-label bundled --repeats 3
-xhs-ops compare-qualifications ./qualification-a.json ./qualification-b.json
 ```
 
 
