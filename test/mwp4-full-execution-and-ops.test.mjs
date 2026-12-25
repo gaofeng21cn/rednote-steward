@@ -1170,10 +1170,20 @@ test('M-WP4 production hardening: virtual cover.jpg stage tolerance, empty read-
       enablePostPublishHooks: false,
       sessionState,
     });
-    assert.equal(c1.executions[0].ok, false);
+    assert.equal(c1.executions[0].ok, true);
+    assert.equal(c1.executions[0].editCapLockedAcked, true);
     assert.equal(c1.executions[0].classification.category, 'note_edit_cap_100024');
     assert.equal(servers.hubState.releases.length, 0);
-    assert.equal(servers.hubState.heartbeats.some((h) => h.lease_id === 'lease_100024_cap' && h.extend_sec === 3600), true);
+    assert.equal(
+      servers.hubState.acks.some(
+        (a) => a.body?.lease_id === 'lease_100024_cap'
+          && a.body?.note_id === note100024
+          && a.body?.edit_cap_locked === true,
+      ),
+      true,
+    );
+    assert.equal(servers.hubState.heartbeats.some((h) => h.lease_id === 'lease_100024_cap' && h.extend_sec === 3600), false);
+    assert.equal(guard.countQuarantinedEpisodes(), 0);
 
     const c2 = await runPrimaryMatrixHttpCycle({
       matrixProvider: provider,

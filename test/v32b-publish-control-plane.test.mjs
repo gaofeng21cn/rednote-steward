@@ -635,7 +635,58 @@ test('WP-V3.2-fix: legacy quarantined 100024 auto-acks editCapLocked and converg
     }
     assert.equal(gm.countQuarantinedEpisodes(), 0);
 
-    // 2) Legacy locally quarantined edit_cap_100024 self-heals via acknowledgeTask(editCapLocked: true)
+    // 2) Legacy locally quarantined edit_cap_100024 self-heals via real enqueueAndFlush() return shape (no .ok field)
+    const capEpRejected = 'demo-creator:series_s01:06_cap_rejected';
+    const noteIdRejected = '6a9d31b8000000002601e1ee';
+    gm.quarantineEpisode(capEpRejected, 'demo-creator', {
+      inputDigest: 'dig-cap-rej',
+      reason: 'note_edit_cap_100024_preserve_high_engagement',
+      boundNoteId: noteIdRejected,
+    });
+    const resCapRej = await executeClaimedMatrixLease({
+      lease: {
+        lease_id: 'lease-cap-rej',
+        claim_token: 'ctok-cap-rej',
+        episode_key: capEpRejected,
+        action_kind: 'swap_video',
+        input_payload: {
+          owner_account_id: 'demo-creator',
+          stages: { video: { artifact_sha256: 'dig-cap-rej' } },
+          live_binding: { note_id: noteIdRejected, live_state: 'published' },
+        },
+      },
+      matrixProvider: {
+        acknowledgeTask: async () => ({
+          idempotencyKey: `editcap100024:demo-creator:${capEpRejected}:${noteIdRejected}`,
+          checked: 1,
+          delivered: 0,
+          deferred: 0,
+          rejected: 1,
+        }),
+        heartbeatLease: async () => ({ ok: true }),
+        reportPublishFailure: async () => ({ ok: false }),
+      },
+      guardMachine: gm,
+      controller: ctrl,
+      accountMeta: { alias: 'demo', profile: 'demo-profile', bound: { profile: 'demo-profile' } },
+      accountId: 'demo-creator',
+      alias: 'demo',
+      stateDir: path.join(tmp, 'state'),
+      lockDir: path.join(tmp, 'locks'),
+      dryRun: true,
+    });
+    assert.equal(resCapRej.ok, false);
+    assert.equal(
+      gm.getEpisodeState(capEpRejected, 'demo-creator', {
+        actionKind: 'swap_video',
+        boundNoteId: noteIdRejected,
+        inputDigest: 'dig-cap-rej',
+      }).state,
+      'quarantined',
+    );
+    // Clean rejected fixture row before verifying accepted row brings total quarantine count to 0
+    gm.resetEpisodeToEligible(capEpRejected, 'demo-creator', { reason: 'cleanup_fixture' });
+
     const capEp = 'demo-creator:series_s01:06_cap';
     const noteId = '6a9d31b8000000002601e1ff';
     gm.quarantineEpisode(capEp, 'demo-creator', {
@@ -660,7 +711,13 @@ test('WP-V3.2-fix: legacy quarantined 100024 auto-acks editCapLocked and converg
       matrixProvider: {
         acknowledgeTask: async (task, receipt) => {
           ackedReceipts.push({ task, receipt });
-          return { ok: true, acked: true };
+          return {
+            idempotencyKey: receipt.idempotencyKey,
+            checked: 1,
+            delivered: 1,
+            deferred: 0,
+            rejected: 0,
+          };
         },
         heartbeatLease: async (lid) => {
           hbCalls.push(lid);
@@ -689,6 +746,7 @@ test('WP-V3.2-fix: legacy quarantined 100024 auto-acks editCapLocked and converg
       inputDigest: 'dig-cap-v2',
     });
     assert.equal(capAfter.state, 'published_verified');
+    assert.equal(gm.countQuarantinedEpisodes(), 0);
 
     // 3) Legacy quarantined non-100024 clears when StateHub responds transient_deferred=true
     const legacyTO = 'demo-creator:series_s01:04_legacy_timeout';
