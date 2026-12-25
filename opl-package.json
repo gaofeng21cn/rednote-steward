@@ -49,6 +49,11 @@
         "id": "rednote-steward",
         "path": "./skills/rednote-steward",
         "exposure": "opt_in"
+      },
+      {
+        "id": "xiaohongshu-repo-scout",
+        "path": "./skills/xiaohongshu-repo-scout",
+        "exposure": "opt_in"
       }
     ],
     "mcp_servers": [
