@@ -718,7 +718,7 @@ test('SM-R1/SM-R4: published_verified unlocks ONLY for in-place swaps with a new
 
 test('declarative multi-layer copy rewrites unify shared_sanitize_rules, clinical-peer profile, and per-account copy_rewrites', async () => {
   const pack = loadCompliancePack();
-  assert.equal(pack.version, '2026.12.24-rev2.0');
+  assert.equal(pack.version, '2026.12.25-rev2.1');
   assert.ok(Array.isArray(pack.shared_sanitize_rules) && pack.shared_sanitize_rules.length >= 4);
   assert.equal(normalizeComplianceProfile('clinical-peer'), 'medical-science');
 

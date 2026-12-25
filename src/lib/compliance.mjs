@@ -227,6 +227,22 @@ export function sanitizeMedicalComplianceText(text, { maxLen = null, contextHint
     out = out.replace(/[、，,]\s*中国干眼临床诊疗专家共识（\d{4}年）/g, '');
   }
   out = out.replace(/(?:^|\n)[ \t]*参考资料[ \t]*\n[ \t]*(?:\n[ \t]*)*(?=(?:医学科普|健康科普|本内容|【话题】|【置顶评论】|$))/g, '\n');
+  // Collapse duplicate/compound mosquito-repellent substitutions introduced by single-ingredient rewrites
+  out = out.replace(/合规驱蚊(?:有效)?成分(?:[、，,或和及与]\s*合规驱蚊(?:有效)?成分)+(?:驱避剂|驱蚊剂)?/g, '合规驱蚊剂');
+  out = out.replace(/合规驱蚊(?:有效)?成分驱避剂/g, '合规驱蚊剂');
+  // Deduplicate repeated or dual medical disclaimers
+  if (/(?:医学|健康)科普仅供参考/.test(out)) {
+    out = out.replace(/\n*[ \t]*本内容仅作一般健康科普，不能替代个体化诊断和治疗建议。/g, '');
+  }
+  const seenDisclaimerLines = new Set();
+  out = out.split('\n').filter((line) => {
+    const trimmed = line.trim();
+    if (/^(?:(?:医学|健康)科普仅供参考|本内容仅作一般健康科普)/.test(trimmed)) {
+      if (seenDisclaimerLines.has(trimmed)) return false;
+      seenDisclaimerLines.add(trimmed);
+    }
+    return true;
+  }).join('\n');
   out = out.replace(/\n{3,}/g, '\n\n');
   out = out.replace(/[ \t]{2,}/g, ' ').trim();
   if (maxLen != null && unicodeLength(out) > maxLen) {

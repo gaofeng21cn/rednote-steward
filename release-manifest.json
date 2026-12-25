@@ -3,13 +3,13 @@
   "packageFormat": "opl.package.v2",
   "product": "rednote-steward",
   "version": "0.9.0",
-  "sourceRevision": "46c79eff44a7bc9ae4f9703cca08cc37f6f5a9d9",
+  "sourceRevision": "3767c6efc313eb685c59c15d54f40a538ee941d2",
   "sourceDirty": true,
-  "generatedAt": "2026-12-25T11:57:44.750Z",
+  "generatedAt": "2026-12-25T15:40:41.051Z",
   "content": {
     "algorithm": "sha256",
     "canonicalization": "ordered_path_length_file_length_bytes",
-    "digest": "sha256:51f7c2b1d69f9ad1a0522b8226c3a7a5ebcc05133c1113563816891fefb6b29f",
+    "digest": "sha256:46b61ced0329f98db4170574066eca0978a418dab91227c85741a923a90c813d",
     "files": 105
   },
   "dependencies": {

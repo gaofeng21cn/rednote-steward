@@ -42,6 +42,45 @@ export async function isUrgentVideoSessionActive(accountId, maxAgeSec = 180) {
   return false;
 }
 
+export async function isOriginalBackfillHeldByCooldown(
+  accountId,
+  {
+    cooldownPolicies = null,
+    accountsConfigPath = null,
+    hubSnapshot = null,
+    stewardHome = stateRoot(),
+    nowMs = Date.now(),
+  } = {},
+) {
+  let cpol = cooldownPolicies && typeof cooldownPolicies === 'object' ? cooldownPolicies[accountId] : null;
+  if (!cpol && hubSnapshot?.overview?.accounts_meta?.[accountId]?.cooldown_policy) {
+    cpol = hubSnapshot.overview.accounts_meta[accountId].cooldown_policy;
+  }
+  if (!cpol) {
+    const cfgCandidate = accountsConfigPath
+      || process.env.XHS_OPS_ACCOUNTS_CONFIG
+      || path.join(stewardHome, 'daemon-accounts.json');
+    const cfgDoc = await readJsonFileSafe(cfgCandidate, null);
+    const cfgAccounts = cfgDoc?.accounts && typeof cfgDoc.accounts === 'object' ? cfgDoc.accounts : cfgDoc;
+    if (cfgAccounts && typeof cfgAccounts[accountId]?.cooldown_policy === 'object') {
+      cpol = cfgAccounts[accountId].cooldown_policy;
+    }
+  }
+  if (!cpol || typeof cpol !== 'object' || !cpol.enabled) {
+    return { held: false, until: null, reason: null };
+  }
+  const writeHoldMs = cpol.write_hold_until ? Date.parse(String(cpol.write_hold_until)) : NaN;
+  if (Number.isFinite(writeHoldMs) && writeHoldMs > nowMs) {
+    return { held: true, until: String(cpol.write_hold_until), reason: String(cpol.reason || 'write_hold_active') };
+  }
+  const holdRaw = cpol.action_holds?.original_backfill;
+  const holdMs = holdRaw ? Date.parse(String(holdRaw)) : NaN;
+  if (Number.isFinite(holdMs) && holdMs > nowMs) {
+    return { held: true, until: String(holdRaw), reason: String(cpol.reason || 'action_hold:original_backfill') };
+  }
+  return { held: false, until: null, reason: null };
+}
+
 export function buildOrderedOriginalBackfillQueue(auditDoc, upgradedNoteSet, alreadyHandled, { includeOlder = true, nowSec = Math.floor(Date.now() / 1000) } = {}) {
   const cutoff180 = nowSec - 180 * 86_400;
   const tier1 = [];
@@ -239,6 +278,36 @@ export async function runOriginalBackfill(controller, options = {}) {
     };
 
     for (const ident of targets) {
+      const holdInfo = await isOriginalBackfillHeldByCooldown(ident.accountId, {
+        cooldownPolicies: options.cooldownPolicies || null,
+        accountsConfigPath: options.accountsConfigPath || null,
+        hubSnapshot: options.hubSnapshot || null,
+        stewardHome,
+        nowMs: options.nowMs != null ? Number(options.nowMs) : Date.now(),
+      });
+      if (holdInfo.held) {
+        const ckptPath = path.join(checkpointDir, `checkpoint-original-backfill-${ident.accountId}.json`);
+        perAcct[ident.accountId] = {
+          ident,
+          ckptPath,
+          ckpt: {
+            schema: 'rednote.original_backfill_checkpoint.v1',
+            account_id: ident.accountId,
+            alias: ident.alias,
+            phase: 'held_by_cooldown',
+            held_until: holdInfo.until,
+            reason: holdInfo.reason,
+            updated_at: new Date().toISOString(),
+          },
+          queue: [],
+          handled: new Set(),
+          doneCount: 0,
+          audited: true,
+          cooldownUntilMs: 0,
+          heldByCooldown: true,
+        };
+        continue;
+      }
       if (auditOnly || dryRun) {
         perAcct[ident.accountId] = await auditAccount(ident);
       } else {

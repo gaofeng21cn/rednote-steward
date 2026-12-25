@@ -73,7 +73,7 @@ async function buildFixtureBundle(tmpRoot, { copyText, srtText, policySha256 = A
 }
 
 test('V3.2 Publish Admission Gate verifies fresh receipt and blocks stale/tampered Rule #195 bundles', async () => {
-  assert.equal(ACTIVE_POLICY_REV, '2026.12.24-rev2.0');
+  assert.equal(ACTIVE_POLICY_REV, '2026.12.25-rev2.1');
   const rawPackStr = JSON.stringify(loadCompliancePack());
   assert.equal(rawPackStr.includes('replacement_py'), false);
   assert.equal(ACTIVE_POLICY_SHA256.length, 64);
