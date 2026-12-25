@@ -604,3 +604,138 @@ test('WP-V3.2-5 (5D): unified daily quota Math.max(hub, local) and republish_dai
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('WP-V3.2-fix: legacy quarantined 100024 auto-acks editCapLocked and converges to published_verified, transient_deferred clears local quarantine, and 55s timeouts never quarantine', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'v32-fix-100024-'));
+  const prevHome = process.env.XHS_OPS_HOME;
+  const prevOwner = process.env.XHS_OPS_OWNER_HOME;
+  try {
+    const homeDir = path.join(tmp, 'home');
+    process.env.XHS_OPS_HOME = homeDir;
+    process.env.XHS_OPS_OWNER_HOME = path.join(tmp, 'owners');
+    addAccount({ alias: 'demo', userId: 'demo-uid-001', profile: 'demo-profile', name: 'Demo Creator' });
+    const ctrl = new Controller(homeDir);
+    ctrl.init();
+
+    const gm = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+
+    // 1) 5 consecutive "publish confirmation timed out after 55s" errors never enter quarantined
+    const timeoutEp = 'demo-creator:series_s01:03_timeout';
+    for (let i = 0; i < 5; i += 1) {
+      const out = gm.recordOutcome({
+        accountId: 'demo-creator',
+        episodeKey: timeoutEp,
+        inputDigest: 'dig-timeout',
+        actionName: 'publish_new',
+        error: new Error('publish confirmation timed out after 55s'),
+        nowMs: Date.now() + i * 1000,
+      });
+      assert.equal(out.episodeQuarantined, false);
+      assert.notEqual(out.episodeState, 'quarantined');
+    }
+    assert.equal(gm.countQuarantinedEpisodes(), 0);
+
+    // 2) Legacy locally quarantined edit_cap_100024 self-heals via acknowledgeTask(editCapLocked: true)
+    const capEp = 'demo-creator:series_s01:06_cap';
+    const noteId = '6a9d31b8000000002601e1ff';
+    gm.quarantineEpisode(capEp, 'demo-creator', {
+      inputDigest: 'dig-cap-v2',
+      reason: 'note_edit_cap_100024_preserve_high_engagement',
+      boundNoteId: noteId,
+    });
+    const ackedReceipts = [];
+    const hbCalls = [];
+    const resCap = await executeClaimedMatrixLease({
+      lease: {
+        lease_id: 'lease-cap-1',
+        claim_token: 'ctok-cap-1',
+        episode_key: capEp,
+        action_kind: 'swap_video',
+        input_payload: {
+          owner_account_id: 'demo-creator',
+          stages: { video: { artifact_sha256: 'dig-cap-v2' } },
+          live_binding: { note_id: noteId, live_state: 'published' },
+        },
+      },
+      matrixProvider: {
+        acknowledgeTask: async (task, receipt) => {
+          ackedReceipts.push({ task, receipt });
+          return { ok: true, acked: true };
+        },
+        heartbeatLease: async (lid) => {
+          hbCalls.push(lid);
+          return { ok: true };
+        },
+        reportPublishFailure: async () => ({ ok: false }),
+      },
+      guardMachine: gm,
+      controller: ctrl,
+      accountMeta: { alias: 'demo', profile: 'demo-profile', bound: { profile: 'demo-profile' } },
+      accountId: 'demo-creator',
+      alias: 'demo',
+      stateDir: path.join(tmp, 'state'),
+      lockDir: path.join(tmp, 'locks'),
+      dryRun: true,
+    });
+    assert.equal(resCap.ok, true);
+    assert.equal(resCap.editCapLockedAcked, true);
+    assert.equal(ackedReceipts.length, 1);
+    assert.equal(ackedReceipts[0].receipt.editCapLocked, true);
+    assert.equal(ackedReceipts[0].receipt.noteId, noteId);
+    assert.equal(hbCalls.length, 0);
+    const capAfter = gm.getEpisodeState(capEp, 'demo-creator', {
+      actionKind: 'swap_video',
+      boundNoteId: noteId,
+      inputDigest: 'dig-cap-v2',
+    });
+    assert.equal(capAfter.state, 'published_verified');
+
+    // 3) Legacy quarantined non-100024 clears when StateHub responds transient_deferred=true
+    const legacyTO = 'demo-creator:series_s01:04_legacy_timeout';
+    gm.quarantineEpisode(legacyTO, 'demo-creator', {
+      inputDigest: 'dig-legacy-to',
+      reason: 'publish confirmation timed out after 55s',
+    });
+    const resTO = await executeClaimedMatrixLease({
+      lease: {
+        lease_id: 'lease-to-1',
+        claim_token: 'ctok-to-1',
+        episode_key: legacyTO,
+        action_kind: 'publish_new',
+        input_payload: {
+          owner_account_id: 'demo-creator',
+          stages: { video: { artifact_sha256: 'dig-legacy-to' } },
+          live_binding: { live_state: 'unpublished' },
+        },
+      },
+      matrixProvider: {
+        reportPublishFailure: async () => ({
+          ok: true,
+          status: 200,
+          body: { ok: true, transient_deferred: true, quarantined: false },
+        }),
+        heartbeatLease: async () => ({ ok: true }),
+      },
+      guardMachine: gm,
+      controller: ctrl,
+      accountMeta: { alias: 'demo', profile: 'demo-profile', bound: { profile: 'demo-profile' } },
+      accountId: 'demo-creator',
+      alias: 'demo',
+      stateDir: path.join(tmp, 'state'),
+      lockDir: path.join(tmp, 'locks'),
+      dryRun: true,
+    });
+    assert.equal(resTO.clearedLocalQuarantine, true);
+    const toAfter = gm.getEpisodeState(legacyTO, 'demo-creator', {
+      actionKind: 'publish_new',
+      inputDigest: 'dig-legacy-to',
+    });
+    assert.equal(toAfter.state, 'eligible');
+    assert.equal(toAfter.eligible, true);
+    assert.equal(gm.countQuarantinedEpisodes(), 0);
+  } finally {
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
+    if (prevOwner === undefined) delete process.env.XHS_OPS_OWNER_HOME; else process.env.XHS_OPS_OWNER_HOME = prevOwner;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
