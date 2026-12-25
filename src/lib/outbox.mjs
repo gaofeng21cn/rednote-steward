@@ -1126,6 +1126,7 @@ export class MatrixHttpTaskProvider {
     return this.outbox.enqueueAndFlush({
       ...(task.leaseId ? { lease_id: task.leaseId } : {}),
       ...(task.claimToken ? { claim_token: task.claimToken } : {}),
+      ...(receipt.idempotencyKey ? { idempotency_key: String(receipt.idempotencyKey) } : {}),
       episode_key: task.episodeKey,
       account_id: task.accountId,
       action_kind: task.actionKind || 'publish_new',
@@ -1135,6 +1136,7 @@ export class MatrixHttpTaskProvider {
       live_cover_sha256: receipt.liveCoverSha256 || null,
       ...(receipt.liveCopySha256 ? { live_copy_sha256: receipt.liveCopySha256 } : {}),
       ...(receipt.liveCoverSsim != null ? { live_cover_ssim: Number(receipt.liveCoverSsim) } : {}),
+      ...(typeof receipt.editCapLocked === 'boolean' ? { edit_cap_locked: receipt.editCapLocked } : {}),
       replaces_note_id: receipt.replacesNoteId || null,
       published_at: receipt.publishedAt || utcNowIso(),
     });

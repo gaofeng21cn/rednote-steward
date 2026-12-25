@@ -1092,6 +1092,49 @@ export async function executeClaimedMatrixLease({
     const isEditCap100024 = /note_edit_cap_100024|(?<![0-9])100024(?![0-9])/.test(lastErrStr);
     if (
       epGuard.state === 'quarantined'
+      && isEditCap100024
+      && /^[a-f0-9]{24}$/.test(sourceNoteId)
+      && leaseId
+      && claimToken
+      && typeof matrixProvider.acknowledgeTask === 'function'
+    ) {
+      const lockAck = await matrixProvider.acknowledgeTask(
+        {
+          leaseId,
+          claimToken,
+          episodeKey,
+          accountId,
+          actionKind,
+        },
+        {
+          idempotencyKey: `editcap100024:${accountId}:${episodeKey}:${sourceNoteId}`,
+          liveState: 'published',
+          noteId: sourceNoteId,
+          editCapLocked: true,
+        },
+      ).catch(() => ({ ok: false, acked: false }));
+      if (lockAck?.ok && (lockAck?.acked !== false)) {
+        guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
+          verifiedDigest: inputDigest,
+          boundNoteId: sourceNoteId,
+        });
+        return {
+          ok: true,
+          skipped: true,
+          preservedEditCap100024: true,
+          editCapLockedAcked: true,
+          leaseId,
+          episodeKey,
+          accountId,
+          actionKind,
+          noteId: sourceNoteId,
+          outboxAck: lockAck,
+          reason: 'note_edit_cap_100024_locked_aligned',
+        };
+      }
+    }
+    if (
+      epGuard.state === 'quarantined'
       && !isEditCap100024
       && leaseId
       && claimToken
@@ -1104,6 +1147,25 @@ export async function executeClaimedMatrixLease({
         errorDetail: lastErrStr || 'episode_quarantined_locally',
         quarantine: true,
       }).catch(() => ({ ok: false }));
+      if (rep?.ok && rep?.body?.transient_deferred === true && rep?.body?.quarantined === false) {
+        if (typeof guardMachine.resetEpisodeToEligible === 'function') {
+          guardMachine.resetEpisodeToEligible(episodeKey, accountId, {
+            boundNoteId: sourceNoteId || null,
+            reason: `hub_transient_deferred:${lastErrStr || 'cleared'}`,
+          });
+        }
+        return {
+          ok: false,
+          skipped: true,
+          reportedToHub: true,
+          clearedLocalQuarantine: true,
+          leaseId,
+          episodeKey,
+          accountId,
+          actionKind,
+          reason: 'episode_quarantine_cleared_transient_deferred',
+        };
+      }
       if (rep?.ok) {
         return {
           ok: false,
@@ -1427,6 +1489,51 @@ export async function executeClaimedMatrixLease({
           && /^[a-f0-9]{24}$/.test(sourceNoteId),
         );
         if (!canAutoDelete) {
+          let lockAck = null;
+          if (/^[a-f0-9]{24}$/.test(sourceNoteId) && leaseId && claimToken && typeof matrixProvider.acknowledgeTask === 'function') {
+            lockAck = await matrixProvider.acknowledgeTask(
+              {
+                leaseId,
+                claimToken,
+                episodeKey,
+                accountId,
+                actionKind,
+              },
+              {
+                idempotencyKey: `editcap100024:${accountId}:${episodeKey}:${sourceNoteId}`,
+                liveState: 'published',
+                noteId: sourceNoteId,
+                editCapLocked: true,
+              },
+            ).catch(() => ({ ok: false, acked: false }));
+          }
+          if (lockAck?.ok && (lockAck?.acked !== false)) {
+            guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'published_verified', {
+              verifiedDigest: inputDigest,
+              boundNoteId: sourceNoteId,
+            });
+            return {
+              ok: true,
+              skipped: true,
+              preservedEditCap100024: true,
+              editCapLockedAcked: true,
+              classification: {
+                kind: 'soft_block',
+                category: 'note_edit_cap_100024',
+                quarantineEpisode: false,
+                pauseAccountOnly: false,
+              },
+              reason: 'note_edit_cap_100024_preserve_high_engagement',
+              metrics,
+              leaseId,
+              episodeKey,
+              accountId,
+              alias,
+              actionKind,
+              noteId: sourceNoteId,
+              outboxAck: lockAck,
+            };
+          }
           guardMachine.quarantineEpisode(episodeKey, accountId, {
             inputDigest,
             reason: 'note_edit_cap_100024_preserve_high_engagement',

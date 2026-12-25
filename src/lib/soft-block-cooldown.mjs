@@ -569,6 +569,31 @@ export class AccountSoftBlockStateMachine {
     });
   }
 
+  resetEpisodeToEligible(episodeKey, accountId, { boundNoteId = null, reason = 'transient_deferred_sync', nowMs = Date.now() } = {}) {
+    const nowIso = new Date(nowMs).toISOString();
+    const cleanBoundNoteId = boundNoteId ? String(boundNoteId).trim().toLowerCase() : null;
+    return this._withImmediateTx((db) => {
+      const existing = db.prepare('SELECT * FROM episode_guard_states WHERE episode_key = ?').get(String(episodeKey));
+      if (!existing || existing.state === 'published_verified' || existing.state === 'deleted_on_platform') {
+        return { reset: false, state: existing?.state || 'eligible', epoch: existing ? Number(existing.epoch) : 0 };
+      }
+      const nextEpoch = Number(existing.epoch) + 1;
+      db.prepare(`
+        UPDATE episode_guard_states
+        SET state = 'eligible',
+            epoch = ?,
+            fail_count = 0,
+            quarantined_digest = NULL,
+            cooldown_until = NULL,
+            bound_note_id = COALESCE(?, bound_note_id),
+            last_error = ?,
+            updated_at = ?
+        WHERE episode_key = ? AND epoch = ?
+      `).run(nextEpoch, cleanBoundNoteId, summarizePublishError(reason, 240), nowIso, String(episodeKey), existing.epoch);
+      return { reset: true, state: 'eligible', epoch: nextEpoch };
+    });
+  }
+
   quarantineEpisode(episodeKey, accountId, { inputDigest = 'digest-default', reason = 'quarantined', boundNoteId = null, nowMs = Date.now() } = {}) {
     const nowIso = new Date(nowMs).toISOString();
     const cleanBoundNoteId = boundNoteId ? String(boundNoteId).trim().toLowerCase() : null;
