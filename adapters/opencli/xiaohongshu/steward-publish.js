@@ -382,11 +382,26 @@ export async function publishNote(page, kwargs) {
         if (success) return { ok: true };
         const toasts = Array.from(document.querySelectorAll('[role="alert"], [class*="toast"], [class*="message"], [class*="notice"], [class*="error"], .d-message, .d-toast'))
           .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
+        const counterTexts = Array.from(document.querySelectorAll('[class*="count"], [class*="limit"], [class*="error"], [class*="length"]'))
+          .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
         const quotaToast = toasts.find(t => /今日发布数达到上限|发布数达到上限|发布次数已达上限|明天再试|-14000/.test(t)) || '';
         const verifyToast = toasts.find(t => /验证码|人机验证|安全验证|滑块验证/.test(t)) || '';
-        return { ok: false, href: url.href, quotaToast, verifyToast };
+        let bodyLengthToast = '';
+        for (const t of [...toasts, ...counterTexts]) {
+          const m = t.match(/(?:^|\\D)(\\d{4,5})\\s*\\/\\s*1000(?:\\D|$)/);
+          if (m && Number(m[1]) > 1000) {
+            bodyLengthToast = m[1] + '/1000';
+            break;
+          }
+        }
+        return { ok: false, href: url.href, quotaToast, verifyToast, bodyLengthToast };
       })()`);
       if (probe === true || probe?.ok === true) return true;
+      if (probe?.bodyLengthToast) {
+        const err = new CommandExecutionError(`body_length_exceeded: Xiaohongshu editor counter reports ${probe.bodyLengthToast}`);
+        err.code = 'body_length_exceeded';
+        throw err;
+      }
       if (probe?.quotaToast) {
         const err = new CommandExecutionError(`daily_quota_exceeded (-14000): ${probe.quotaToast}`);
         err.code = 'daily_quota_exceeded';
@@ -400,7 +415,7 @@ export async function publishNote(page, kwargs) {
       return false;
     }, 55_000, 500, 'publish confirmation');
   } catch (error) {
-    if (!['daily_quota_exceeded', 'verification_required'].includes(error?.code)) {
+    if (!['daily_quota_exceeded', 'verification_required', 'body_length_exceeded'].includes(error?.code)) {
       try {
         const state = await page.evaluate(`(() => {
           const isVis = el => Boolean(el && (typeof getComputedStyle !== 'function'

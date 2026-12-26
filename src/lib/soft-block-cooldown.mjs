@@ -220,7 +220,9 @@ export function classifyPublishFailure(errorOrMessage) {
     };
   }
   const isExplicitContentDefect =
-    low.includes('sm-r3')
+    code === 'body_length_exceeded'
+    || low.includes('body_length_exceeded')
+    || low.includes('sm-r3')
     || low.includes('sha-256 mismatch')
     || low.includes('pre-submit')
     || low.includes('compliance')

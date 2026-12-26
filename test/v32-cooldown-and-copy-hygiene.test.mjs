@@ -7,6 +7,8 @@ import * as path from 'node:path';
 import {
   ACTIVE_POLICY_REV,
   auditTextCompliance,
+  computeXhsBodyBudget,
+  fitBodyToXhsBudget,
   sanitizeMedicalComplianceText,
 } from '../src/lib/compliance.mjs';
 import {
@@ -328,6 +330,54 @@ test('cooldown_policy republish_deleted_daily_cap permits daytime error-queue re
   } finally {
     if (prevHome === undefined) delete process.env.XHS_OPS_HOME;
     else process.env.XHS_OPS_HOME = prevHome;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('computeXhsBodyBudget and fitBodyToXhsBudget reserve topic cost, keep footer citation, and avoid mid-sentence cuts', () => {
+  const topics = ['历史人类学', '尼伯龙根之歌', '魔戒原型', '阿提拉', '欧洲中世纪', '立体剪纸动画'];
+  const topicTextLen = topics.reduce((acc, t) => acc + [...t].length, 0);
+  const budget = computeXhsBodyBudget(topics, 1000);
+  assert.ok(budget + topicTextLen <= 996);
+
+  const mainParas = [];
+  while ([...mainParas.join('\n\n')].length < 890) {
+    mainParas.push('公元四百三十六年罗马统帅埃提乌斯借匈人铁骑击灭沃尔姆斯勃艮第王国，这段真实边疆战事在七百年后被口传诗人改写进史诗复仇剧（并融入莱茵河冲积砂金开采权争夺）。');
+  }
+  const footer = '本内容基于阿基坦的普罗斯佩编年史（436）、约尔丹尼斯《哥特史》及 Edward Haymes《尼伯龙根之歌导论》整理。';
+  const rawBody = `${mainParas.join('\n\n')}\n\n${footer}`;
+  assert.ok([...rawBody].length > 980);
+
+  const fitted = fitBodyToXhsBudget(rawBody, topics, 1000);
+  assert.ok([...fitted].length <= budget);
+  assert.ok([...fitted].length + topicTextLen <= 1000);
+  assert.ok(fitted.endsWith(footer));
+  const beforeFooter = fitted.slice(0, fitted.length - footer.length).trimEnd();
+  assert.match(beforeFooter, /[。！？]$/);
+  // Ensure no dangling unclosed Chinese parenthesis left before the footer
+  assert.equal((beforeFooter.split('（').length - 1) <= (beforeFooter.split('）').length - 1), true);
+});
+
+test('body_length_exceeded is classified as single-episode content defect and does not pause account auth', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rs-body-len-cls-'));
+  try {
+    const gm = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+    const err = new Error('body_length_exceeded: Xiaohongshu editor counter reports 1018/1000');
+    err.code = 'body_length_exceeded';
+    const outcome = gm.recordOutcome({
+      accountId: 'traveling-anthropologist',
+      episodeKey: 'traveling-anthropologist:epic:03',
+      actionKind: 'publish_new',
+      inputDigest: 'sha_ep03_v1',
+      ok: false,
+      error: err,
+    });
+    assert.equal(outcome.classification.kind, 'content_defect');
+    assert.equal(outcome.classification.category, 'content_or_package_defect');
+    const acct = gm.getAccountState('traveling-anthropologist');
+    assert.equal(acct.state, 'ready');
+    gm.close?.();
+  } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
