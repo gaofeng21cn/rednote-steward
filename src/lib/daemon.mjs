@@ -53,10 +53,11 @@ import {
   listGovernancePresets,
   resolveWarmupStagePolicy,
 } from './governance.mjs';
-import { AccountSoftBlockStateMachine, cstDateString, summarizePublishError } from './soft-block-cooldown.mjs';
+import { AccountSoftBlockStateMachine, buildQuarantineGuardDigest, cstDateString, summarizePublishError } from './soft-block-cooldown.mjs';
 
 export {
   buildGovernancePreset,
+  buildQuarantineGuardDigest,
   evaluateDailyPublishQuota,
   evaluateEditQuotaBlock,
   evaluateGovernancePreflight,
@@ -1241,14 +1242,7 @@ export async function executeClaimedMatrixLease({
     || lease.artifact_uri
     || 'matrix-v3-digest',
   );
-  const manifestUriForGuard = String(lease?.manifest_uri || payload?.manifest_uri || '').trim();
-  const manifestShaForGuard = String(lease?.bundle_manifest_sha256 || payload?.bundle_manifest_sha256 || '').trim().toLowerCase();
-  const manifestRevisionToken = (manifestUriForGuard || manifestShaForGuard)
-    ? `${manifestUriForGuard}@${manifestShaForGuard}`
-    : '';
-  const quarantineDigest = manifestRevisionToken
-    ? `${inputDigest}|m:${manifestRevisionToken}`
-    : inputDigest;
+  const quarantineDigest = buildQuarantineGuardDigest(lease, inputDigest);
 
   const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, {
     inputDigest,
