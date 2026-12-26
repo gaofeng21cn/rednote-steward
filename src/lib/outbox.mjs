@@ -175,12 +175,12 @@ export function deriveLeaseBundleRelDir(lease) {
   const payload = lease?.input_payload || {};
   const stages = payload.stages || {};
   const candidates = [
+    lease?.manifest_uri,
+    payload?.manifest_uri,
+    payload?.source_rel_dir,
     lease?.artifact_uri,
     stages?.video?.artifact_uri,
     stages?.cover?.artifact_uri,
-    payload?.source_rel_dir,
-    lease?.manifest_uri,
-    payload?.manifest_uri,
   ].map((x) => String(x || '').trim().replace(/^\/+|\/+$/g, '')).filter(Boolean);
 
   for (const cand of candidates) {

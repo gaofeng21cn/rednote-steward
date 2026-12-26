@@ -83,6 +83,20 @@ test('WP-V3.2-4: deriveLeaseBundleRelDir strips revs/ subfolder & resolveLeaseMa
     'accounts/demo-creator/science/s01/01_ep',
   );
   assert.equal(
+    deriveLeaseBundleRelDir({
+      artifact_uri: 'revs/demo-creator/s01/01_ep/e987dfab6ed7/video.mp4',
+      manifest_uri: 'accounts/demo-creator/science/s01/01_ep/revs/r4_a1b2c3d4.bundle.json',
+      input_payload: {
+        source_rel_dir: 'accounts/demo-creator/science/s01/01_ep',
+        stages: {
+          video: { artifact_uri: 'revs/demo-creator/s01/01_ep/e987dfab6ed7/video.mp4' },
+          cover: { artifact_uri: 'revs/demo-creator/s01/01_ep/79e1c1d3b878/cover.jpg' },
+        },
+      },
+    }),
+    'accounts/demo-creator/science/s01/01_ep',
+  );
+  assert.equal(
     resolveLeaseManifestUri({
       input_payload: { manifest_uri: '/accounts/demo-creator/science/s01/01_ep/revs/r2_a1b2c3d4.bundle.json' },
     }),
