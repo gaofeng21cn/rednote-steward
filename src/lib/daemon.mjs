@@ -24,6 +24,7 @@ import { runCollectionSyncForAccount } from './collection_sync.mjs';
 import {
   assertPackageCompliance,
   auditTextCompliance,
+  fitBodyToXhsBudget,
   preflightPackageCompliance,
   sanitizeTextForProfile,
 } from './compliance.mjs';
@@ -488,6 +489,8 @@ export async function extractAndSanitizeStagedCopy({
     bannedTopics,
     fallbackTopics: defaultTopics,
   });
+  body = fitBodyToXhsBudget(body, tiered.topics, 1000);
+  if (!body.trim()) body = title;
   const copySha256 = createHash('sha256')
     .update(`${title}\n${body}\n${tiered.topics.join(',')}`, 'utf8')
     .digest('hex');
@@ -1102,7 +1105,9 @@ export async function runLocalQueueCycle({
             const pdoc = await readJsonSafe(postJsonPath, null);
             if (pdoc) {
               const cleanTitle = sanitizeTextForProfile(pdoc.title || '', { profile: task.complianceProfile, maxLen: 20 });
-              const cleanBody = sanitizeTextForProfile(pdoc.body || '', { profile: task.complianceProfile, maxLen: 1000, contextHint: cleanTitle });
+              const sanitizedBody = sanitizeTextForProfile(pdoc.body || '', { profile: task.complianceProfile, maxLen: 1000, contextHint: cleanTitle });
+              const pTopics = Array.isArray(pdoc.topics) ? pdoc.topics : [];
+              const cleanBody = fitBodyToXhsBudget(sanitizedBody, pTopics, 1000);
               if (cleanTitle !== pdoc.title || cleanBody !== pdoc.body) {
                 pdoc.title = cleanTitle;
                 pdoc.body = cleanBody;

@@ -1938,6 +1938,16 @@ async function submitEdit(page) {
           const missingManuscriptToast = candidates.find(t => deletedRe.test(t)) || '';
           const securityRateLimitToast = candidates.find(t => securityRe.test(t)) || '';
           const noteEditCapToast = candidates.find(t => editCapRe.test(t)) || '';
+          const counterTexts = qsa('[class*="count"], [class*="limit"], [class*="error"], [class*="length"]')
+            .filter(isVis).map(el => (el.innerText || '').trim()).filter(Boolean);
+          let bodyLengthToast = '';
+          for (const t of [...toasts, ...latchedToasts, ...counterTexts]) {
+            const m = t.match(/(?:^|\\D)(\\d{4,5})\\s*\\/\\s*1000(?:\\D|$)/);
+            if (m && Number(m[1]) > 1000) {
+              bodyLengthToast = m[1] + '/1000';
+              break;
+            }
+          }
           const progressEls = qsa('[class*="uploading"], [class*="upload"][class*="progress"], [class*="transcoding"], [class*="progress-bar"], [role="progressbar"]').filter(isVis);
           const net = typeof window !== 'undefined' ? window.__stewardReplaceNet : null;
           const netBusy = Boolean(net && net.epoch > 0 && (net.inFlight > 0 || (net.started > 0 && Date.now() - net.lastActivityAt < 1800)));
@@ -1960,6 +1970,7 @@ async function submitEdit(page) {
             missingManuscriptToast,
             securityRateLimitToast,
             noteEditCapToast,
+            bodyLengthToast,
             hasToastError: errorSignalPool.some(t => /失败|错误|异常|限制|频繁|原稿不存在|必须重新发布|已删除|不存在|不可编辑|无法|修改次数已达上限|不可继续修改|100024|300013/.test(t)),
             onEditPage: url.includes(${JSON.stringify(EDIT_PATH)}),
             uploadPending: progressEls.length > 0 || netBusy,
@@ -1978,6 +1989,11 @@ async function submitEdit(page) {
         if (typeof res === 'object' && res?.noteEditCapToast) {
           const err = new CommandExecutionError(`note_edit_cap_100024: ${res.noteEditCapToast}`);
           err.code = 'note_edit_cap_100024';
+          throw err;
+        }
+        if (typeof res === 'object' && res?.bodyLengthToast) {
+          const err = new CommandExecutionError(`body_length_exceeded: Xiaohongshu editor counter reports ${res.bodyLengthToast}`);
+          err.code = 'body_length_exceeded';
           throw err;
         }
         if (typeof res === 'object' && res?.quotaToast) {
@@ -2016,7 +2032,7 @@ async function submitEdit(page) {
       'Xiaohongshu edit confirmation',
     );
   } catch (error) {
-    if (!['daily_quota_exceeded', 'verification_required', 'deleted_manuscript_requires_republish', 'SECURITY_RATE_LIMIT_300013', 'note_edit_cap_100024'].includes(error?.code)) {
+    if (!['daily_quota_exceeded', 'verification_required', 'deleted_manuscript_requires_republish', 'SECURITY_RATE_LIMIT_300013', 'note_edit_cap_100024', 'body_length_exceeded'].includes(error?.code)) {
       try {
         const state = await page.evaluate(`(() => {
           const isVis = el => {

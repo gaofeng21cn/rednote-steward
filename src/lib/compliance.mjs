@@ -307,6 +307,114 @@ function sanitizeHumanitiesBlock(block, { stripMarkdown = true, brandName = '', 
   return out;
 }
 
+export function computeXhsBodyBudget(topics = [], maxTotalChars = 1000) {
+  const seen = new Set();
+  const cleanTopics = [];
+  for (const raw of (Array.isArray(topics) ? topics : [])) {
+    const t = String(raw ?? '').trim().replace(/^#+/, '').replace(/\[话题\]#?$/, '').trim();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    cleanTopics.push(t);
+  }
+  const topicCost = cleanTopics.reduce((acc, t) => acc + unicodeLength(t) + 1, 0);
+  const margin = cleanTopics.length > 0 ? 4 : 0;
+  return Math.max(80, Math.min(maxTotalChars, maxTotalChars - topicCost - margin));
+}
+
+function stripUnclosedTrailingOpeners(text) {
+  let out = String(text ?? '').trimEnd();
+  const pairs = [
+    ['（', '）'],
+    ['(', ')'],
+    ['“', '”'],
+    ['「', '」'],
+    ['《', '》'],
+  ];
+  for (let pass = 0; pass < 4; pass += 1) {
+    let changed = false;
+    for (const [open, close] of pairs) {
+      const openCount = (out.split(open).length - 1);
+      const closeCount = (out.split(close).length - 1);
+      if (openCount > closeCount) {
+        const idx = out.lastIndexOf(open);
+        if (idx >= 0 && idx >= Math.floor(out.length * 0.65)) {
+          out = out.slice(0, idx).replace(/[，,；;：:、\s]+$/, '').trimEnd();
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+  return out;
+}
+
+function trimBodyCleanlyToLimit(text, limit) {
+  const chars = [...String(text ?? '').trim()];
+  if (chars.length <= limit) return chars.join('');
+  if (limit <= 0) return '';
+  const window = chars.slice(0, limit).join('');
+  const minPos = Math.floor(limit * 0.72);
+  let cutIdx = -1;
+  for (let i = limit - 1; i >= minPos; i -= 1) {
+    if (/[。！？!?\n]/.test(chars[i])) {
+      cutIdx = i + 1;
+      break;
+    }
+  }
+  if (cutIdx < 0) {
+    for (let i = limit - 1; i >= minPos; i -= 1) {
+      if (/[；;，,]/.test(chars[i])) {
+        cutIdx = i;
+        break;
+      }
+    }
+  }
+  let candidate = (cutIdx > 0 ? chars.slice(0, cutIdx).join('') : window).trimEnd();
+  candidate = candidate.replace(/[，,；;：:、]+$/, '').trimEnd();
+  const stripped = stripUnclosedTrailingOpeners(candidate);
+  if (stripped !== candidate) {
+    candidate = stripped;
+    if (!/[。！？!?]$/.test(candidate)) {
+      const cChars = [...candidate];
+      const fallbackMin = Math.floor(limit * 0.55);
+      for (let i = cChars.length - 1; i >= fallbackMin; i -= 1) {
+        if (/[。！？!?\n]/.test(cChars[i])) {
+          candidate = cChars.slice(0, i + 1).join('').trimEnd();
+          break;
+        }
+      }
+    }
+  }
+  if (unicodeLength(candidate) > limit) {
+    candidate = [...candidate].slice(0, limit).join('').trimEnd();
+  }
+  return candidate;
+}
+
+export function fitBodyToXhsBudget(body, topics = [], maxTotalChars = 1000) {
+  const raw = String(body ?? '').trim();
+  const budget = computeXhsBodyBudget(topics, maxTotalChars);
+  if (unicodeLength(raw) <= budget) return raw;
+  const paragraphs = raw.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  if (paragraphs.length >= 2) {
+    const tail = paragraphs[paragraphs.length - 1];
+    const isFooter = /^(?:本内容基于|参考资料|医学科普仅供参考|健康科普仅供参考|本内容仅作)/.test(tail);
+    if (isFooter) {
+      const tailLen = unicodeLength(tail);
+      const mainBudget = budget - tailLen - 2;
+      if (mainBudget >= 200) {
+        const mainText = paragraphs.slice(0, -1).join('\n\n');
+        const trimmedMain = trimBodyCleanlyToLimit(mainText, mainBudget);
+        if (trimmedMain) {
+          const combined = `${trimmedMain}\n\n${tail}`;
+          if (unicodeLength(combined) <= budget) return combined;
+        }
+      }
+    }
+  }
+  return trimBodyCleanlyToLimit(raw, budget);
+}
+
 export function sanitizeHumanitiesEditorialText(text, { maxLen = null, isSrt = false, brandName = '', extraRules = null } = {}) {
   if (!text) return String(text ?? '');
   const raw = String(text);
