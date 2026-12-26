@@ -351,6 +351,49 @@ test('classifyPublishFailure routes transient publish/browser timeouts to soft_b
   }
 });
 
+test('transient_browser_timeout triggers bounded episode retry_backoff without entering paused_auth_required', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-timeout-backoff-'));
+  try {
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+    const baseMs = Date.parse('2026-12-26T00:02:43+08:00');
+    const out1 = guard.recordOutcome({
+      accountId: 'traveling-anthropologist',
+      episodeKey: 'ta:s01:03_timeout',
+      error: new Error('publish confirmation timed out after 55s'),
+      nowMs: baseMs,
+    });
+    assert.equal(out1.accountAction, 'episode_short_retry_backoff');
+    assert.equal(out1.accountState, 'ready');
+    assert.equal(out1.backoffMinutes, 2);
+    assert.equal(out1.episodeQuarantined, false);
+    assert.equal(guard.getAccountState('traveling-anthropologist', { nowMs: baseMs }).dispatchAllowed, true);
+    assert.equal(guard.getEpisodeState('ta:s01:03_timeout', 'traveling-anthropologist', { nowMs: baseMs + 60_000 }).eligible, false);
+    assert.equal(guard.getEpisodeState('ta:s01:03_timeout', 'traveling-anthropologist', { nowMs: baseMs + 121_000 }).eligible, true);
+
+    const out2 = guard.recordOutcome({
+      accountId: 'traveling-anthropologist',
+      episodeKey: 'ta:s01:03_timeout',
+      error: new Error('publish confirmation timed out after 55s'),
+      nowMs: baseMs + 125_000,
+    });
+    assert.equal(out2.backoffMinutes, 4);
+    assert.equal(guard.getAccountState('traveling-anthropologist', { nowMs: baseMs + 125_000 }).state, 'ready');
+
+    // Explicit auth failure still pauses only that account
+    const authOut = guard.recordOutcome({
+      accountId: 'clinician-pro',
+      episodeKey: 'cp:s01:01_auth',
+      error: new Error('Xiaohongshu login required'),
+      nowMs: baseMs + 130_000,
+    });
+    assert.equal(authOut.accountState, 'paused_auth_required');
+    assert.equal(guard.getAccountState('clinician-pro', { nowMs: baseMs + 130_000 }).dispatchAllowed, false);
+    assert.equal(guard.getAccountState('traveling-anthropologist', { nowMs: baseMs + 130_000 }).dispatchAllowed, true);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test('deleted_on_platform allows only republish_deleted and promotes solely with allowRepublishPromotion', async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-repub-'));
   try {

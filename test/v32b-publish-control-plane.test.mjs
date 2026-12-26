@@ -623,7 +623,7 @@ test('WP-V3.2-fix: legacy quarantined 100024 auto-acks editCapLocked and converg
 
     const gm = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
 
-    // 1) 5 consecutive "publish confirmation timed out after 55s" errors never enter quarantined
+    // 1) 5 consecutive "publish confirmation timed out after 55s" errors never enter quarantined OR pause the account
     const timeoutEp = 'demo-creator:series_s01:03_timeout';
     for (let i = 0; i < 5; i += 1) {
       const out = gm.recordOutcome({
@@ -636,7 +636,11 @@ test('WP-V3.2-fix: legacy quarantined 100024 auto-acks editCapLocked and converg
       });
       assert.equal(out.episodeQuarantined, false);
       assert.notEqual(out.episodeState, 'quarantined');
+      assert.equal(out.accountAction, 'episode_short_retry_backoff');
+      assert.equal(out.accountState, 'ready');
     }
+    assert.equal(gm.getAccountState('demo-creator').dispatchAllowed, true);
+    assert.equal(gm.getAccountState('demo-creator').state, 'ready');
     assert.equal(gm.countQuarantinedEpisodes(), 0);
 
     // 2) Legacy locally quarantined edit_cap_100024 self-heals via real enqueueAndFlush() return shape (no .ok field)

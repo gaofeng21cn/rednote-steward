@@ -47,6 +47,7 @@ The bundled Skill helps an assistant follow these workflows. Your account prefer
 | Continue after interruption | Saved attempts, platform note IDs, readback, and reconciliation before another attempt |
 | Maintain existing posts | Inventory, supported text/topic/image edits, metrics, and review candidates |
 | Pre-flight compliance | Zero-browser static checks for raw Markdown syntax leaks, field limits, and optional domain profiles (`medical-science` dual-surface copy + SRT lint) |
+| Warmup & risk governance | First-class core engine (`xhs-ops governance`): built-in `new_account_warmup`, `steady_healthy`, and `post_warning_cooldown` presets enforcing warmup ramps, quiet hours, edit quotas, cross-series diversity, traffic auto-freeze, and post-warning cooldown holds |
 | Profile boards & comments | Native profile album management (`boards list/ensure/assign/reorder`) with post-verify auto-assignment, plus 2-factor quote-checked comment replies (`comments mentions/verify/reply`) |
 | Multi-account parallel & self-heal | Side-by-side Chrome profile provisioning (`browser-profiles ensure`), UID auto-binding (`account auto-bind`), paced concurrent execution (`run-parallel`), and dead-worker recovery (`heal`) |
 | Organize an account | Local series/episode catalog, inspection cursors, media lineage, and append-only metrics history |

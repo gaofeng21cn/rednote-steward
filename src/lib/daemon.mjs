@@ -39,7 +39,33 @@ import {
   MatrixHttpTaskProvider,
   utcNowIso,
 } from './outbox.mjs';
+import {
+  buildGovernancePreset,
+  evaluateDailyPublishQuota,
+  evaluateEditQuotaBlock,
+  evaluateGovernancePreflight,
+  evaluatePublishDiversityGuard,
+  evaluateTrafficAutoFreeze,
+  evaluateWarmupPublishBlock,
+  getStoredGovernancePolicy,
+  isActionHeldByCooldownPolicy,
+  listGovernancePresets,
+  resolveWarmupStagePolicy,
+} from './governance.mjs';
 import { AccountSoftBlockStateMachine, cstDateString, summarizePublishError } from './soft-block-cooldown.mjs';
+
+export {
+  buildGovernancePreset,
+  evaluateDailyPublishQuota,
+  evaluateEditQuotaBlock,
+  evaluateGovernancePreflight,
+  evaluatePublishDiversityGuard,
+  evaluateTrafficAutoFreeze,
+  evaluateWarmupPublishBlock,
+  isActionHeldByCooldownPolicy,
+  listGovernancePresets,
+  resolveWarmupStagePolicy,
+};
 
 const CST_OFFSET_MS = 8 * 3600 * 1000;
 const COVER_SSIM_MIN_THRESHOLD = 0.92;
@@ -85,286 +111,6 @@ const PROFILE_DEFAULTS = Object.freeze({
     fallbackTopics: ['科普'],
   },
 });
-
-export function resolveWarmupStagePolicy(accountConfig = {}, nowMs = Date.now()) {
-  const wp = accountConfig?.warmup_policy;
-  const baseCap = Number(accountConfig?.platforms?.xiaohongshu?.daily_publish_quota_guard ?? accountConfig?.dailyQuotaGuard) || 50;
-  if (!wp || !wp.enabled) {
-    return {
-      enabled: false,
-      days: 'off',
-      dayOffset: null,
-      dailyCap: baseCap,
-      minPublishIntervalSec: 0,
-      mountCollections: true,
-    };
-  }
-  const cstNow = new Date(nowMs + CST_OFFSET_MS);
-  const todayStr = cstNow.toISOString().slice(0, 10);
-  let dayOffset = 0;
-  if (wp.started_at) {
-    const startMs = Date.parse(`${String(wp.started_at).slice(0, 10)}T00:00:00Z`);
-    const curMs = Date.parse(`${todayStr}T00:00:00Z`);
-    if (Number.isFinite(startMs) && Number.isFinite(curMs)) {
-      dayOffset = Math.max(0, Math.floor((curMs - startMs) / 86_400_000));
-    }
-  }
-  const defaultGap = Number(wp.min_publish_interval_sec) || 0;
-  let matched = null;
-  for (const stg of (wp.ramp_stages || [])) {
-    if (!stg || typeof stg !== 'object') continue;
-    let sOff = 0;
-    let eOff = null;
-    if (stg.day_offset_start != null) {
-      sOff = Number(stg.day_offset_start);
-      eOff = stg.day_offset_end != null ? Number(stg.day_offset_end) : null;
-    } else {
-      const m = /^D(\d+)(?:-D(\d+)|\+)?$/i.exec(String(stg.days || '').trim());
-      if (!m) continue;
-      sOff = Math.max(0, Number(m[1]) - 1);
-      eOff = m[2] ? Number(m[2]) - 1 : null;
-    }
-    if (dayOffset >= sOff && (eOff === null || dayOffset <= eOff)) {
-      matched = stg;
-      break;
-    }
-  }
-  if (!matched) {
-    return {
-      enabled: true,
-      days: `D${dayOffset + 1}`,
-      dayOffset,
-      dailyCap: baseCap,
-      minPublishIntervalSec: defaultGap,
-      mountCollections: dayOffset >= 7,
-    };
-  }
-  return {
-    enabled: true,
-    days: String(matched.days || `D${dayOffset + 1}`),
-    dayOffset,
-    dailyCap: matched.daily_cap != null ? Number(matched.daily_cap) : baseCap,
-    minPublishIntervalSec: matched.min_publish_interval_sec != null ? Number(matched.min_publish_interval_sec) : defaultGap,
-    mountCollections: matched.mount_collections != null ? Boolean(matched.mount_collections) : dayOffset >= 7,
-  };
-}
-
-export function evaluateWarmupPublishBlock(accountConfig = {}, { latestPublishedMs = null, nowMs = Date.now() } = {}) {
-  const wp = accountConfig?.warmup_policy;
-  if (!wp || !wp.enabled) return null;
-  const stage = resolveWarmupStagePolicy(accountConfig, nowMs);
-  if (stage.dailyCap <= 0) return 'warmup_silent_seed_active';
-
-  const cstNow = new Date(nowMs + CST_OFFSET_MS);
-  const cstHour = cstNow.getUTCHours();
-  if (Array.isArray(wp.allowed_hours_cst) && wp.allowed_hours_cst.length === 2) {
-    const [startH, endH] = wp.allowed_hours_cst.map(Number);
-    if (!(cstHour >= startH && cstHour < endH)) {
-      return `warmup_quiet_hours_until_${String(startH).padStart(2, '0')}_00_cst`;
-    }
-  }
-  if (stage.minPublishIntervalSec > 0 && Number.isFinite(latestPublishedMs)) {
-    const elapsedSec = (nowMs - latestPublishedMs) / 1000;
-    if (elapsedSec >= 0 && elapsedSec < stage.minPublishIntervalSec) {
-      return 'warmup_interval_guard_active';
-    }
-  }
-  return null;
-}
-
-export function evaluateDailyPublishQuota(
-  accountConfig = {},
-  {
-    hubTodayCount = null,
-    localLedgerTodayCount = 0,
-    dailyCap = null,
-    warmupBlock = null,
-    nowMs = Date.now(),
-  } = {},
-) {
-  const resolvedCap = dailyCap != null
-    ? Math.max(0, Math.trunc(Number(dailyCap) || 0))
-    : Math.max(0, Math.trunc(Number(resolveWarmupStagePolicy(accountConfig, nowMs).dailyCap) || 0));
-  const hubCount = Math.max(
-    0,
-    Math.trunc(Number(hubTodayCount ?? accountConfig?.hub_account_snapshot?.today_new_publish_count ?? 0) || 0),
-  );
-  const localCount = Math.max(0, Math.trunc(Number(localLedgerTodayCount || 0) || 0));
-  const effectiveTodayCount = Math.max(hubCount, localCount);
-  const rawReserve = accountConfig?.platforms?.xiaohongshu?.republish_daily_reserve
-    ?? accountConfig?.republish_daily_reserve
-    ?? accountConfig?.republishDailyReserve
-    ?? accountConfig?.hub_account_snapshot?.republish_daily_reserve;
-  const baseReserve = (rawReserve !== undefined && rawReserve !== null && Number.isFinite(Number(rawReserve)))
-    ? Math.max(0, Math.min(resolvedCap, Math.trunc(Number(rawReserve))))
-    : (resolvedCap >= 20 ? 5 : 0);
-  const cstNow = new Date(nowMs + CST_OFFSET_MS);
-  const cstHour = cstNow.getUTCHours();
-  const reserveReleasedAfter22Cst = cstHour >= 22;
-  const activeReserve = reserveReleasedAfter22Cst ? 0 : baseReserve;
-  const publishNewCap = Math.max(0, resolvedCap - activeReserve);
-  const republishDeletedCap = resolvedCap;
-  return {
-    dailyCap: resolvedCap,
-    hubTodayCount: hubCount,
-    localLedgerTodayCount: localCount,
-    effectiveTodayCount,
-    baseReserve,
-    activeReserve,
-    reserveReleasedAfter22Cst,
-    publishNewCap,
-    republishDeletedCap,
-    canPublishNew: warmupBlock === null && effectiveTodayCount < publishNewCap,
-    canRepublishDeleted: warmupBlock === null && effectiveTodayCount < republishDeletedCap,
-  };
-}
-
-function parseIsoMsAny(value) {
-  if (!value) return null;
-  const s = String(value).trim();
-  if (!s) return null;
-  const ms = Date.parse(s);
-  return Number.isFinite(ms) ? ms : null;
-}
-
-const EDIT_ACTION_KINDS = new Set(['swap_video', 'swap_cover', 'swap_copy', 'swap_carousel']);
-
-export function isActionHeldByCooldownPolicy(cooldownPolicy, actionKind, nowMs = Date.now()) {
-  if (!cooldownPolicy || typeof cooldownPolicy !== 'object' || !cooldownPolicy.enabled) {
-    return { held: false, until: null, reason: null };
-  }
-  const writeHoldRaw = cooldownPolicy.write_hold_until;
-  const writeHoldMs = parseIsoMsAny(writeHoldRaw);
-  if (writeHoldMs !== null && writeHoldMs > nowMs) {
-    return {
-      held: true,
-      until: String(writeHoldRaw),
-      reason: String(cooldownPolicy.reason || 'write_hold_active'),
-    };
-  }
-  const holds = cooldownPolicy.action_holds;
-  if (holds && typeof holds === 'object' && actionKind in holds) {
-    const actHoldRaw = holds[actionKind];
-    const actHoldMs = parseIsoMsAny(actHoldRaw);
-    if (actHoldMs !== null && actHoldMs > nowMs) {
-      return {
-        held: true,
-        until: String(actHoldRaw),
-        reason: String(cooldownPolicy.reason || `action_hold:${actionKind}`),
-      };
-    }
-  }
-  return { held: false, until: null, reason: null };
-}
-
-export function evaluateEditQuotaBlock(
-  cooldownPolicy,
-  {
-    ledgerDoc = null,
-    lastEditAtMs = 0,
-    nowMs = Date.now(),
-    actionKind = '',
-  } = {},
-) {
-  if (!cooldownPolicy || typeof cooldownPolicy !== 'object' || !cooldownPolicy.enabled) return null;
-  if (!EDIT_ACTION_KINDS.has(String(actionKind || ''))) return null;
-
-  const effAfterMs = parseIsoMsAny(cooldownPolicy.edit_quota_effective_after);
-  if (effAfterMs !== null && nowMs < effAfterMs) {
-    return null;
-  }
-
-  const todayCst = cstDateString(nowMs);
-  const rows = Array.isArray(ledgerDoc?.rows) ? ledgerDoc.rows : [];
-  let editsToday = 0;
-  let latestLedgerEditMs = 0;
-  for (const r of rows) {
-    if (!r || typeof r !== 'object') continue;
-    const upRaw = r.upgraded_at || r.remastered_at;
-    const upMs = parseIsoMsAny(upRaw);
-    if (upMs === null) continue;
-    if (cstDateString(upMs) === todayCst) editsToday += 1;
-    if (upMs > latestLedgerEditMs) latestLedgerEditMs = upMs;
-  }
-
-  const lastMs = Math.max(latestLedgerEditMs, Number(lastEditAtMs || 0) || 0);
-  const minIntervalSec = Number(cooldownPolicy.min_edit_interval_sec ?? 0);
-  if (Number.isFinite(minIntervalSec) && minIntervalSec > 0 && lastMs > 0 && nowMs >= lastMs) {
-    if ((nowMs - lastMs) < minIntervalSec * 1000) {
-      return 'cooldown_edit_interval_guard';
-    }
-  }
-
-  const rawCap = cooldownPolicy.daily_edit_quota_guard;
-  if (rawCap !== undefined && rawCap !== null && rawCap !== '') {
-    const dailyEditCap = Math.max(0, Math.trunc(Number(rawCap)));
-    if (Number.isFinite(dailyEditCap) && editsToday >= dailyEditCap) {
-      return 'cooldown_daily_edit_quota_reached';
-    }
-  }
-  return null;
-}
-
-export function evaluateTrafficAutoFreeze(cooldownPolicy, { metricsDoc = null, nowMs = Date.now() } = {}) {
-  const empty = { frozen: false, reason: null, medianViews24h: null, exposureWowPct: null };
-  if (!cooldownPolicy || typeof cooldownPolicy !== 'object' || !cooldownPolicy.enabled) return empty;
-  if (!metricsDoc || typeof metricsDoc !== 'object') return empty;
-
-  const toFiniteOrNull = (val) => {
-    if (val === null || val === undefined || val === '') return null;
-    const n = Number(val);
-    return Number.isFinite(n) ? n : null;
-  };
-
-  const exposureWowPct = toFiniteOrNull(metricsDoc.exposure_wow_pct ?? metricsDoc.summary?.exposure_wow_pct);
-  let medianViews24h = toFiniteOrNull(metricsDoc.median_views_24h ?? metricsDoc.summary?.median_views_24h);
-
-  if (medianViews24h === null) {
-    const rawRows = metricsDoc.rows ?? metricsDoc.notes ?? metricsDoc.items ?? [];
-    const rows = Array.isArray(rawRows) ? rawRows : (rawRows && typeof rawRows === 'object' ? Object.values(rawRows) : []);
-    const cutoffMs = nowMs - 72 * 3600_000;
-    const recentViews = [];
-    for (const r of rows) {
-      if (!r || typeof r !== 'object') continue;
-      const pubRaw = String(r.published_at || r.created_at || '').trim();
-      const pubMs = pubRaw
-        ? Date.parse(pubRaw.includes('T') ? pubRaw : `${pubRaw.slice(0, 16).replace(' ', 'T')}:00+08:00`)
-        : NaN;
-      if (!Number.isFinite(pubMs) || pubMs < cutoffMs || pubMs > nowMs) continue;
-      const views = toFiniteOrNull(r.views ?? r.read_count ?? r.view_count);
-      if (views !== null) recentViews.push(views);
-    }
-    if (recentViews.length >= 3) {
-      recentViews.sort((a, b) => a - b);
-      const mid = Math.floor(recentViews.length / 2);
-      medianViews24h = recentViews.length % 2 === 1
-        ? recentViews[mid]
-        : (recentViews[mid - 1] + recentViews[mid]) / 2;
-    }
-  }
-
-  const wowThreshold = toFiniteOrNull(cooldownPolicy.auto_freeze_exposure_wow_pct);
-  if (wowThreshold !== null && exposureWowPct !== null && exposureWowPct <= wowThreshold) {
-    return {
-      frozen: true,
-      reason: `traffic_auto_freeze:exposure_wow_${exposureWowPct}pct`,
-      medianViews24h,
-      exposureWowPct,
-    };
-  }
-
-  const medThreshold = toFiniteOrNull(cooldownPolicy.auto_freeze_median_views_24h);
-  if (medThreshold !== null && medianViews24h !== null && medianViews24h <= medThreshold) {
-    return {
-      frozen: true,
-      reason: `traffic_auto_freeze:median_views_${medianViews24h}`,
-      medianViews24h,
-      exposureWowPct,
-    };
-  }
-
-  return { frozen: false, reason: null, medianViews24h, exposureWowPct };
-}
 
 export async function ensureOpencliBridgeHealthy() {
   const st = await runOpencli(['daemon', 'status'], { timeoutMs: 12_000 });
@@ -525,7 +271,7 @@ export async function resolveManagedAccountsMetadata({
       ?? profilePreset.dailyQuotaGuard
       ?? 50,
     );
-    const warmupPolicy = cEntry.warmup_policy || (hWarm
+    const warmupPolicy = cEntry.warmup_policy || hMeta.warmup_policy || (hWarm
       ? {
           enabled: true,
           ramp_stages: [{

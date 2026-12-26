@@ -527,6 +527,42 @@ tool('comments_reply', 'Post replies to reader comments with 2-factor target quo
   '--window', window,
 ], { timeout: 600_000 }), { readOnly: false, browser: true });
 
+tool('governance_presets', 'List built-in Xiaohongshu account warmup, steady-state pacing, and post-warning cooldown governance presets.', {}, () => callCli(['governance', 'presets']));
+tool('governance_status', 'Show the active local governance policy (warmup ramp, quiet hours, edit quotas, diversity caps, traffic auto-freeze, cooldown holds) for an account.', { account }, ({ account }) => callCli(['governance', 'show', '--account', account]));
+tool('governance_configure', 'Apply a built-in governance preset or custom JSON policy to an account locally.', {
+  account,
+  preset: z.enum(['new_account_warmup', 'steady_healthy', 'post_warning_cooldown', 'unrestricted']).optional(),
+  policyJson: z.string().optional(),
+  cooldownDays: z.number().int().min(1).max(30).optional(),
+  allowActions: z.array(z.string()).optional(),
+  reason: z.string().optional(),
+}, ({ account, preset, policyJson, cooldownDays, allowActions, reason }) => callCli([
+  'governance', 'set', '--account', account,
+  ...(preset ? ['--preset', preset] : []),
+  ...(policyJson ? ['--json', policyJson] : []),
+  ...(cooldownDays != null ? ['--days', String(cooldownDays)] : []),
+  ...(allowActions?.length ? ['--allow-actions', allowActions.join(',')] : []),
+  ...(reason ? ['--reason', reason] : []),
+]), { readOnly: false });
+tool('governance_cooldown', 'Activate a post-warning cooldown freeze on high-risk account writes while optionally allowing named drain actions.', {
+  account,
+  days: z.number().int().min(1).max(30).default(7),
+  reason: z.string().optional(),
+  allowActions: z.array(z.string()).optional(),
+}, ({ account, days, reason, allowActions }) => callCli([
+  'governance', 'cooldown', '--account', account, '--days', String(days),
+  ...(reason ? ['--reason', reason] : []),
+  ...(allowActions?.length ? ['--allow-actions', allowActions.join(',')] : []),
+]), { readOnly: false });
+tool('governance_audit', 'Run a zero-browser governance preflight evaluation (warmup stage, quiet hours, daily quota, edit pacing, traffic freeze, series diversity) for an action.', {
+  account,
+  action: z.string().default('publish_new'),
+  seriesId: z.string().optional(),
+}, ({ account, action, seriesId }) => callCli([
+  'governance', 'audit', '--account', account, '--action', action,
+  ...(seriesId ? ['--series-id', seriesId] : []),
+]));
+
 server.registerResource('capabilities', 'rednote://capabilities', {
   description: 'RedNote Steward entry points and operating boundaries.', mimeType: 'application/json',
 }, async () => ({ contents: [{ uri: 'rednote://capabilities', mimeType: 'application/json', text: JSON.stringify({

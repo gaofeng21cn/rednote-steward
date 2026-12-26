@@ -15,4 +15,7 @@
   - **发布前静态合规门禁**：`xhs-ops preflight` 与 `ingest --compliance general|medical-science` 在零浏览器开销下拦截裸露 Markdown 语法残留、字段越界及正文/字幕双表层高危词（支持临床否定辟谣白名单）；`post.json` 原生支持 `requiredTopics`/`optionalTopics` 主副话题分级与 `"board"` / `"collection"` 发布后自动归入专辑及主页合集。
   - **多号并排整备、并发调度与队列自愈**：`browser-profiles ensure` 整备左右无重叠独立 Chrome 实例并检测扩展 `8192` 待开启开关；`account auto-bind` 按平台稳定 UID 自动配对 Profile；`run-parallel` 支持跨账号真正并发、单号 `45–55s` 节拍保护、两阶段封面自动续修、`media_kind_mismatch` 形态错配快败解锁及单帖连续失败熔断隔离；`heal [--reconcile-quota]` 自动回收崩溃进程遗留的写前僵尸锁与经核验未成帖的 `-14000` 配额阻塞。
   - **主页创作者合集（`collections`）、收藏专辑（`boards`）与防串楼评论（`comments`）**：内置 `steward-collections`（个人主页顶部创作者合集列表、旧合集 1:1 原地改名升级、新建合集、批量移出/归集、排序及零笔记空旧合集安全清理，严格校验标题 `<= 20` 字与简介 `<= 50` 字）、`steward-boards`（`收藏 -> 专辑` 列表、幂等建表/私密化、抗风控节流归档、置顶重排）与 `steward-comments`（通知拉取、现场线程展开核验、回复框引用摘要双因子防串楼核对 + 发送后 DOM 实测回读）。
+- **养号、节奏控制与风控治理一等核心能力（`src/lib/governance.mjs`）**：
+  - **四套内置治理预设**：`new_account_warmup`（`D1-D7` 静默 → `D8-D14: 1/日` → `D15-D21: 2/日` → `D22+: <=3/日`）、`steady_healthy`（每日 `<=3` 篇、白天 `08:00–22:00 CST`、间隔 `>=4h`、编辑 `<=5/日` 且间隔 `>=30m`、同系列单日 `<=1`、跨系列间隔 `>=5`、姊妹系列 `30` 天冷静期）、`post_warning_cooldown`（默认 `7` 天冻结高敏写入，可放行指定收口动作，解冻后 `1→2→<=3/日` 恢复）与 `unrestricted`。
+  - **统一预检与双轨生效**：`xhs-ops governance presets|show|set|cooldown|audit` 及 5 个 MCP 工具共用 SQLite `account_policies.governance`；`controller.execute` 与 `daemon.mjs` 均执行同一套预检（含流量骤降自动熔断 `median_views_24h <= 20` / `exposure_wow_pct <= -35%` 与警告后禁批量删帖/刷申诉纪律），详见 `docs/account-governance.md`。
 
