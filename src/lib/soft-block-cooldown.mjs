@@ -1111,3 +1111,28 @@ export class AccountSoftBlockStateMachine {
     }
   }
 }
+
+/**
+ * Build the authoritative local quarantine digest bound to StateHub's revision URI,
+ * manifest SHA-256, and monotonic `manifest_epoch` so Hub-side retries/re-seals never
+ * bounce off stale local guard entries (while `100024` still checks raw `inputDigest`).
+ */
+export function buildQuarantineGuardDigest(lease, inputDigest) {
+  const base = String(inputDigest || '');
+  const payload = lease?.input_payload || {};
+  const manifestUri = String(lease?.manifest_uri || payload?.manifest_uri || '').trim();
+  const manifestSha = String(lease?.bundle_manifest_sha256 || payload?.bundle_manifest_sha256 || '').trim().toLowerCase();
+  const rawEpoch = lease?.manifest_epoch ?? payload?.manifest_epoch;
+  const manifestEpoch = Number.isFinite(Number(rawEpoch)) ? Math.max(0, Math.trunc(Number(rawEpoch))) : 0;
+  const manifestRevisionToken = (manifestUri || manifestSha) ? `${manifestUri}@${manifestSha}` : '';
+  if (manifestRevisionToken && manifestEpoch > 0) {
+    return `${base}|m:${manifestRevisionToken}|e:${manifestEpoch}`;
+  }
+  if (manifestRevisionToken) {
+    return `${base}|m:${manifestRevisionToken}`;
+  }
+  if (manifestEpoch > 0) {
+    return `${base}|e:${manifestEpoch}`;
+  }
+  return base;
+}

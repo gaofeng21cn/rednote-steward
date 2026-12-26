@@ -1049,6 +1049,51 @@ test('local quarantine digest includes manifest revision while preserving 100024
     assert.equal(stageCalls, 5);
     assert.equal(reported.length, 2);
     assert.equal(heartbeats.length, 1);
+
+    // 5. Same video SHA & same manifest_uri, Hub bumps manifest_epoch 2 -> 3 via retry_quarantined -> auto-unquarantine!
+    const epEpoch = 'clinician-pro:s01:epoch_ep';
+    const makeEpochLease = (id, epoch) => ({
+      lease_id: id,
+      claim_token: `tok_${id}`,
+      episode_key: epEpoch,
+      action_kind: 'swap_video',
+      manifest_uri: 'accounts/a/revs/r2_same.bundle.json',
+      manifest_epoch: epoch,
+      input_payload: {
+        manifest_uri: 'accounts/a/revs/r2_same.bundle.json',
+        bundle_manifest_sha256: 'm_same_sha',
+        manifest_epoch: epoch,
+        stages: { video: { artifact_sha256: 'v_same_sha_64' } },
+        live_binding: { note_id: '6b2c9a5b0000000028011a39', live_state: 'published' },
+      },
+    });
+    await executeClaimedMatrixLease({ ...baseArgs, lease: { ...makeEpochLease('e1', 2), manifest_uri: 'accounts/a/revs/r2_old.bundle.json', input_payload: { ...makeEpochLease('e1', 2).input_payload, manifest_uri: 'accounts/a/revs/r2_old.bundle.json' } } });
+    fakeNow += 60_000;
+    await executeClaimedMatrixLease({ ...baseArgs, lease: { ...makeEpochLease('e2', 2), manifest_uri: 'accounts/a/revs/r2_old.bundle.json', input_payload: { ...makeEpochLease('e2', 2).input_payload, manifest_uri: 'accounts/a/revs/r2_old.bundle.json' } } });
+    fakeNow += 120_000;
+    const epRes3 = await executeClaimedMatrixLease({ ...baseArgs, lease: { ...makeEpochLease('e3', 2), manifest_uri: 'accounts/a/revs/r2_old.bundle.json', input_payload: { ...makeEpochLease('e3', 2).input_payload, manifest_uri: 'accounts/a/revs/r2_old.bundle.json' } } });
+    assert.equal(epRes3.episodeState, 'quarantined');
+    assert.equal(stageCalls, 8);
+    // Epoch bump 2 -> 3 with identical manifest_uri/sha and video sha clears local guard immediately
+    const epResBumped = await executeClaimedMatrixLease({ ...baseArgs, lease: { ...makeEpochLease('e4', 3), manifest_uri: 'accounts/a/revs/r2_old.bundle.json', input_payload: { ...makeEpochLease('e4', 3).input_payload, manifest_uri: 'accounts/a/revs/r2_old.bundle.json' } } });
+    assert.equal(stageCalls, 9);
+    assert.notEqual(epResBumped.reason, 'episode_quarantined_reported_to_hub');
+
+    // 6. 100024 edit-cap preservation stays parked even when manifest_epoch increments
+    const capEpochEp = 'clinician-pro:s01:cap_epoch_ep';
+    guardMachine.quarantineEpisode(capEpochEp, 'clinician-pro', {
+      inputDigest: 'v_same_sha_64',
+      reason: 'note_edit_cap_100024_preserve_high_engagement',
+    });
+    const resCapEpoch = await executeClaimedMatrixLease({
+      ...baseArgs,
+      lease: {
+        ...makeEpochLease('e_cap', 5),
+        episode_key: capEpochEp,
+      },
+    });
+    assert.equal(resCapEpoch.reason, 'episode_quarantined_locally');
+    assert.equal(stageCalls, 9);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
