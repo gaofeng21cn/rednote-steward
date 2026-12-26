@@ -191,7 +191,10 @@ export function listGovernancePresets() {
 
 export function resolveWarmupStagePolicy(accountConfig = {}, nowMs = Date.now()) {
   const wp = accountConfig?.warmup_policy;
-  const baseCap = Number(accountConfig?.platforms?.xiaohongshu?.daily_publish_quota_guard ?? accountConfig?.dailyQuotaGuard) || 50;
+  const rawBaseCap = accountConfig?.platforms?.xiaohongshu?.daily_publish_quota_guard ?? accountConfig?.dailyQuotaGuard;
+  const baseCap = (rawBaseCap !== undefined && rawBaseCap !== null && rawBaseCap !== '' && Number.isFinite(Number(rawBaseCap)))
+    ? Math.max(0, Math.trunc(Number(rawBaseCap)))
+    : 50;
   if (!wp || !wp.enabled) {
     return {
       enabled: false,
@@ -306,7 +309,22 @@ export function evaluateDailyPublishQuota(
   const reserveReleasedAfter22Cst = cstHour >= 22;
   const activeReserve = reserveReleasedAfter22Cst ? 0 : baseReserve;
   const publishNewCap = Math.max(0, resolvedCap - activeReserve);
-  const republishDeletedCap = resolvedCap;
+  const cpol = accountConfig?.cooldown_policy || null;
+  const rawRepubOverride = cpol?.enabled ? cpol?.republish_deleted_daily_cap : null;
+  const repubOverrideCap = (rawRepubOverride !== undefined && rawRepubOverride !== null && Number.isFinite(Number(rawRepubOverride)))
+    ? Math.max(0, Math.trunc(Number(rawRepubOverride)))
+    : 0;
+  const repubHeld = isActionHeldByCooldownPolicy(cpol, 'republish_deleted', nowMs).held;
+  const repubOverrideActive = Boolean(cpol?.enabled && !repubHeld && repubOverrideCap > 0);
+  const wp = accountConfig?.warmup_policy || null;
+  const allowedRange = (Array.isArray(wp?.allowed_hours_cst) && wp.allowed_hours_cst.length === 2)
+    ? wp.allowed_hours_cst.map(Number)
+    : [8, 22];
+  const inQuietHours = !(cstHour >= allowedRange[0] && cstHour < allowedRange[1]);
+  const republishDeletedCap = repubOverrideActive ? Math.max(resolvedCap, repubOverrideCap) : resolvedCap;
+  const canRepublishDeleted = repubOverrideActive
+    ? (!inQuietHours && effectiveTodayCount < republishDeletedCap)
+    : (warmupBlock === null && effectiveTodayCount < republishDeletedCap);
   return {
     dailyCap: resolvedCap,
     hubTodayCount: hubCount,
@@ -317,8 +335,9 @@ export function evaluateDailyPublishQuota(
     reserveReleasedAfter22Cst,
     publishNewCap,
     republishDeletedCap,
+    republishOverrideActive: repubOverrideActive,
     canPublishNew: warmupBlock === null && effectiveTodayCount < publishNewCap,
-    canRepublishDeleted: warmupBlock === null && effectiveTodayCount < republishDeletedCap,
+    canRepublishDeleted,
   };
 }
 

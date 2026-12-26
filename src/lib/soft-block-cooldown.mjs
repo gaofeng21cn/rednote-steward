@@ -873,18 +873,68 @@ export class AccountSoftBlockStateMachine {
           };
         }
 
+        if (cls.category === 'transient_browser_timeout') {
+          const prevErr = String(curEp?.last_error || '');
+          const stepMatch = prevErr.match(/\[timeout_backoff_step=(\d+)\]/);
+          const nextStep = stepMatch ? Number(stepMatch[1]) + 1 : 0;
+          const backoffMin = Math.min(15, 2 * (2 ** Math.min(3, nextStep)));
+          const untilIso = new Date(nowMs + backoffMin * 60 * 1000).toISOString();
+          const epEpoch = curEp ? Number(curEp.epoch) + 1 : 1;
+          const storedErr = `${errText} [timeout_backoff_step=${nextStep}]`;
+          db.prepare(`
+            INSERT INTO episode_guard_states (episode_key, account_id, state, epoch, fail_count, bound_note_id, cooldown_until, last_error, updated_at)
+            VALUES (?, ?, 'retry_backoff', ?, 0, ?, ?, ?, ?)
+            ON CONFLICT(episode_key) DO UPDATE SET
+              state = 'retry_backoff',
+              epoch = excluded.epoch,
+              bound_note_id = COALESCE(excluded.bound_note_id, episode_guard_states.bound_note_id),
+              cooldown_until = excluded.cooldown_until,
+              last_error = excluded.last_error,
+              updated_at = excluded.updated_at
+          `).run(String(episodeKey), String(accountId), epEpoch, cleanBoundNoteId, untilIso, storedErr, nowIso);
+          return {
+            ok: false,
+            classification: cls,
+            accountAction: 'episode_short_retry_backoff',
+            accountState: acct.state,
+            cooldownUntil: untilIso,
+            backoffMinutes: backoffMin,
+            episodeQuarantined: false,
+            quarantinedCount: this._countQuarantined(db),
+          };
+        }
+
         // auth_required: pause ONLY this account, alert, never touch sibling accounts or quarantine episodes
+        if (cls.category === 'auth_required') {
+          db.prepare(`
+            UPDATE account_runtime_states
+            SET state = 'paused_auth_required', epoch = ?, auth_alert = ?, updated_at = ?
+            WHERE account_id = ? AND epoch = ?
+          `).run(nextEpoch, errText, nowIso, String(accountId), acct.epoch);
+          return {
+            ok: false,
+            classification: cls,
+            accountAction: 'pause_single_account_and_alert',
+            accountState: 'paused_auth_required',
+            authAlert: errText,
+            episodeQuarantined: false,
+            quarantinedCount: this._countQuarantined(db),
+          };
+        }
+
+        // Safe bounded fallback for any unenumerated soft_block category (never permanent auth lock)
+        const fallbackUntilIso = new Date(nowMs + 5 * 60 * 1000).toISOString();
         db.prepare(`
           UPDATE account_runtime_states
-          SET state = 'paused_auth_required', epoch = ?, auth_alert = ?, updated_at = ?
+          SET state = 'cooldown', epoch = ?, cooldown_until = ?, cooldown_reason = ?, updated_at = ?
           WHERE account_id = ? AND epoch = ?
-        `).run(nextEpoch, errText, nowIso, String(accountId), acct.epoch);
+        `).run(nextEpoch, fallbackUntilIso, String(cls.category || 'soft_block_cooldown'), nowIso, String(accountId), acct.epoch);
         return {
           ok: false,
           classification: cls,
-          accountAction: 'pause_single_account_and_alert',
-          accountState: 'paused_auth_required',
-          authAlert: errText,
+          accountAction: 'cooldown_5m_soft_block_fallback',
+          accountState: 'cooldown',
+          cooldownUntil: fallbackUntilIso,
           episodeQuarantined: false,
           quarantinedCount: this._countQuarantined(db),
         };

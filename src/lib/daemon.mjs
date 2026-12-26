@@ -271,7 +271,7 @@ export async function resolveManagedAccountsMetadata({
       ?? profilePreset.dailyQuotaGuard
       ?? 50,
     );
-    const warmupPolicy = cEntry.warmup_policy || (hWarm
+    const warmupPolicy = cEntry.warmup_policy || hMeta.warmup_policy || (hWarm
       ? {
           enabled: true,
           ramp_stages: [{

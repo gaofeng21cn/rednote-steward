@@ -210,3 +210,124 @@ test('runPrimaryMatrixHttpCycle filters held kinds while allowing unheld swap_vi
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('cooldown_policy republish_deleted_daily_cap permits daytime error-queue republish while keeping other writes frozen', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-repub-cap-'));
+  const prevHome = process.env.XHS_OPS_HOME;
+  try {
+    const homeDir = path.join(tmp, 'home');
+    process.env.XHS_OPS_HOME = homeDir;
+    await fs.mkdir(homeDir, { recursive: true });
+    await fs.writeFile(path.join(homeDir, 'accounts.json'), JSON.stringify({
+      schemaVersion: 1,
+      accounts: [
+        { alias: 'demo-med', userId: 'uid-med-repub', profile: 'prof-med', name: 'Demo Med' },
+      ],
+    }));
+    const runtimeDir = path.join(tmp, 'runtime');
+    const stateDir = path.join(tmp, 'state');
+    const lockDir = path.join(tmp, 'locks');
+    await fs.mkdir(runtimeDir, { recursive: true });
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.mkdir(lockDir, { recursive: true });
+
+    const warmupPol = {
+      enabled: true,
+      started_at: '2026-12-26',
+      allowed_hours_cst: [8, 22],
+      ramp_stages: [
+        { days: 'D1-D7', day_offset_start: 0, day_offset_end: 6, daily_cap: 0, min_publish_interval_sec: 28800 },
+      ],
+    };
+    const cooldownPol = {
+      enabled: true,
+      reason: 'warning_cooldown',
+      republish_deleted_daily_cap: 1,
+      action_holds: {
+        publish_new: '2027-01-01T23:59:59+08:00',
+        swap_copy: '2027-01-01T23:59:59+08:00',
+        swap_cover: '2027-01-01T23:59:59+08:00',
+        swap_carousel: '2027-01-01T23:59:59+08:00',
+        original_backfill: '2027-01-01T23:59:59+08:00',
+      },
+    };
+    const makeProvider = (todayCount, claimed) => ({
+      client: { configured: true, sendNodeHeartbeat: async () => ({}) },
+      outbox: { flushPending: async () => ({}), pendingCount: () => 0 },
+      fetchDashboardSnapshot: async () => ({
+        accounts: { 'demo-acct': { display_name: 'Demo Med', today_new_publish_count: todayCount } },
+        overview: {
+          accounts_meta: {
+            'demo-acct': {
+              account_alias: 'demo-med',
+              publish_station_id: 'PUB-03',
+              compliance_profile: 'medical-science',
+              daily_publish_quota_guard: 0,
+              warmup_policy: warmupPol,
+              cooldown_policy: cooldownPol,
+            },
+          },
+        },
+      }),
+      claimNextPublishLease: async ({ actionKinds }) => {
+        claimed.push(actionKinds);
+        return null;
+      },
+    });
+    const guardMachine = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'guard.sqlite') });
+
+    // Daytime 09:00 CST with 0 published today: ONLY republish_deleted is allowed
+    const claimedDay = [];
+    await runPrimaryMatrixHttpCycle({
+      matrixProvider: makeProvider(0, claimedDay),
+      guardMachine,
+      controller: {},
+      runtimeDir,
+      stateDir,
+      lockDir,
+      skipOpencliHealthCheck: true,
+      useSharedPub03Locks: false,
+      nowMs: Date.parse('2026-12-26T09:00:00+08:00'),
+    });
+    assert.equal(claimedDay.length, 1);
+    assert.ok(claimedDay[0].includes('republish_deleted'));
+    assert.equal(claimedDay[0].includes('publish_new'), false);
+    assert.equal(claimedDay[0].includes('swap_copy'), false);
+    assert.equal(claimedDay[0].includes('swap_cover'), false);
+
+    // Nighttime 02:00 CST: republish_deleted blocked by allowed_hours_cst quiet window (swap_video unaffected)
+    const claimedNight = [];
+    await runPrimaryMatrixHttpCycle({
+      matrixProvider: makeProvider(0, claimedNight),
+      guardMachine,
+      controller: {},
+      runtimeDir,
+      stateDir,
+      lockDir,
+      skipOpencliHealthCheck: true,
+      useSharedPub03Locks: false,
+      nowMs: Date.parse('2026-12-26T02:00:00+08:00'),
+    });
+    assert.equal(claimedNight.length === 0 || !claimedNight[0].includes('republish_deleted'), true);
+    assert.equal(claimedNight.length === 0 || !claimedNight[0].includes('publish_new'), true);
+
+    // Daytime after cap (1/1) reached: republish_deleted blocked
+    const claimedCap = [];
+    await runPrimaryMatrixHttpCycle({
+      matrixProvider: makeProvider(1, claimedCap),
+      guardMachine,
+      controller: {},
+      runtimeDir,
+      stateDir,
+      lockDir,
+      skipOpencliHealthCheck: true,
+      useSharedPub03Locks: false,
+      nowMs: Date.parse('2026-12-26T10:00:00+08:00'),
+    });
+    assert.equal(claimedCap.length === 0 || !claimedCap[0].includes('republish_deleted'), true);
+  } finally {
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME;
+    else process.env.XHS_OPS_HOME = prevHome;
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
