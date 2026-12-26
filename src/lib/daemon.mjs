@@ -1244,7 +1244,7 @@ export async function executeClaimedMatrixLease({
   );
   const quarantineDigest = buildQuarantineGuardDigest(lease, inputDigest);
 
-  const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, {
+  let epGuard = guardMachine.getEpisodeState(episodeKey, accountId, {
     inputDigest,
     quarantineDigest,
     actionKind,
@@ -1252,6 +1252,31 @@ export async function executeClaimedMatrixLease({
     liveBindingState: String(liveBinding.live_state || ''),
     forceRepublishOnEditCap: Boolean(liveBinding.edit_cap_review_required) ? false : forceRepublishOnEditCap,
   });
+  // Single-source Hub authority: non-100024 local `quarantined` rows must never block a lease
+  // actively dispatched by StateHub (`:18950`) with a positive `manifest_epoch`.
+  const leaseManifestEpoch = Number(lease?.manifest_epoch ?? payload?.manifest_epoch ?? 0) || 0;
+  if (
+    !epGuard.eligible
+    && epGuard.state === 'quarantined'
+    && leaseId
+    && claimToken
+    && leaseManifestEpoch > 0
+    && !/note_edit_cap_100024|(?<![0-9])100024(?![0-9])/.test(String(epGuard.lastError || ''))
+    && typeof guardMachine.resetEpisodeToEligible === 'function'
+  ) {
+    guardMachine.resetEpisodeToEligible(episodeKey, accountId, {
+      boundNoteId: sourceNoteId || null,
+      reason: `delegated_to_state_hub_epoch_${leaseManifestEpoch}`,
+    });
+    epGuard = guardMachine.getEpisodeState(episodeKey, accountId, {
+      inputDigest,
+      quarantineDigest,
+      actionKind,
+      boundNoteId: sourceNoteId || null,
+      liveBindingState: String(liveBinding.live_state || ''),
+      forceRepublishOnEditCap: Boolean(liveBinding.edit_cap_review_required) ? false : forceRepublishOnEditCap,
+    });
+  }
   if (!epGuard.eligible) {
     const lastErrStr = String(epGuard.lastError || '');
     const isEditCap100024 = /note_edit_cap_100024|(?<![0-9])100024(?![0-9])/.test(lastErrStr);
@@ -2143,6 +2168,21 @@ export async function executeClaimedMatrixLease({
               quarantine: true,
             }).catch(() => ({ ok: false }))
           : { ok: false };
+        if (
+          rep?.ok
+          && (
+            rep?.body?.state === 'quarantined'
+            || rep?.body?.quarantined === true
+            || rep?.body?.transient_deferred === true
+          )
+          && typeof guardMachine.resetEpisodeToEligible === 'function'
+        ) {
+          // Hub accepted quarantine/deferral -> drop local shadow quarantine immediately so `:18950` stays single source of truth.
+          guardMachine.resetEpisodeToEligible(episodeKey, accountId, {
+            boundNoteId: sourceNoteId || null,
+            reason: 'delegated_quarantine_to_state_hub',
+          });
+        }
         if (!rep?.ok) {
           if (typeof matrixProvider.releaseLease === 'function') {
             await matrixProvider.releaseLease(leaseId, claimToken, {

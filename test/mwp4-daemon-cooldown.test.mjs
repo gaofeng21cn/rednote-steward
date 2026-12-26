@@ -863,7 +863,7 @@ test('executeClaimedMatrixLease reports publish-side quarantines to State Hub (/
       },
       async reportPublishFailure(leaseId, claimToken, opts) {
         reported.push({ leaseId, claimToken, ...opts });
-        return { ok: true, status: 200 };
+        return { ok: true, status: 200, body: { ok: true, state: 'quarantined', quarantined: true } };
       },
     };
     const baseArgs = {
@@ -894,7 +894,7 @@ test('executeClaimedMatrixLease reports publish-side quarantines to State Hub (/
     assert.equal(releases.length, 2);
     assert.equal(reported.length, 0);
 
-    // Strike 3: quarantined -> reports to /v1/publish/fail with SM-R3 code
+    // Strike 3: quarantined -> reports to /v1/publish/fail with SM-R3 code, then drops local shadow quarantine once Hub acks
     fakeNow += 120_000;
     const res3 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l3') });
     assert.equal(res3.episodeState, 'quarantined');
@@ -902,9 +902,47 @@ test('executeClaimedMatrixLease reports publish-side quarantines to State Hub (/
     assert.equal(reported[0].errorCode, 'publish_sm_r3_digest_mismatch');
     assert.equal(reported[0].quarantine, true);
     assert.equal(heartbeats.length, 0);
+    assert.equal(
+      guardMachine.getEpisodeState('dr-mie:series_a:ep_01', 'dr-mie', {
+        inputDigest: 'def000',
+        actionKind: 'publish_new',
+      }).state,
+      'eligible',
+    );
 
-    // Subsequent claim of locally quarantined content_defect forwards to /v1/publish/fail instead of 1h heartbeat park
-    const res4 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l4') });
+    // Offline fallback: if Hub fails to ack strike 3, local guard retains quarantine and forwards on the next claim
+    let hubOnline = false;
+    const offlineProvider = {
+      ...provider,
+      async reportPublishFailure(leaseId, claimToken, opts) {
+        if (!hubOnline) return { ok: false, status: 503 };
+        reported.push({ leaseId, claimToken, ...opts });
+        return { ok: true, status: 200, body: { ok: true, state: 'quarantined', quarantined: true } };
+      },
+    };
+    const offlineArgs = { ...baseArgs, matrixProvider: offlineProvider };
+    const makeOfflineLease = (id) => ({
+      lease_id: id,
+      claim_token: `tok_${id}`,
+      episode_key: 'dr-mie:series_a:ep_offline',
+      action_kind: 'publish_new',
+      input_payload: { stages: { video: { artifact_sha256: 'off000' } } },
+    });
+    await executeClaimedMatrixLease({ ...offlineArgs, lease: makeOfflineLease('o1') });
+    fakeNow += 60_000;
+    await executeClaimedMatrixLease({ ...offlineArgs, lease: makeOfflineLease('o2') });
+    fakeNow += 120_000;
+    const resOff3 = await executeClaimedMatrixLease({ ...offlineArgs, lease: makeOfflineLease('o3') });
+    assert.equal(resOff3.episodeState, 'quarantined');
+    assert.equal(
+      guardMachine.getEpisodeState('dr-mie:series_a:ep_offline', 'dr-mie', {
+        inputDigest: 'off000',
+        actionKind: 'publish_new',
+      }).state,
+      'quarantined',
+    );
+    hubOnline = true;
+    const res4 = await executeClaimedMatrixLease({ ...offlineArgs, lease: makeOfflineLease('o4') });
     assert.equal(res4.reportedToHub, true);
     assert.equal(reported.length, 2);
     assert.equal(heartbeats.length, 0);
@@ -968,7 +1006,7 @@ test('local quarantine digest includes manifest revision while preserving 100024
       },
       async reportPublishFailure(leaseId, claimToken, opts) {
         reported.push({ leaseId, claimToken, ...opts });
-        return { ok: true, status: 200 };
+        return { ok: true, status: 200, body: { ok: true, state: 'quarantined', quarantined: true } };
       },
     };
     const baseArgs = {
@@ -997,7 +1035,7 @@ test('local quarantine digest includes manifest revision while preserving 100024
     let fakeNow = Date.now();
     t.mock.method(Date, 'now', () => fakeNow);
 
-    // 1. Three strikes on r2 quarantine locally with manifest revision in quarantined_digest
+    // 1. Three strikes on r2 report quarantine to Hub -> Hub confirms -> local shadow quarantine cleared immediately (single source of truth)!
     const ep = 'clinician-pro:s01:04_ep';
     await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l1', ep, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
     fakeNow += 60_000;
@@ -1008,24 +1046,34 @@ test('local quarantine digest includes manifest revision while preserving 100024
     assert.equal(stageCalls, 3);
     assert.equal(reported.length, 1);
 
-    const rowR2 = guardMachine.getEpisodeState(ep, 'clinician-pro', {
+    const rowAfterDelegation = guardMachine.getEpisodeState(ep, 'clinician-pro', {
       inputDigest: 'v_same_sha_64',
       quarantineDigest: 'v_same_sha_64|m:accounts/a/revs/r2_old.bundle.json@m_r2_sha',
     });
-    assert.equal(rowR2.state, 'quarantined');
-    assert.equal(rowR2.eligible, false);
-    assert.equal(rowR2.quarantinedDigest, 'v_same_sha_64|m:accounts/a/revs/r2_old.bundle.json@m_r2_sha');
+    assert.equal(rowAfterDelegation.state, 'eligible');
+    assert.equal(rowAfterDelegation.eligible, true);
 
-    // 2. Re-claim still on r2 stays quarantined locally and forwards stale error to hub
-    const resStillR2 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l4', ep, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
-    assert.equal(resStillR2.reportedToHub, true);
-    assert.equal(stageCalls, 3);
-    assert.equal(reported.length, 2);
+    // 2. Offline fallback: if Hub report fails (`ok:false`), local guard keeps episode parked until manifest revision advances
+    const origReport = provider.reportPublishFailure;
+    provider.reportPublishFailure = async (leaseId, claimToken, opts) => {
+      reported.push({ leaseId, claimToken, ...opts });
+      return { ok: false, status: 503 };
+    };
+    const offEp = 'clinician-pro:s01:offline_ep';
+    await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('o1', offEp, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
+    fakeNow += 60_000;
+    await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('o2', offEp, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
+    fakeNow += 120_000;
+    await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('o3', offEp, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
+    assert.equal(stageCalls, 6);
+    const resStillR2 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('o4', offEp, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
+    assert.equal(resStillR2.reason, 'episode_quarantined_locally');
+    assert.equal(stageCalls, 6);
+    provider.reportPublishFailure = origReport;
 
     // 3. Same video SHA but advanced manifest r3 auto-unquarantines and enters stageLeaseBundle()
-    const resR3 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l5', ep, 'accounts/a/revs/r3_new.bundle.json', 'm_r3_sha') });
-    assert.equal(stageCalls, 4);
-    assert.equal(reported.length, 2);
+    const resR3 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l5', offEp, 'accounts/a/revs/r3_new.bundle.json', 'm_r3_sha') });
+    assert.equal(stageCalls, 7);
     assert.notEqual(resR3.reason, 'episode_quarantined_reported_to_hub');
 
     // 4a. Legacy row quarantined with raw video SHA (no |m:) auto-unquarantines on r3 manifest
@@ -1035,8 +1083,7 @@ test('local quarantine digest includes manifest revision while preserving 100024
       reason: 'SM-R3 video SHA-256 mismatch vs bundle.json (v_same_sha_64 !== old_r2)',
     });
     await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l6', legacyEp, 'accounts/a/revs/r3_new.bundle.json', 'm_r3_sha') });
-    assert.equal(stageCalls, 5);
-    assert.equal(reported.length, 2);
+    assert.equal(stageCalls, 8);
 
     // 4b. 100024 edit-cap preservation row with raw video SHA stays parked despite manifest-only change
     const capEp = 'clinician-pro:s01:cap_ep';
@@ -1046,9 +1093,8 @@ test('local quarantine digest includes manifest revision while preserving 100024
     });
     const resCapR3 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l7', capEp, 'accounts/a/revs/r3_new.bundle.json', 'm_r3_sha') });
     assert.equal(resCapR3.reason, 'episode_quarantined_locally');
-    assert.equal(stageCalls, 5);
-    assert.equal(reported.length, 2);
-    assert.equal(heartbeats.length, 1);
+    assert.equal(stageCalls, 8);
+    assert.equal(heartbeats.length, 2);
 
     // 5. Same video SHA & same manifest_uri, Hub bumps manifest_epoch 2 -> 3 via retry_quarantined -> auto-unquarantine!
     const epEpoch = 'clinician-pro:s01:epoch_ep';
@@ -1073,10 +1119,12 @@ test('local quarantine digest includes manifest revision while preserving 100024
     fakeNow += 120_000;
     const epRes3 = await executeClaimedMatrixLease({ ...baseArgs, lease: { ...makeEpochLease('e3', 2), manifest_uri: 'accounts/a/revs/r2_old.bundle.json', input_payload: { ...makeEpochLease('e3', 2).input_payload, manifest_uri: 'accounts/a/revs/r2_old.bundle.json' } } });
     assert.equal(epRes3.episodeState, 'quarantined');
-    assert.equal(stageCalls, 8);
-    // Epoch bump 2 -> 3 with identical manifest_uri/sha and video sha clears local guard immediately
+    assert.equal(stageCalls, 11);
+    const epRowDelegated = guardMachine.getEpisodeState(epEpoch, 'clinician-pro', { inputDigest: 'v_same_sha_64' });
+    assert.equal(epRowDelegated.state, 'eligible');
+    // Epoch bump 2 -> 3 with identical manifest_uri/sha and video sha enters cleanly
     const epResBumped = await executeClaimedMatrixLease({ ...baseArgs, lease: { ...makeEpochLease('e4', 3), manifest_uri: 'accounts/a/revs/r2_old.bundle.json', input_payload: { ...makeEpochLease('e4', 3).input_payload, manifest_uri: 'accounts/a/revs/r2_old.bundle.json' } } });
-    assert.equal(stageCalls, 9);
+    assert.equal(stageCalls, 12);
     assert.notEqual(epResBumped.reason, 'episode_quarantined_reported_to_hub');
 
     // 6. 100024 edit-cap preservation stays parked even when manifest_epoch increments
@@ -1093,7 +1141,7 @@ test('local quarantine digest includes manifest revision while preserving 100024
       },
     });
     assert.equal(resCapEpoch.reason, 'episode_quarantined_locally');
-    assert.equal(stageCalls, 9);
+    assert.equal(stageCalls, 12);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }
