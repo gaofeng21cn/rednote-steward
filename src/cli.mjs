@@ -186,6 +186,7 @@ Usage:
   xhs-ops catalog policy --account ALIAS [--file POLICY_JSON]
   xhs-ops catalog cursor --account ALIAS [--watermark ISO8601 --boundary NOTE_ID,...]
   xhs-ops catalog inspection --account ALIAS [--limit 6]
+  xhs-ops governance presets|show|set|cooldown|audit [--account ALIAS] [--preset NAME] [--file JSON] [--json JSON] [--days 7] [--allow-actions swap_video] [--reason TEXT] [--action publish_new] [--series-id ID]
   xhs-ops backup --out DIRECTORY
   xhs-ops restore BACKUP_DIRECTORY [--target EMPTY_DIRECTORY] [--path-mappings JSON] [--apply]
   xhs-ops media-info FILE [--ffprobe]
@@ -697,6 +698,40 @@ export async function main(argv = process.argv.slice(2)) {
       dryRun: Boolean(options['dry-run']),
       window: options.window || 'background',
     });
+  }
+  else if (command === 'governance') {
+    const sub = String(positionals[0] || 'presets').trim().toLowerCase();
+    if (sub === 'presets') {
+      result = controller.governancePresets();
+    } else if (sub === 'show' || sub === 'status') {
+      result = controller.governanceShow(requireValue(options.account, 'governance show --account ALIAS'));
+    } else if (sub === 'set') {
+      const alias = requireValue(options.account, 'governance set --account ALIAS [--preset NAME|--file JSON|--json JSON]');
+      const policy = options.file || options.json ? await jsonOption(options.file || options.json, 'governance policy', null) : null;
+      const allowActions = listValues(options['allow-actions']);
+      result = controller.governanceSet(alias, {
+        preset: options.preset || '',
+        policy,
+        cooldownDays: options.days != null ? Number(options.days) : 7,
+        allowActions,
+        reason: options.reason || '',
+      });
+    } else if (sub === 'cooldown') {
+      const alias = requireValue(options.account, 'governance cooldown --account ALIAS [--days 7] [--reason TEXT] [--allow-actions swap_video]');
+      result = controller.governanceCooldown(alias, {
+        days: options.days != null ? Number(options.days) : 7,
+        reason: options.reason || '',
+        allowActions: listValues(options['allow-actions']),
+      });
+    } else if (sub === 'audit') {
+      const alias = requireValue(options.account, 'governance audit --account ALIAS [--action publish_new]');
+      result = controller.governanceAudit(alias, {
+        actionKind: options.action || 'publish_new',
+        seriesId: options['series-id'] || '',
+      });
+    } else {
+      throw new Error(`Unknown governance subcommand: ${sub}; expected presets, show, set, cooldown, or audit`);
+    }
   }
   else throw new Error(`Unknown command: ${command}; run xhs-ops help`);
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

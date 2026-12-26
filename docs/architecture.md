@@ -27,6 +27,7 @@ flowchart LR
 | Catalog and series | Organizes observed platform notes by account, series, episode, source and maintenance decision |
 | Media lineage | Links originals, derivatives and the bytes selected for upload |
 | Metric observation | Stores an account/note measurement at its capture time |
+| Governance policy | First-class per-account warmup ramp, quiet hours, edit quotas, series diversity, traffic auto-freeze, and cooldown holds (`src/lib/governance.mjs`) enforced by both `controller.execute` and `daemon.mjs` |
 | Readback and receipt | Records the adapter result and which platform fields were checked |
 
 The source package and prepared media stay in the user's workspace. Ingestion hashes the selected media and stores its paths with the task. Execution checks that the files still match before using them. A revised package is a distinct version; it does not silently replace a queued task's input.

@@ -1,6 +1,17 @@
 # 账号运维
 
-RedNote Steward 将任务执行、账号整理、结果恢复和本地观察保存在一个私有状态目录中。CLI 与 MCP Server 调用同一个 Controller，不各自创建队列。
+RedNote Steward 将任务执行、**养号与风控治理**、账号整理、结果恢复和本地观察保存在一个私有状态目录中。CLI 与 MCP Server 调用同一个 Controller，不各自创建队列。
+
+## 养号、控频与风控治理（核心能力）
+
+单纯模拟浏览器点击无法抵御小红书风控。请为每个正式账号显式配置治理策略（详规见 [account-governance.md](account-governance.md)）：
+
+```bash
+xhs-ops governance presets
+xhs-ops governance set --account ALIAS --preset steady_healthy
+xhs-ops governance cooldown --account ALIAS --days 7 --allow-actions swap_video
+xhs-ops governance audit --account ALIAS --action publish_new
+```
 
 ## 队列与批次
 

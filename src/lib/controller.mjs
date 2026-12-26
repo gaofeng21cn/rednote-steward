@@ -22,6 +22,7 @@ import { showProfile } from './profile.mjs';
 import { autoBindAccounts, ensureBrowserProfiles } from './browser-profiles.mjs';
 import { importInventory, catalogNotes, updateCatalogNote, consolidateCatalogNotes, catalogReceipts, upsertSeries, seriesOverview,
   inspectionCandidates, getAccountPolicy, setAccountPolicy, getInspectionCursor, setInspectionCursor } from './catalog.mjs';
+import { activateCooldownForAccount, buildGovernancePreset, evaluateGovernancePreflight, getStoredGovernancePolicy, listGovernancePresets, saveStoredGovernancePolicy } from './governance.mjs';
 
 const now = () => new Date().toISOString();
 const serialize = value => value == null ? null : JSON.stringify(value);
@@ -963,7 +964,7 @@ export class Controller {
     }
     return { ok: true, account: account ?? null, healedCount: healed.length, healed };
   }
-  async execute(id, { dryRun = false, account, batchId, prepareOnly = false, excludeIds = [], preclaimedTask = null, window, coverTimeout, pauseOnBreakpoint = true, autoRepairCover = false, coverUnchanged = false, verifyCoverSsimFn = null, _inAutoCoverRepair = false } = {}) {
+  async execute(id, { dryRun = false, account, batchId, prepareOnly = false, excludeIds = [], preclaimedTask = null, window, coverTimeout, pauseOnBreakpoint = true, autoRepairCover = false, coverUnchanged = false, verifyCoverSsimFn = null, bypassGovernance = false, _inAutoCoverRepair = false } = {}) {
     let task = preclaimedTask;
     if (id && (account || batchId)) {
       const selected = this.show(id).task;
@@ -1015,6 +1016,23 @@ export class Controller {
         home: this.root, taskId: id, attemptId: task.attempt_id });
       this.phase(id, 'preflight');
       await verifyFrozenPackage(task);
+      if (!prepareOnly && !bypassGovernance) {
+        const gov = this.withReadDatabase(db => getStoredGovernancePolicy(db, { account: account.alias, accountUserId: account.userId }), null);
+        if (gov?.enabled) {
+          const actionKind = task.kind === 'publish'
+            ? (task.replaces_note_id ? 'republish_deleted' : 'publish_new')
+            : (task.video ? 'swap_video' : (task.cover ? 'swap_cover' : 'swap_copy'));
+          const evalRes = this._evaluateLocalGovernance(account, gov, { actionKind, seriesId: task.series_id || '' });
+          if (!evalRes.allowed) {
+            this.withDatabase(db => transaction(db, () => {
+              db.prepare("UPDATE tasks SET state='queued', attempts=MAX(0,attempts-1), runner_pid=NULL, adapter_pid=NULL, last_error_code=?, last_error=?, phase='governance_blocked', phase_at=?, updated_at=? WHERE id=? AND state='running'")
+                .run('governance_blocked', String(evalRes.reason || evalRes.code || 'governance_blocked'), now(), now(), id);
+              addEvent(db, id, 'governance_blocked', { actionKind, code: evalRes.code, reason: evalRes.reason });
+            }));
+            return { ok: false, blocked: true, taskId: id, state: 'queued', errorCode: 'governance_blocked', reason: evalRes.reason, governance: evalRes };
+          }
+        }
+      }
       await verifiedIdentity(account, { window, home: this.root });
       const isInlineEdit = task.kind === 'edit';
       let beforeIds = null, beforeNote = null;
@@ -2056,5 +2074,76 @@ export class Controller {
         metrics: db.prepare(`SELECT * FROM metrics${filter} ORDER BY captured_at DESC LIMIT ?`).all(...params,limit),
         metricObservations: db.prepare(`SELECT * FROM metric_observations${filter} ORDER BY captured_at DESC LIMIT ?`).all(...params,limit) };
     });
+  }
+  _evaluateLocalGovernance(account, gov, { actionKind = 'publish_new', seriesId = '', nowMs = Date.now() } = {}) {
+    const todayPrefix = new Date(nowMs + 8 * 3600_000).toISOString().slice(0, 10);
+    const ctx = this.withReadDatabase(db => {
+      const pubRows = db.prepare(
+        "SELECT updated_at, kind, title FROM tasks WHERE account_user_id=? AND kind='publish' AND state='verified' ORDER BY updated_at DESC LIMIT 60",
+      ).all(account.userId);
+      const editRows = db.prepare(
+        "SELECT updated_at FROM tasks WHERE account_user_id=? AND kind='edit' AND state='verified' ORDER BY updated_at DESC LIMIT 60",
+      ).all(account.userId);
+      let metRows = [];
+      try {
+        metRows = db.prepare(
+          'SELECT note_id, published_at, views, likes, collects, comments FROM metrics WHERE account_user_id=? ORDER BY published_at DESC LIMIT 60',
+        ).all(account.userId);
+      } catch {}
+      return { pubRows, editRows, metRows };
+    }, { pubRows: [], editRows: [], metRows: [] });
+
+    let todayPub = 0;
+    let latestPubMs = null;
+    for (const r of ctx.pubRows) {
+      const ms = Date.parse(String(r.updated_at || ''));
+      if (Number.isFinite(ms)) {
+        if (new Date(ms + 8 * 3600_000).toISOString().slice(0, 10) === todayPrefix) todayPub += 1;
+        if (latestPubMs === null || ms > latestPubMs) latestPubMs = ms;
+      }
+    }
+    const ledgerDoc = { rows: ctx.editRows.map(r => ({ upgraded_at: r.updated_at })) };
+    const metricsDoc = ctx.metRows.length ? { rows: ctx.metRows } : null;
+    return evaluateGovernancePreflight({
+      accountConfig: gov,
+      actionKind,
+      ledgerDoc,
+      metricsDoc,
+      localLedgerTodayCount: todayPub,
+      latestPublishedMs: latestPubMs,
+      candidateSeriesId: seriesId,
+      nowMs,
+    });
+  }
+  governancePresets() {
+    return { ok: true, presets: listGovernancePresets() };
+  }
+  governanceShow(alias, { nowMs = Date.now() } = {}) {
+    const account = getAccount(alias);
+    const gov = this.withReadDatabase(db => getStoredGovernancePolicy(db, { account: account.alias, accountUserId: account.userId }), null);
+    const effective = gov || buildGovernancePreset('unrestricted', { nowMs });
+    return { ok: true, account: account.alias, accountUserId: account.userId, configured: Boolean(gov), governance: effective };
+  }
+  governanceSet(alias, { preset = '', policy = null, cooldownDays = 7, allowActions = [], reason = '', nowMs = Date.now() } = {}) {
+    const account = getAccount(alias);
+    const nextPolicy = policy && typeof policy === 'object'
+      ? policy
+      : buildGovernancePreset(preset || 'steady_healthy', { nowMs, cooldownDays, allowActions, reason });
+    const saved = this.withDatabase(db => saveStoredGovernancePolicy(db, { account: account.alias, accountUserId: account.userId, governance: nextPolicy }));
+    return { ok: true, account: account.alias, accountUserId: account.userId, governance: saved };
+  }
+  governanceCooldown(alias, { days = 7, reason = '', allowActions = [], nowMs = Date.now() } = {}) {
+    const account = getAccount(alias);
+    const saved = this.withDatabase(db => activateCooldownForAccount(db, {
+      account: account.alias, accountUserId: account.userId, days: Number(days) || 7, reason, allowActions, nowMs,
+    }));
+    return { ok: true, account: account.alias, accountUserId: account.userId, governance: saved };
+  }
+  governanceAudit(alias, { actionKind = 'publish_new', seriesId = '', nowMs = Date.now() } = {}) {
+    const account = getAccount(alias);
+    const gov = this.withReadDatabase(db => getStoredGovernancePolicy(db, { account: account.alias, accountUserId: account.userId }), null);
+    const effective = gov || buildGovernancePreset('unrestricted', { nowMs });
+    const evaluation = this._evaluateLocalGovernance(account, effective, { actionKind, seriesId, nowMs });
+    return { ok: true, account: account.alias, configured: Boolean(gov), actionKind, evaluation };
   }
 }

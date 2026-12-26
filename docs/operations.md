@@ -1,6 +1,17 @@
 # Account operations
 
-RedNote Steward keeps task execution, account organization, recovery, and local observation in one private state root. Its CLI and MCP Server call the same controller. They do not create separate queues.
+RedNote Steward keeps task execution, **account warmup & risk governance**, account organization, recovery, and local observation in one private state root. Its CLI and MCP Server call the same controller. They do not create separate queues.
+
+## Account warmup, pacing & cooldown governance
+
+Browser automation alone is not safe on Xiaohongshu. Configure a governance preset per active account (see [account-governance.md](account-governance.md)):
+
+```bash
+xhs-ops governance presets
+xhs-ops governance set --account ALIAS --preset steady_healthy
+xhs-ops governance cooldown --account ALIAS --days 7 --allow-actions swap_video
+xhs-ops governance audit --account ALIAS --action publish_new
+```
 
 ## Queue and batch work
 
