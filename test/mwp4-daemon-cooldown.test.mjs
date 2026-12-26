@@ -932,3 +932,124 @@ test('executeClaimedMatrixLease reports publish-side quarantines to State Hub (/
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('local quarantine digest includes manifest revision while preserving 100024 edit-cap parking', async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'rednote-manifest-qdigest-'));
+  try {
+    const dbPath = path.join(tmp, 'daemon-guard.sqlite');
+    const guardMachine = new AccountSoftBlockStateMachine({ dbPath, maxContentFailures: 3 });
+    const reported = [];
+    const heartbeats = [];
+    const releases = [];
+    let stageCalls = 0;
+    const provider = {
+      artifacts: {
+        stageRoot: tmp,
+        async stageLeaseBundle(lease) {
+          stageCalls += 1;
+          const mUri = String(lease?.manifest_uri || '');
+          if (mUri.includes('r2_old')) {
+            throw new Error('SM-R3 video SHA-256 mismatch vs bundle.json (vvv !== old)');
+          }
+          // Stop after confirming r3 entered stageLeaseBundle() instead of bouncing stale r2 error
+          const err = new Error('temporary network unreachable after entering r3 stage');
+          err.code = 'ECONNRESET';
+          throw err;
+        },
+        async cleanupStageDir() {},
+      },
+      async heartbeatLease(leaseId, claimToken, opts) {
+        heartbeats.push({ leaseId, claimToken, ...opts });
+        return { ok: true };
+      },
+      async releaseLease(leaseId, claimToken, opts) {
+        releases.push({ leaseId, claimToken, ...opts });
+        return { ok: true };
+      },
+      async reportPublishFailure(leaseId, claimToken, opts) {
+        reported.push({ leaseId, claimToken, ...opts });
+        return { ok: true, status: 200 };
+      },
+    };
+    const baseArgs = {
+      accountMeta: { account_id: 'clinician-pro', alias: 'clinician' },
+      matrixProvider: provider,
+      guardMachine,
+      controller: {},
+      stateDir: tmp,
+      lockDir: tmp,
+      sessionState: { liveEditsVerified: {}, publishesVerified: {}, prefetchHits: {} },
+    };
+    const makeLease = (id, epKey, mUri, mSha, vSha = 'v_same_sha_64') => ({
+      lease_id: id,
+      claim_token: `tok_${id}`,
+      episode_key: epKey,
+      action_kind: 'swap_video',
+      manifest_uri: mUri,
+      input_payload: {
+        manifest_uri: mUri,
+        bundle_manifest_sha256: mSha,
+        stages: { video: { artifact_sha256: vSha } },
+        live_binding: { note_id: '6b2c9a5b0000000028011a38', live_state: 'published' },
+      },
+    });
+
+    let fakeNow = Date.now();
+    t.mock.method(Date, 'now', () => fakeNow);
+
+    // 1. Three strikes on r2 quarantine locally with manifest revision in quarantined_digest
+    const ep = 'clinician-pro:s01:04_ep';
+    await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l1', ep, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
+    fakeNow += 60_000;
+    await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l2', ep, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
+    fakeNow += 120_000;
+    const res3 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l3', ep, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
+    assert.equal(res3.episodeState, 'quarantined');
+    assert.equal(stageCalls, 3);
+    assert.equal(reported.length, 1);
+
+    const rowR2 = guardMachine.getEpisodeState(ep, 'clinician-pro', {
+      inputDigest: 'v_same_sha_64',
+      quarantineDigest: 'v_same_sha_64|m:accounts/a/revs/r2_old.bundle.json@m_r2_sha',
+    });
+    assert.equal(rowR2.state, 'quarantined');
+    assert.equal(rowR2.eligible, false);
+    assert.equal(rowR2.quarantinedDigest, 'v_same_sha_64|m:accounts/a/revs/r2_old.bundle.json@m_r2_sha');
+
+    // 2. Re-claim still on r2 stays quarantined locally and forwards stale error to hub
+    const resStillR2 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l4', ep, 'accounts/a/revs/r2_old.bundle.json', 'm_r2_sha') });
+    assert.equal(resStillR2.reportedToHub, true);
+    assert.equal(stageCalls, 3);
+    assert.equal(reported.length, 2);
+
+    // 3. Same video SHA but advanced manifest r3 auto-unquarantines and enters stageLeaseBundle()
+    const resR3 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l5', ep, 'accounts/a/revs/r3_new.bundle.json', 'm_r3_sha') });
+    assert.equal(stageCalls, 4);
+    assert.equal(reported.length, 2);
+    assert.notEqual(resR3.reason, 'episode_quarantined_reported_to_hub');
+
+    // 4a. Legacy row quarantined with raw video SHA (no |m:) auto-unquarantines on r3 manifest
+    const legacyEp = 'clinician-pro:s01:legacy_ep';
+    guardMachine.quarantineEpisode(legacyEp, 'clinician-pro', {
+      inputDigest: 'v_same_sha_64',
+      reason: 'SM-R3 video SHA-256 mismatch vs bundle.json (v_same_sha_64 !== old_r2)',
+    });
+    await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l6', legacyEp, 'accounts/a/revs/r3_new.bundle.json', 'm_r3_sha') });
+    assert.equal(stageCalls, 5);
+    assert.equal(reported.length, 2);
+
+    // 4b. 100024 edit-cap preservation row with raw video SHA stays parked despite manifest-only change
+    const capEp = 'clinician-pro:s01:cap_ep';
+    guardMachine.quarantineEpisode(capEp, 'clinician-pro', {
+      inputDigest: 'v_same_sha_64',
+      reason: 'note_edit_cap_100024_preserve_high_engagement',
+    });
+    const resCapR3 = await executeClaimedMatrixLease({ ...baseArgs, lease: makeLease('l7', capEp, 'accounts/a/revs/r3_new.bundle.json', 'm_r3_sha') });
+    assert.equal(resCapR3.reason, 'episode_quarantined_locally');
+    assert.equal(stageCalls, 5);
+    assert.equal(reported.length, 2);
+    assert.equal(heartbeats.length, 1);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});

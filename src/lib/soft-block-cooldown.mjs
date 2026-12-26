@@ -402,6 +402,7 @@ export class AccountSoftBlockStateMachine {
     accountId = 'default',
     {
       inputDigest = null,
+      quarantineDigest = null,
       actionKind = null,
       boundNoteId = null,
       liveBindingState = null,
@@ -480,10 +481,15 @@ export class AccountSoftBlockStateMachine {
           eligible: allowRepublish,
         };
       }
-      // Auto-unquarantine when input_digest changes or mandatory compliance republish is latched
+      // Auto-unquarantine when input_digest/manifest revision changes or mandatory compliance republish is latched.
+      // Preserve raw inputDigest comparison for 100024 edit-cap preservation so manifest-only re-seals never retry capped notes.
+      const isEditCap100024 = /note_edit_cap_100024|(?<![0-9])100024(?![0-9])/.test(String(row.last_error || ''));
+      const effectiveQuarantineDigest = isEditCap100024
+        ? String(inputDigest || '')
+        : String(quarantineDigest || inputDigest || '');
       if (
         row.state === 'quarantined'
-        && ((inputDigest && row.quarantined_digest && row.quarantined_digest !== inputDigest) || forceRepublishOnEditCap === true)
+        && ((effectiveQuarantineDigest && row.quarantined_digest && row.quarantined_digest !== effectiveQuarantineDigest) || forceRepublishOnEditCap === true)
       ) {
         const nextEpoch = Number(row.epoch) + 1;
         db.prepare(`
@@ -618,7 +624,7 @@ export class AccountSoftBlockStateMachine {
     });
   }
 
-  quarantineEpisode(episodeKey, accountId, { inputDigest = 'digest-default', reason = 'quarantined', boundNoteId = null, nowMs = Date.now() } = {}) {
+  quarantineEpisode(episodeKey, accountId, { inputDigest = 'digest-default', quarantineDigest = null, reason = 'quarantined', boundNoteId = null, nowMs = Date.now() } = {}) {
     const nowIso = new Date(nowMs).toISOString();
     const cleanBoundNoteId = boundNoteId ? String(boundNoteId).trim().toLowerCase() : null;
     return this._withImmediateTx((db) => {
@@ -627,7 +633,7 @@ export class AccountSoftBlockStateMachine {
         return { quarantined: false, rejectedPostTerminal: true, state: existing.state, epoch: Number(existing.epoch) };
       }
       const nextEpoch = existing ? Number(existing.epoch) + 1 : 1;
-      const digest = String(inputDigest || 'digest-default');
+      const digest = String(quarantineDigest || inputDigest || 'digest-default');
       const errText = summarizePublishError(reason || 'quarantined', 360);
       db.prepare(`
         INSERT INTO episode_guard_states (
@@ -656,6 +662,7 @@ export class AccountSoftBlockStateMachine {
     accountId,
     episodeKey,
     inputDigest = 'digest-default',
+    quarantineDigest = null,
     actionName = 'publish',
     error = null,
     expectedEpisodeEpoch = null,
@@ -980,7 +987,7 @@ export class AccountSoftBlockStateMachine {
       const shouldQuarantine = nextFails >= this.maxContentFailures;
       const nextState = shouldQuarantine ? 'quarantined' : 'retry_backoff';
       const backoffIso = shouldQuarantine ? null : new Date(nowMs + Math.min(900_000, 30_000 * (2 ** (nextFails - 1)))).toISOString();
-      const qDigest = shouldQuarantine ? String(inputDigest || 'digest-default') : null;
+      const qDigest = shouldQuarantine ? String(quarantineDigest || inputDigest || 'digest-default') : null;
       db.prepare(`
         INSERT INTO episode_guard_states (
           episode_key, account_id, state, epoch, fail_count, quarantined_digest, bound_note_id, cooldown_until, last_error, updated_at

@@ -1241,9 +1241,18 @@ export async function executeClaimedMatrixLease({
     || lease.artifact_uri
     || 'matrix-v3-digest',
   );
+  const manifestUriForGuard = String(lease?.manifest_uri || payload?.manifest_uri || '').trim();
+  const manifestShaForGuard = String(lease?.bundle_manifest_sha256 || payload?.bundle_manifest_sha256 || '').trim().toLowerCase();
+  const manifestRevisionToken = (manifestUriForGuard || manifestShaForGuard)
+    ? `${manifestUriForGuard}@${manifestShaForGuard}`
+    : '';
+  const quarantineDigest = manifestRevisionToken
+    ? `${inputDigest}|m:${manifestRevisionToken}`
+    : inputDigest;
 
   const epGuard = guardMachine.getEpisodeState(episodeKey, accountId, {
     inputDigest,
+    quarantineDigest,
     actionKind,
     boundNoteId: sourceNoteId || null,
     liveBindingState: String(liveBinding.live_state || ''),
@@ -2099,6 +2108,7 @@ export async function executeClaimedMatrixLease({
       accountId,
       episodeKey,
       inputDigest,
+      quarantineDigest,
       actionName: actionKind,
       boundNoteId: sourceNoteId || null,
       error: err,
