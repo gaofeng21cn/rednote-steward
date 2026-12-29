@@ -1,6 +1,6 @@
 {
   "schema": "opl.topic_domains.v1",
-  "updated_at": "2026-12-21",
+  "updated_at": "2026-12-29",
   "domains": [
     {
       "domain_id": "mythology_civilization_history",
@@ -700,37 +700,144 @@
       "xhs_legacy_collection_id": "686b106c01a8000000000001"
     },
     {
+      "domain_id": "pro_endocrine_hormone_consult",
+      "title": "内分泌代谢与激素会诊新指南",
+      "title_en": "Endocrinology, Hormone Consults & Metabolic Guidelines",
+      "topics": [
+        "pro_thyroid_lab_traps_and_guidelines",
+        "pro_thyroid_lab_pitfalls_pregnancy_ici_guidelines",
+        "pro_pa_and_adrenal_macs_guidelines",
+        "pro_primary_aldosteronism_and_adrenal_macs_guidelines",
+        "pro_cgm_tir_and_metabolic_chronobiology_rcts",
+        "pro_hyponatremia_water_electrolyte_consults",
+        "pro_hyponatremia_water_electrolyte_ward_consults",
+        "pro_osteoporosis_sequential_and_rebound",
+        "pro_osteoporosis_sequential_therapy_and_rebound",
+        "pro_glucocorticoid_taper_and_ici_endocrine",
+        "pro_glucocorticoid_taper_adrenal_crisis_ici_endocrine",
+        "pro_pcos_reproductive_and_mht_guidelines",
+        "pro_pcos_reproductive_metabolism_and_mht_guidelines"
+      ],
+      "keywords": [
+        "thyroid_lab",
+        "aldosteronism",
+        "adrenal",
+        "cgm_tir",
+        "hyponatremia",
+        "osteoporosis",
+        "glucocorticoid",
+        "pcos",
+        "mht"
+      ],
+      "account_id": "clinician-pro",
+      "account_alias": "clinician",
+      "xhs_board_order": 1,
+      "xhs_board_title": "内分泌与激素会诊",
+      "xhs_board_desc": "内分泌专科与跨科病房会诊核心专栏：涵盖甲功判读陷阱与免疫甲炎、原醛与肾上腺偶发瘤、动态血糖代谢节律、低钠水盐失衡、高危骨松序贯、激素减停危象及多囊与绝经激素指南。",
+      "xhs_collection_title": "内分泌与激素会诊指南",
+      "xhs_collection_desc": "甲功与肾上腺判读、动态血糖节律、低钠水盐、高危骨松序贯、激素减停与生殖内分泌新指南。",
+      "xhs_legacy_collection_id": ""
+    },
+    {
+      "domain_id": "pro_ckm_perioperative_consult",
+      "title": "心肾代谢与跨科围术期循证",
+      "title_en": "Cardiovascular-Kidney-Metabolic & Perioperative Consults",
+      "topics": [
+        "pro_perioperative_glp1_sglt2i",
+        "pro_perioperative_glp1_sglt2i_holding_rules",
+        "pro_incretin_ckm_mash_rcts",
+        "pro_incretin_ckm_mash_outcome_trials",
+        "pro_residual_lipid_lpa_apob_guidelines",
+        "pro_residual_lipid_lpa_apob_target_guidelines",
+        "pro_hfpef_and_ckm_pillar_rcts",
+        "pro_hfpef_and_ckm_four_pillar_rcts",
+        "pro_inpatient_glycemic_and_nutrition_insulin",
+        "pro_inpatient_glycemic_enteral_parenteral_insulin",
+        "pro_antimicrobial_short_course_oral_switch_rcts",
+        "pro_antimicrobial_short_course_and_oral_switch_rcts"
+      ],
+      "keywords": [
+        "perioperative",
+        "incretin",
+        "ckm",
+        "mash",
+        "lpa",
+        "apob",
+        "hfpef",
+        "inpatient_glycemic",
+        "antimicrobial"
+      ],
+      "account_id": "clinician-pro",
+      "account_alias": "clinician",
+      "xhs_board_order": 2,
+      "xhs_board_title": "心肾代谢与跨科会诊",
+      "xhs_board_desc": "心肾代谢综合征与跨科围术期循证专栏：涵盖围术期肠促胰素与SGLT2i管理、心肾与脂肪肝炎硬终点RCT、血脂残余风险与Lp(a)、HFpEF四联协同、住院营养胰岛素及短程抗感染RCT。",
+      "xhs_collection_title": "心肾代谢与跨科围术期",
+      "xhs_collection_desc": "围术期降糖药管理、肠促胰素心肾结局、血脂Lp(a)、HFpEF四联、院内血糖与抗感染短程RCT。",
+      "xhs_legacy_collection_id": ""
+    },
+    {
       "domain_id": "clinical_evidence_ai",
-      "title": "临床指南、顶刊RCT与医学AI",
-      "title_en": "Clinical Guidelines, RCTs & Med-AI",
+      "title": "顶刊研究方法学与临床医学AI",
+      "title_en": "Clinical Trial Methodology, Causal Inference & Medical AI",
+      "topics": [
+        "pro_clinical_ai_validation_leakage",
+        "pro_clinical_ai_external_validation_and_leakage",
+        "pro_clinical_llm_rag_agent_evaluation",
+        "pro_clinical_llm_rag_and_agent_evaluation",
+        "pro_target_trial_emulation_causal_inference",
+        "pro_target_trial_emulation_and_causal_inference",
+        "pro_rct_critical_appraisal_methodology",
+        "pro_rct_subgroup_noninferiority_stopping_appraisal"
+      ],
+      "keywords": [
+        "clinical_ai",
+        "llm",
+        "rag",
+        "target_trial_emulation",
+        "causal_inference",
+        "methodology",
+        "noninferiority"
+      ],
+      "account_id": "clinician-pro",
+      "account_alias": "clinician",
+      "xhs_board_order": 3,
+      "xhs_board_title": "顶刊方法学与医学AI",
+      "xhs_board_desc": "面向临床研究者的方法学与医学AI专栏：涵盖临床预测与病理大模型外部验证防泄漏、生成式医学大模型与RAG评测、真实世界目标试验模拟因果推断及顶刊RCT统计审读陷阱。",
+      "xhs_collection_title": "顶刊方法学与医学AI",
+      "xhs_collection_desc": "临床预测与病理大模型防泄漏、医学LLM与RAG评测、目标试验模拟因果推断与顶刊RCT审读方法学。",
+      "xhs_legacy_collection_id": "6b2905a2088f000000000001"
+    },
+    {
+      "domain_id": "pro_oncology_biomarker_rcts",
+      "title": "实体瘤精准标志物与早筛顶刊RCT",
+      "title_en": "Precision Oncology Biomarkers, Perioperative & Early-Detection RCTs",
       "topics": [
         "pro_crc_dmmr_neoadjuvant",
         "pro_crc_dmmr_neoadjuvant_organ_preservation",
-        "pro_perioperative_glp1_sglt2i",
-        "pro_perioperative_glp1_sglt2i_holding_rules",
         "pro_ctdna_mrd_adjuvant_trials",
         "pro_ctdna_mrd_guided_adjuvant_trials",
-        "pro_clinical_ai_validation_leakage",
-        "pro_clinical_ai_external_validation_and_leakage",
         "pro_gi_oncology_perioperative_rcts",
-        "pro_incretin_ckm_mash_rcts",
-        "pro_pa_and_adrenal_macs_guidelines",
-        "pro_thyroid_lab_traps_and_guidelines"
+        "pro_gi_oncology_perioperative_landmark_rcts",
+        "pro_mced_prs_and_overdiagnosis_methodology",
+        "pro_mced_polygenic_risk_and_overdiagnosis"
       ],
       "keywords": [
-        "pro_",
-        "guideline",
-        "rct",
+        "dmmr",
         "ctdna",
-        "clinical_ai",
-        "methodology"
+        "mrd",
+        "gi_oncology",
+        "mced",
+        "prs",
+        "overdiagnosis"
       ],
+      "account_id": "clinician-pro",
       "account_alias": "clinician",
-      "xhs_board_order": 1,
-      "xhs_board_title": "临床指南与医学AI",
-      "xhs_board_desc": "面向临床医生与医学研究者的最新国际指南更新、顶刊RCT方法学精读与临床人工智能外部验证评估专栏。",
-      "xhs_collection_title": "临床指南与医学AI",
-      "xhs_collection_desc": "面向临床医生与医学研究者的国际指南更新、顶刊RCT方法学精读与临床AI外部验证专栏。",
+      "xhs_board_order": 4,
+      "xhs_board_title": "肿瘤精准与早筛RCT",
+      "xhs_board_desc": "实体瘤精准标志物、围术期顶刊试验与早筛方法学专栏：涵盖dMMR结直肠癌新辅助免疫与器官保留、ctDNA-MRD指导辅助化疗、胃食管与直肠癌围术期RCT及泛癌早筛与PRS评估。",
+      "xhs_collection_title": "肿瘤精准与早筛RCT",
+      "xhs_collection_desc": "dMMR肠癌新辅助保器官、ctDNA液体活检辅助决策、胃肠围术期RCT、泛癌早筛与多基因风险评分。",
       "xhs_legacy_collection_id": ""
     }
   ]

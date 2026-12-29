@@ -816,11 +816,39 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     const stampedLed = JSON.parse(await fsp.readFile(path.join(obStateDir, 'ledgers', 'medical', 'content_ledger.json'), 'utf8'));
     assert.equal(stampedLed.rows[0].declared_original, true);
 
-    // --- 3 & 4. collection_sync & board_sync (bundled 20-domain taxonomy) ---
+    // --- 3 & 4. collection_sync & board_sync (bundled 23-domain taxonomy: 10 + 9 + 4) ---
     const taxMie = await loadTaxonomyForAccount('dr-mie', 'medical');
     const taxTa = await loadTaxonomyForAccount('traveling-anthropologist', 'anthropologist');
     const taxPro = await loadTaxonomyForAccount('clinician-pro', 'clinician');
-    assert.equal(taxMie.domains.length + taxTa.domains.length + taxPro.domains.length, 20);
+    assert.equal(taxPro.domains.length, 4);
+    assert.equal(taxMie.domains.length + taxTa.domains.length + taxPro.domains.length, 23);
+    assert.equal(taxPro.inferDomainFromTopicOrSeries('', 'pro_crc_dmmr_neoadjuvant'), 'pro_oncology_biomarker_rcts');
+    assert.equal(taxPro.inferDomainFromTopicOrSeries('', 'pro_hyponatremia_water_electrolyte_consults'), 'pro_endocrine_hormone_consult');
+    assert.equal(taxPro.inferDomainFromTopicOrSeries('', 'pro_hfpef_and_ckm_pillar_rcts'), 'pro_ckm_perioperative_consult');
+    assert.equal(taxPro.inferDomainFromTopicOrSeries('', 'pro_clinical_llm_rag_agent_evaluation'), 'clinical_evidence_ai');
+
+    // Verify new-account runtime ledger mirror auto-initializes missing content_ledger.json on publish_new
+    const { updateRuntimeLedgerMirror } = await import('../src/lib/daemon/ledger_mirror.mjs');
+    const autoLedStateDir = path.join(tmp, 'auto-led-state');
+    await updateRuntimeLedgerMirror({
+      stateDir: autoLedStateDir,
+      lockDir: path.join(tmp, 'auto-led-locks'),
+      accountId: 'clinician-pro',
+      accountMeta: { display_name: 'Dr.咩Pro', publish_station_id: 'PUB-03' },
+      lease: { input_payload: { series_id: 'pro_crc_dmmr_neoadjuvant', item_id: '01_dmmr_crc_guideline_shift_upfront_ihc', channel_id: 'guideline-and-consult' } },
+      actionKind: 'publish_new',
+      noteId: '6b31a730000000000f039999',
+      taskId: 'xhs_pro_init_01',
+      title: '局部进展期肠癌：先开刀还是先查错配修复',
+      topics: ['循证医学', '临床指南', 'Dr咩Pro'],
+      durationSec: 120,
+      videoSha256: 'vsha_pro_01',
+      coverSha256: 'csha_pro_01',
+    });
+    const autoCreatedLed = JSON.parse(await fsp.readFile(path.join(autoLedStateDir, 'ledgers', 'clinician-pro', 'content_ledger.json'), 'utf8'));
+    assert.equal(autoCreatedLed.account_id, 'clinician-pro');
+    assert.equal(autoCreatedLed.rows.length, 1);
+    assert.equal(autoCreatedLed.rows[0].note_id, '6b31a730000000000f039999');
 
     const taxLedgerPath = path.join(tmp, 'tax-ledger.json');
     const activeNid = '6b1ecea70000000029031111';

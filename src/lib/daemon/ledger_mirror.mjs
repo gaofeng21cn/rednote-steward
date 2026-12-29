@@ -77,12 +77,20 @@ export async function updateRuntimeLedgerMirror({
   replacesNoteId = null,
   liveState = 'published',
 }) {
+  if (!stateDir || !accountId) return;
   const ledPath = path.join(stateDir, 'ledgers', accountId, 'content_ledger.json');
-  if (!fs.existsSync(ledPath)) return;
+  const isPublishAction = !['swap_cover', 'swap_copy', 'swap_video', 'swap_carousel'].includes(actionKind)
+    && liveState !== 'deleted_on_platform'
+    && liveState !== 'superseded';
+  if (!fs.existsSync(ledPath) && !isPublishAction) return;
+  await fsp.mkdir(lockDir, { recursive: true });
   const lockPath = path.join(lockDir, `ledger-${accountId.replace(/[^A-Za-z0-9_.-]/g, '_')}.flock`);
   const handle = await acquireKernelFlock(lockPath, { nonBlocking: false, timeoutMs: 10_000, ownerTag: `daemon-ledger:${accountId}` });
   try {
-    const doc = (await readJsonSafe(ledPath, { rows: [] })) || { rows: [] };
+    const defaultDoc = { schema: 'opl.content_ledger.v1', account_id: accountId, rows: [] };
+    const doc = (await readJsonSafe(ledPath, defaultDoc)) || defaultDoc;
+    if (!doc.schema) doc.schema = 'opl.content_ledger.v1';
+    if (!doc.account_id) doc.account_id = accountId;
     const rows = Array.isArray(doc.rows) ? doc.rows : [];
     doc.rows = rows;
     const nowIso = new Date().toISOString();
@@ -134,12 +142,12 @@ export async function updateRuntimeLedgerMirror({
           number: parseEpisodeNumber(iid, title),
           episode_number: parseEpisodeNumber(iid, title),
           title,
-          account: accountMeta.display_name || accountId,
+          account: accountMeta?.display_name || accountId,
           topics,
           channel_id: payload.channel_id || 'general-science-video',
           media_kind: 'video',
           steward_task_id: taskId,
-          publish_station_id: accountMeta.publish_station_id || 'PUB-03',
+          publish_station_id: accountMeta?.publish_station_id || 'PUB-03',
           published_at: cstDateString() + ' ' + new Date(Date.now() + CST_OFFSET_MS).toISOString().slice(11, 16),
           created_at: nowIso,
           duration_seconds: durationSec,

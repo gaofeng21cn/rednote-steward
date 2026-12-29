@@ -42,7 +42,10 @@ const CHINESE_DOMAIN_FALLBACK_RULES = {
     ['urban_history_fieldwork', /城市史|日本|东京|京都|温泉|旅行|田野/i],
   ],
   clinician: [
-    ['clinical_evidence_ai', /指南|RCT|ctDNA|MRD|dMMR|围术期|GLP-1|SGLT2i|大模型|外部验证|临床|循证/i],
+    ['pro_oncology_biomarker_rcts', /肠癌|直肠癌|结肠癌|胃癌|食管|dMMR|错配修复|微卫星|ctDNA|MRD|液体活检|保肛|新辅助|放化疗|泛癌|MCED|多基因风险|PRS|过度诊断|孟德尔随机化/i],
+    ['clinical_evidence_ai', /大模型|病理模型|预测模型|人工智能|LLM|RAG|智能体|数据泄漏|捷径学习|校准曲线|倾向性评分|永生时间|目标试验模拟|对撞偏倚|非劣效|交互作用|提前终止|信息删失/i],
+    ['pro_ckm_perioperative_consult', /围术期|误吸|胃窦超声|酮症|列净|SGLT2|护心|护肾|FLOW|脂肪肝炎|MASH|瘦体重|脂蛋白|ApoB|甘油三酯|胆固醇|心衰|HFpEF|四联|赢率|滑动标尺|肠内|肠外|菌血症|降钙素原|青霉素过敏/i],
+    ['pro_endocrine_hormone_consult', /甲功|甲亢|甲减|生物素|低T3|妊娠|甲状腺|原醛|醛固酮|肾上腺|皮质醇|激素|动态血糖|黎明现象|代谢记忆|低钠|骨质疏松|双膦酸盐|多囊|PCOS|绝经/i],
   ],
 };
 
