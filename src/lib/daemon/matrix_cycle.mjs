@@ -8,6 +8,7 @@ import PQueue from 'p-queue';
 import writeFileAtomic from 'write-file-atomic';
 import { runBoardSyncForAccount } from '../board_sync.mjs';
 import { runCollectionSyncForAccount } from '../collection_sync.mjs';
+import { runCreatorCardMetrics } from '../creator_card_metrics.mjs';
 import {
   assertPackageCompliance,
   auditTextCompliance,
@@ -179,6 +180,9 @@ export async function runPrimaryMatrixHttpCycle({
   skipOpencliHealthCheck = false,
   verifyCoverSsimFn = null,
   enablePostPublishHooks = true,
+  enableMetricsAutoSync = null,
+  metricsSyncIntervalMs = 6 * 3600 * 1000,
+  runCreatorMetricsFn = runCreatorCardMetrics,
   sessionState = null,
   nowMs: explicitNowMs = null,
 }) {
@@ -197,6 +201,7 @@ export async function runPrimaryMatrixHttpCycle({
   activeSession.prefetchHits = activeSession.prefetchHits || {};
   activeSession.lastWriteAtMs = activeSession.lastWriteAtMs || {};
   activeSession.lastEditAtMs = activeSession.lastEditAtMs || {};
+  activeSession.lastMetricsSyncAtMs = activeSession.lastMetricsSyncAtMs || {};
 
   function triggerAccountPrefetch(aid, allowedKinds) {
     if (dryRun || !matrixProvider?.peekPublishLeases || !matrixProvider?.artifacts?.prefetchLeaseBundle) return;
@@ -484,6 +489,41 @@ export async function runPrimaryMatrixHttpCycle({
 
     for (const item of perAccountOutcomes) {
       if (item) executionResults.push(item);
+    }
+  }
+
+  const shouldAutoSyncMetrics = enableMetricsAutoSync != null
+    ? Boolean(enableMetricsAutoSync)
+    : (!dryRun && !skipOpencliHealthCheck);
+  const cstHour = new Date(nowMs + CST_OFFSET_MS).getUTCHours();
+  if (
+    shouldAutoSyncMetrics
+    && matrixProvider.client.configured
+    && executionResults.length === 0
+    && cstHour >= 8
+    && cstHour <= 23
+  ) {
+    const idleStates = new Set(['queue_idle', 'warmup_or_daily_cap_edits_only_idle', 'cooldown_policy_held_idle']);
+    for (const { aid, adoc } of eligibleAccounts) {
+      if (!idleStates.has(accountsStatus[aid]?.dispatch_state)) continue;
+      const lastSyncMs = Number(activeSession.lastMetricsSyncAtMs[aid] || 0);
+      if (lastSyncMs > 0 && (nowMs - lastSyncMs) < metricsSyncIntervalMs) continue;
+      try {
+        const mRes = await runCreatorMetricsFn(controller, {
+          account: adoc.alias || aid,
+          hubAccountId: aid,
+          limit: 300,
+          minAgeSeconds: Math.max(300, Math.floor(metricsSyncIntervalMs / 1000) - 3600),
+          window: 'background',
+          matrixProvider,
+          pushOnFreshSkip: true,
+        });
+        if (mRes?.ok) {
+          activeSession.lastMetricsSyncAtMs[aid] = nowMs;
+          accountsStatus[aid].last_metrics_sync_at = nowIso;
+        }
+      } catch {}
+      break;
     }
   }
 

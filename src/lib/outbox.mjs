@@ -1170,4 +1170,20 @@ export class MatrixHttpTaskProvider {
       ...(!preserveExistingPublishedAt ? { published_at: receipt.publishedAt || utcNowIso() } : {}),
     });
   }
+
+  async pushMetricsSnapshot({ accountId, platform = 'xiaohongshu', snapshot }) {
+    if (!this.client.configured || !accountId || !snapshot || typeof snapshot !== 'object') {
+      return { ok: false, status: 0 };
+    }
+    try {
+      const res = await this.client.requestJson('POST', '/v1/metrics/snapshot', {
+        account_id: String(accountId).trim(),
+        platform: String(platform || 'xiaohongshu').trim(),
+        snapshot,
+      }, { timeoutMs: 15_000 });
+      return { ok: res.status === 200 && Boolean(res.body?.ok), status: res.status, body: res.body };
+    } catch {
+      return { ok: false, status: 0 };
+    }
+  }
 }
