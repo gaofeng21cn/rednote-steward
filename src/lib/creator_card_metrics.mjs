@@ -14,7 +14,45 @@ import { getAccount, stateRoot } from './config.mjs';
 import { readJsonFileSafe, resolveAccountIdentity } from './collection_sync.mjs';
 import { withKernelFlock } from './flock.mjs';
 import { browserArgsFor, rowOf, runOpencli, verifiedIdentity } from './opencli.mjs';
-import { atomicWriteJsonFile } from './outbox.mjs';
+import { atomicWriteJsonFile, StateHubHttpClient } from './outbox.mjs';
+
+async function resolveHubAccountIdForMetrics(ident, explicitHubAccountId = '') {
+  const explicit = String(explicitHubAccountId || '').trim();
+  if (explicit) return explicit;
+  const daemonAccounts = await readJsonFileSafe(path.join(stateRoot(), 'daemon-accounts.json'), null);
+  const accountsMap = daemonAccounts && typeof daemonAccounts.accounts === 'object' ? daemonAccounts.accounts : {};
+  for (const [aid, adoc] of Object.entries(accountsMap)) {
+    if (!adoc || typeof adoc !== 'object') continue;
+    if (aid === ident.accountId || aid === ident.alias || String(adoc.alias || '').trim() === ident.alias) {
+      return String(adoc.account_id || aid).trim();
+    }
+  }
+  return String(ident.accountId || ident.alias || '').trim();
+}
+
+async function pushSnapshotToHubIfConfigured({ hubAccountId, snapshot, matrixProvider = null }) {
+  if (!hubAccountId || !snapshot || typeof snapshot !== 'object') return false;
+  try {
+    if (matrixProvider && typeof matrixProvider.pushMetricsSnapshot === 'function') {
+      const res = await matrixProvider.pushMetricsSnapshot({
+        accountId: hubAccountId,
+        platform: 'xiaohongshu',
+        snapshot,
+      });
+      return Boolean(res?.ok);
+    }
+    const client = new StateHubHttpClient({ timeoutMs: 15_000 });
+    if (!client.configured) return false;
+    const res = await client.requestJson('POST', '/v1/metrics/snapshot', {
+      account_id: hubAccountId,
+      platform: 'xiaohongshu',
+      snapshot,
+    });
+    return res.status === 200 && Boolean(res.body?.ok);
+  } catch {
+    return false;
+  }
+}
 
 export function parseCompactCount(raw) {
   if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
@@ -123,18 +161,19 @@ export function mergeMetricsSnapshotMonotonic(existingDoc, liveNotes, { ledgerRo
     }
   }
 
-  const totalViews = rows.reduce((s, r) => s + asNonNegInt(r.views), 0);
-  const totalLikes = rows.reduce((s, r) => s + asNonNegInt(r.likes), 0);
-  const totalCollects = rows.reduce((s, r) => s + asNonNegInt(r.collects), 0);
-  const totalComments = rows.reduce((s, r) => s + asNonNegInt(r.comments), 0);
-  const totalShares = rows.reduce((s, r) => s + asNonNegInt(r.shares), 0);
-  const totalFans = rows.reduce((s, r) => s + asNonNegInt(r.rise_fans), 0);
+  const prevSummary = curDoc.summary && typeof curDoc.summary === 'object' ? curDoc.summary : {};
+  const totalViews = Math.max(asNonNegInt(prevSummary.total_views), rows.reduce((s, r) => s + asNonNegInt(r.views), 0));
+  const totalLikes = Math.max(asNonNegInt(prevSummary.total_likes), rows.reduce((s, r) => s + asNonNegInt(r.likes), 0));
+  const totalCollects = Math.max(asNonNegInt(prevSummary.total_collects), rows.reduce((s, r) => s + asNonNegInt(r.collects), 0));
+  const totalComments = Math.max(asNonNegInt(prevSummary.total_comments), rows.reduce((s, r) => s + asNonNegInt(r.comments), 0));
+  const totalShares = Math.max(asNonNegInt(prevSummary.total_shares), rows.reduce((s, r) => s + asNonNegInt(r.shares), 0));
+  const totalFans = Math.max(asNonNegInt(prevSummary.total_rise_fans), rows.reduce((s, r) => s + asNonNegInt(r.rise_fans), 0));
 
   curDoc.captured_at = nowIso;
   curDoc.snapshot_refreshed_at = nowIso;
   curDoc.metrics_session_state = 'live_synced';
   curDoc.summary = {
-    account_inventory_total: Math.max(Number(advertisedTotal) || 0, rows.length),
+    account_inventory_total: Math.max(asNonNegInt(prevSummary.account_inventory_total), Number(advertisedTotal) || 0, rows.length),
     published_notes_exported: rows.length,
     matched_live_cards: liveById.size,
     added_new_notes: addedNew,
@@ -172,18 +211,25 @@ export async function runCreatorCardMetrics(controller, options = {}) {
 
   const lockPath = path.join(stateRoot(), 'locks', `creator-metrics-${ident.alias}.flock`);
   return withKernelFlock(lockPath, { nonBlocking: true, ownerTag: `creator_metrics:${ident.alias}` }, async () => {
+    const hubAccountId = await resolveHubAccountIdForMetrics(ident, options.hubAccountId || options['hub-account-id']);
+    const shouldPushHub = options.pushToStateHub !== false && !(options.dryRun || options['dry-run']) && typeof options.collectLiveFn !== 'function';
     const existingDoc = await readJsonFileSafe(snapshotPath, { rows: [] });
     if (minAgeSeconds > 0 && existingDoc?.snapshot_refreshed_at) {
       const ageSec = (Date.now() - Date.parse(existingDoc.snapshot_refreshed_at)) / 1000;
       if (Number.isFinite(ageSec) && ageSec >= 0 && ageSec < minAgeSeconds) {
+        const hubSynced = shouldPushHub && options.pushOnFreshSkip === true
+          ? await pushSnapshotToHubIfConfigured({ hubAccountId, snapshot: existingDoc, matrixProvider: options.matrixProvider })
+          : false;
         return {
           ok: true,
           kind: 'creator_card_metrics',
           status: 'fresh_skip',
           accountId: ident.accountId,
+          hubAccountId,
           alias: ident.alias,
           ageSec: Math.round(ageSec),
           snapshotPath,
+          hubSynced,
         };
       }
     }
@@ -210,7 +256,7 @@ export async function runCreatorCardMetrics(controller, options = {}) {
     } else {
       const account = getAccount(ident.alias);
       await verifiedIdentity(account, { window: windowMode, home: controller.root });
-      const expectName = String(options.expectAccount || options['expect-account'] || account.name || '').trim();
+      const expectName = String(options.expectAccount || options['expect-account'] || '').trim();
       const res = await runOpencli([
         'xiaohongshu', 'steward-card-metrics',
         '--limit', String(limit),
@@ -254,14 +300,19 @@ export async function runCreatorCardMetrics(controller, options = {}) {
     if (readback?.summary?.total_views !== merged.stats.totalViews) {
       throw new Error('SM-R3 post-write readback mismatch on creator metrics snapshot');
     }
+    const hubSynced = shouldPushHub
+      ? await pushSnapshotToHubIfConfigured({ hubAccountId, snapshot: readback, matrixProvider: options.matrixProvider })
+      : false;
 
     return {
       ok: true,
       kind: 'creator_card_metrics',
       status: 'refreshed',
       accountId: ident.accountId,
+      hubAccountId,
       alias: ident.alias,
       snapshotPath,
+      hubSynced,
       ...merged.stats,
     };
   });
