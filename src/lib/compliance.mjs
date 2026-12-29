@@ -523,6 +523,18 @@ export function auditTextCompliance(text, {
     }
   }
 
+  if (surface === 'post.title') {
+    const labelHit = /^\s*(?:【\s*(?:标题|题目|正文|话题|置顶评论)\s*】|(?:标题|题目|正文|话题|置顶评论|Title|Body)\s*[:：])/i.exec(cleaned);
+    if (labelHit) {
+      record('internal_template_label_leak', labelHit[0].trim(), cleaned.slice(0, 60));
+    }
+  } else if (surface === 'post.body') {
+    const labelHit = /^\s*(?:【\s*(?:标题|正文|话题|置顶评论)\s*】|(?:标题|正文|话题|置顶评论|Body)\s*[:：])(?:\s|$)/i.exec(cleaned);
+    if (labelHit) {
+      record('internal_template_label_leak', labelHit[0].trim(), cleaned.slice(0, 60));
+    }
+  }
+
   if (resolvedProfile === 'humanities-editorial') {
     for (const [code, regex] of HUMANITIES_RULES) {
       for (const match of cleaned.matchAll(regex)) {

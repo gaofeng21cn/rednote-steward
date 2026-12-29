@@ -102,6 +102,143 @@ export function splitTieredTopics(accountId, rawTopics = [], { complianceProfile
   };
 }
 
+const COPY_TITLE_HEADER_RE = /^(?:【\s*(?:标题|题目)\s*】|(?:标题|题目|Title)\s*[:：])\s*(.*)$/i;
+const COPY_BODY_HEADER_RE = /^(?:【\s*正文\s*】|(?:正文|内容|Body)\s*[:：])\s*(.*)$/i;
+const COPY_TOPICS_HEADER_RE = /^(?:【\s*(?:话题|标签)\s*】|(?:话题|标签|Tags?)\s*[:：])\s*(.*)$/i;
+const COPY_PINNED_HEADER_RE = /^(?:【\s*置顶评论\s*】|(?:置顶评论|Pinned\s*Comment)\s*[:：])/i;
+const LEADING_TITLE_LABEL_RE = /^\s*(?:【\s*(?:标题|题目)\s*】|(?:标题|题目|Title)\s*[:：])\s*/i;
+const LEADING_BODY_LABEL_RE = /^\s*(?:【\s*正文\s*】|(?:正文|内容|Body)\s*[:：])\s*(?:\r?\n)*\s*/i;
+
+function isHashtagOnlyLine(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed.startsWith('#') || /^#+\s/.test(trimmed)) return false;
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  return parts.length > 0 && parts.every((p) => p.startsWith('#') && p.length > 1);
+}
+
+function extractTagsFromText(text) {
+  return String(text || '')
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.startsWith('#') && t.length > 1)
+    .map((t) => t.replace(/^#+/, ''));
+}
+
+export function stripLeadingTitleLabel(text) {
+  let out = String(text || '').trim();
+  while (LEADING_TITLE_LABEL_RE.test(out)) {
+    out = out.replace(LEADING_TITLE_LABEL_RE, '').trim();
+  }
+  return out;
+}
+
+export function stripLeadingBodyLabel(text) {
+  let out = String(text || '').trim();
+  while (LEADING_BODY_LABEL_RE.test(out)) {
+    out = out.replace(LEADING_BODY_LABEL_RE, '').trim();
+  }
+  return out;
+}
+
+export function parseStructuredCopyText(rawInput) {
+  const rawTxt = String(rawInput || '').trim();
+  if (!rawTxt) return { title: '', body: '', rawTopics: [] };
+
+  // Branch A: canonical bracketed format (【标题】 ... 【正文】 ...)
+  if (rawTxt.includes('【标题】') && rawTxt.includes('【正文】')) {
+    const title = stripLeadingTitleLabel(rawTxt.split('【标题】')[1].split('【正文】')[0]);
+    const rest = rawTxt.split('【正文】')[1] || '';
+    const [bPart, tagPart = ''] = rest.includes('【话题】') ? rest.split('【话题】') : [rest, ''];
+    const body = stripLeadingBodyLabel(bPart.split('【置顶评论】')[0]);
+    const tagLine = tagPart.split('【置顶评论】')[0].trim();
+    const rawTopics = extractTagsFromText(tagLine);
+    return { title, body, rawTopics };
+  }
+
+  const lines = rawTxt.split(/\r?\n/);
+  const hasLabeledHeader = lines.some((line) => {
+    const t = line.trim();
+    return COPY_TITLE_HEADER_RE.test(t) || COPY_BODY_HEADER_RE.test(t);
+  });
+
+  // Branch B: labeled colon/bracket headers (标题：... / 正文： / 话题： / Title: / Body:)
+  if (hasLabeledHeader) {
+    let section = 'none';
+    const titleLines = [];
+    const bodyLines = [];
+    const rawTopics = [];
+
+    for (const rawLine of lines) {
+      const t = rawLine.trim();
+      if (COPY_PINNED_HEADER_RE.test(t)) {
+        section = 'pinned';
+        continue;
+      }
+      if (section === 'pinned') continue;
+
+      const titleMatch = COPY_TITLE_HEADER_RE.exec(t);
+      if (titleMatch) {
+        section = 'title';
+        const rem = String(titleMatch[1] || '').trim();
+        if (rem) titleLines.push(rem);
+        continue;
+      }
+      const bodyMatch = COPY_BODY_HEADER_RE.exec(t);
+      if (bodyMatch) {
+        section = 'body';
+        const rem = String(bodyMatch[1] || '').trim();
+        if (rem) bodyLines.push(rem);
+        continue;
+      }
+      const topicMatch = COPY_TOPICS_HEADER_RE.exec(t);
+      if (topicMatch) {
+        section = 'topics';
+        rawTopics.push(...extractTagsFromText(topicMatch[1]));
+        continue;
+      }
+
+      if (section === 'title') {
+        if (t) titleLines.push(t);
+      } else if (section === 'body') {
+        if (isHashtagOnlyLine(t)) {
+          rawTopics.push(...extractTagsFromText(t));
+        } else {
+          bodyLines.push(rawLine.trimEnd());
+        }
+      } else if (section === 'topics') {
+        rawTopics.push(...extractTagsFromText(t));
+      } else if (t) {
+        if (isHashtagOnlyLine(t)) {
+          rawTopics.push(...extractTagsFromText(t));
+        } else if (!titleLines.length) {
+          titleLines.push(t);
+        }
+      }
+    }
+
+    const title = stripLeadingTitleLabel(titleLines.join(' ').trim());
+    const body = stripLeadingBodyLabel(bodyLines.join('\n').replace(/\n{3,}/g, '\n\n').trim());
+    return { title, body, rawTopics };
+  }
+
+  // Branch C: plain unlabeled fallback (strip stray leading prefixes before 20-char slice)
+  const mainPart = rawTxt.split('【置顶评论】')[0].trim();
+  const nonEmpty = mainPart.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const firstClean = stripLeadingTitleLabel(nonEmpty[0] || '');
+  const title = firstClean ? [...firstClean].slice(0, 20).join('') : '';
+  const tagLines = nonEmpty.slice(1).filter((l) => isHashtagOnlyLine(l));
+  const bodyLines = nonEmpty.slice(1).filter((l) => !isHashtagOnlyLine(l));
+  if (bodyLines.length && COPY_BODY_HEADER_RE.test(bodyLines[0])) {
+    const bm = COPY_BODY_HEADER_RE.exec(bodyLines[0]);
+    const rem = String(bm?.[1] || '').trim();
+    if (rem) bodyLines[0] = rem;
+    else bodyLines.shift();
+  }
+  const body = stripLeadingBodyLabel(bodyLines.join('\n\n'));
+  const rawTopics = tagLines.flatMap((tl) => extractTagsFromText(tl));
+  return { title, body, rawTopics };
+}
+
 export async function extractAndSanitizeStagedCopy({
   stageDir,
   staged,
@@ -130,21 +267,11 @@ export async function extractAndSanitizeStagedCopy({
 
   if (staged.copyFileName) {
     const rawTxt = (await fsp.readFile(path.join(stageDir, staged.copyFileName), 'utf8')).trim();
-    if (rawTxt.includes('【标题】') && rawTxt.includes('【正文】')) {
-      title = rawTxt.split('【标题】')[1].split('【正文】')[0].trim();
-      const rest = rawTxt.split('【正文】')[1] || '';
-      const [bPart, tagPart = ''] = rest.includes('【话题】') ? rest.split('【话题】') : [rest, ''];
-      body = bPart.split('【置顶评论】')[0].trim();
-      const tagLine = tagPart.split('【置顶评论】')[0].trim();
-      rawTopics = tagLine.split(/\s+/).map((t) => t.trim()).filter((t) => t.startsWith('#')).map((t) => t.replace(/^#+/, ''));
-    } else if (rawTxt) {
-      const mainPart = rawTxt.split('【置顶评论】')[0].trim();
-      const lines = mainPart.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      title = lines[0] ? [...lines[0]].slice(0, 20).join('') : '';
-      const tagLines = lines.slice(1).filter((l) => l.startsWith('#'));
-      const bodyLines = lines.slice(1).filter((l) => !l.startsWith('#'));
-      body = bodyLines.join('\n\n').trim();
-      rawTopics = tagLines.flatMap((tl) => tl.split(/\s+/)).filter((t) => t.startsWith('#')).map((t) => t.replace(/^#+/, ''));
+    if (rawTxt) {
+      const parsed = parseStructuredCopyText(rawTxt);
+      title = parsed.title;
+      body = parsed.body;
+      rawTopics = parsed.rawTopics;
     }
   }
 
@@ -166,6 +293,9 @@ export async function extractAndSanitizeStagedCopy({
       || title,
     ).trim();
   }
+  // Universal post-strip safety net before any truncation or compliance audit
+  title = stripLeadingTitleLabel(title);
+  body = stripLeadingBodyLabel(body);
   if (!rawTopics.length && Array.isArray(fallbackNote?.topics)) {
     rawTopics = fallbackNote.topics.map((t) => (typeof t === 'object' ? t.name : t)).filter(Boolean);
   }
