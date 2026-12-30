@@ -45,10 +45,10 @@ function buildCommanderOptionParser(command) {
     cmd.option(`--${rep} <value>`, '', (val, prev = []) => [...prev, val]);
   }
   const valueFlags = [
-    'account','accounts','accounts-config','action-kinds','assign-note','at','authorization',
+    'account','account-policy','accounts','accounts-config','action-kinds','assign-note','at','authorization',
     'batch','batch-size','bearer-token','board','body','boundary','bundle-dir','collection',
     'collection-id','compliance','content-type','copy','cover','cover-evidence','cover-timeout',
-    'creator-name','days','declarations','delay-ms','desc','description','domain-id','episode',
+    'creator-name','days','declarations','deferred-backlog','delay-ms','desc','description','domain-id','episode',
     'episodes','expect-account','file','fingerprint','from-home','from-task','interval-sec',
     'keep-recent-hours','ledger','legacy-collection-id','limit','log','maintenance-status',
     'max-delete','max-notes','max-seconds','min-age-seconds','min-interval-sec','name','narration',
@@ -626,6 +626,8 @@ export async function main(argv = process.argv.slice(2)) {
     } else if (subcommand === 'apply') {
       result = await runPatientCommentApply(controller, {
         account: requireValue(defaultAccount, 'patient-comments apply --account ALIAS --plan JSON_OR_FILE'),
+        accountPolicy: options['account-policy'] ? await jsonOption(options['account-policy'], '--account-policy') : undefined,
+        deferredBacklogPath: options['deferred-backlog'] || '',
         plan: requireValue(options.plan, 'patient-comments apply --plan JSON_OR_FILE'),
         receiptsFile: options.receipts || '',
         onlyLabel: options['only-label'] || '',

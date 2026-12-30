@@ -478,42 +478,119 @@ export async function runPostReplies(page, kwargs) {
           if (submitBtn.disabled || submitBtn.classList.contains("disabled")) {
             return { ok: false, reason: "submit_disabled" };
           }
-          submitBtn.click();
 
-          const parentBlock = target.closest(".parent-comment") || document;
-          for (let i = 0; i < 16; i++) {
-            await wait(480);
-            const replies = Array.from(parentBlock.querySelectorAll(".comment-item, .comment-item-sub")).map(
-              (el) => ({
-                el,
-                id: el.id || "",
-                author: clean(el.querySelector(".author-wrapper .name, .name, .user-name")),
-                text: clean(el.querySelector(".content, .note-text")),
-              })
-            );
-            const hit = replies.find((r) => isCreator(r.el, r.author) && r.text.includes(prefix));
-            if (hit) {
-              return {
-                ok: true,
-                quotedHeader,
-                replyCommentId: hit.id,
-                readbackAuthor: hit.author,
-                readbackPreview: hit.text.slice(0, 36),
-              };
+          let commentApiResponse = null;
+          const recordApiPayload = (rawBody) => {
+            try {
+              const parsed = JSON.parse(String(rawBody || ""));
+              if (parsed && typeof parsed === "object" && ("code" in parsed || "success" in parsed)) {
+                commentApiResponse = parsed;
+              }
+            } catch {}
+          };
+          const origFetch = window.fetch;
+          const origXhrOpen = XMLHttpRequest.prototype.open;
+          const origXhrSend = XMLHttpRequest.prototype.send;
+          window.fetch = async (...args) => {
+            const res = await origFetch(...args);
+            try {
+              const u = String(args[0]?.url || args[0] || "");
+              if (u.includes("/comment/post")) {
+                recordApiPayload(await res.clone().text());
+              }
+            } catch {}
+            return res;
+          };
+          XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+            this.__stewardCommentUrl = String(url || "");
+            return origXhrOpen.call(this, method, url, ...rest);
+          };
+          XMLHttpRequest.prototype.send = function(...rest) {
+            if ((this.__stewardCommentUrl || "").includes("/comment/post")) {
+              this.addEventListener("load", () => recordApiPayload(this.responseText));
             }
+            return origXhrSend.apply(this, rest);
+          };
+
+          const collectToasts = () =>
+            Array.from(
+              document.querySelectorAll(
+                ".reds-toast, [class*='toast'], .d-toast, .el-message, [role='alert']"
+              )
+            )
+              .map((el) => clean(el))
+              .filter((t) => t && t.length <= 160);
+
+          try {
+            submitBtn.click();
+
+            const parentBlock = target.closest(".parent-comment") || document;
+            for (let i = 0; i < 16; i++) {
+              await wait(480);
+              if (
+                commentApiResponse &&
+                (commentApiResponse.success === false ||
+                  (typeof commentApiResponse.code === "number" && commentApiResponse.code !== 0))
+              ) {
+                const apiCode = commentApiResponse.code ?? null;
+                const apiMsg = String(commentApiResponse.msg || "").trim();
+                const toasts = collectToasts();
+                const muted =
+                  apiCode === 10001 || /禁言|限制评论|处罚|违反社区规范/.test(apiMsg);
+                return {
+                  ok: false,
+                  reason: muted ? "comment_muted" : "api_rejected",
+                  apiCode,
+                  apiMsg,
+                  toastText: toasts[0] || "",
+                  quotedHeader,
+                };
+              }
+              const replies = Array.from(parentBlock.querySelectorAll(".comment-item, .comment-item-sub")).map(
+                (el) => ({
+                  el,
+                  id: el.id || "",
+                  author: clean(el.querySelector(".author-wrapper .name, .name, .user-name")),
+                  text: clean(el.querySelector(".content, .note-text")),
+                })
+              );
+              const hit = replies.find((r) => isCreator(r.el, r.author) && r.text.includes(prefix));
+              if (hit) {
+                return {
+                  ok: true,
+                  quotedHeader,
+                  replyCommentId: hit.id,
+                  readbackAuthor: hit.author,
+                  readbackPreview: hit.text.slice(0, 36),
+                };
+              }
+            }
+            const toasts = collectToasts();
+            return {
+              ok: false,
+              reason: "readback_timeout_after_click",
+              toastText: toasts[0] || "",
+              quotedHeader,
+            };
+          } finally {
+            window.fetch = origFetch;
+            XMLHttpRequest.prototype.open = origXhrOpen;
+            XMLHttpRequest.prototype.send = origXhrSend;
           }
-          return { ok: false, reason: "readback_timeout_after_click", quotedHeader };
         })()`),
       );
 
       await pumpCompositorFrame(page);
+      const receiptStatus = postRes?.ok
+        ? 'verified'
+        : (postRes?.reason === 'comment_muted' ? 'comment_muted' : 'failed');
       receipt = {
         label,
         note_id: item.note_id,
         note_title: item.note_title,
         comment_id: item.comment_id,
         target_author: locate.targetAuthor,
-        status: postRes?.ok ? 'verified' : 'failed',
+        status: receiptStatus,
         detail: postRes,
         at: new Date().toISOString(),
       };
@@ -532,7 +609,11 @@ export async function runPostReplies(page, kwargs) {
     atomicAppendJsonl(outPath, receipt);
     results.push(receipt);
 
-    if (receipt.status === 'security_block' || String(receipt.detail?.reason || '').includes('security')) {
+    if (
+      receipt.status === 'security_block' ||
+      receipt.status === 'comment_muted' ||
+      String(receipt.detail?.reason || '').includes('security')
+    ) {
       break;
     }
 

@@ -87,7 +87,7 @@ const TA_COURTESY_KEYWORDS = ['万事顺意', '太牛逼', '好棒', '谢谢科�
 const PRO_PEER_P1_KEYWORDS = ['指南', 'nccn', 'esmo', 'csco', '界值', '非劣效', '亚组', '停药', 'eudka', '误吸', '泄漏', 'tripod', '校准', '勘误', '文献', 'doi'];
 const PRO_PEER_QA_MARKERS = ['?', '？', '请教', '请问', '同行', '查房', '科里', '样本量', '终点', '外部验证', '队列', '批次效应'];
 
-export const VALID_RECEIPT_STATES = new Set(['verified', 'already_replied', 'comment_not_found', 'security_block', 'deferred_hold', 'failed']);
+export const VALID_RECEIPT_STATES = new Set(['verified', 'already_replied', 'comment_not_found', 'security_block', 'comment_muted', 'deferred_hold', 'failed']);
 export const TERMINAL_VERIFIED_STATES = new Set(['verified', 'already_replied']);
 
 export function resolveCommentPersona(accountInput, explicitPersona = '') {
@@ -106,6 +106,7 @@ export function isReplyHoldActive(accountPolicy = {}, nowMs = Date.now()) {
   const holdRaw = String(
     accountPolicy?.comment_reply_hold_until
     || accountPolicy?.commentReplyHoldUntil
+    || accountPolicy?.hold_until
     || accountPolicy?.platforms?.xiaohongshu?.comment_reply_hold_until
     || '',
   ).trim();
@@ -115,7 +116,12 @@ export function isReplyHoldActive(accountPolicy = {}, nowMs = Date.now()) {
   return {
     active: nowMs < parsed,
     holdUntil: holdRaw,
-    reason: String(accountPolicy?.comment_reply_hold_reason || accountPolicy?.platforms?.xiaohongshu?.comment_reply_hold_reason || 'comment_reply_hold_active'),
+    reason: String(
+      accountPolicy?.comment_reply_hold_reason
+      || accountPolicy?.hold_reason
+      || accountPolicy?.platforms?.xiaohongshu?.comment_reply_hold_reason
+      || 'comment_reply_hold_active',
+    ),
   };
 }
 
@@ -200,6 +206,9 @@ export function classifyComment(content, targetComment = '', accountInput = 'med
   }
 
   if (persona === 'clinical-peer') {
+    if (targetComment && !['博主', '医生', '老师', 'dr.咩', 'dr咩', '请教博主', '请问医生', '请问老师'].some((k) => lowered.includes(k))) {
+      return { category: 'ignore_peer_chat', priority: 'IGNORE', reason: '读者楼中楼互动或追问病友，无需打扰' };
+    }
     if (GRATITUDE_EXACT.has(normPunct) || ([...normPunct].length <= 14 && GRATITUDE_SUBSTRINGS.some((g) => cleaned.includes(g)))) {
       return { category: 'C1_peer_appreciation', priority: 'C1', reason: '临床或科研同行正向肯定' };
     }
@@ -212,7 +221,6 @@ export function classifyComment(content, targetComment = '', accountInput = 'med
     if (PRO_PEER_QA_MARKERS.some((m) => lowered.includes(m)) || P2_CLINICAL_QUESTION_MARKERS.some((m) => lowered.includes(m))) {
       return { category: 'P2_peer_clinical_or_patient_boundary_qa', priority: 'P2', reason: '临床实践追问或跨科方法学咨询' };
     }
-    if (targetComment) return { category: 'ignore_peer_chat', priority: 'IGNORE', reason: '读者楼中楼同行讨论' };
     return { category: 'P3_clinical_practice_note', priority: 'P3', reason: '同行临床查房或科研实践经验补充' };
   }
 
@@ -580,16 +588,27 @@ export async function runPatientCommentAudit(controller, options = {}) {
 
 export async function runPatientCommentApply(controller, options = {}) {
   const ident = resolveAccountIdentity(options.account || '');
-  const holdCheck = isReplyHoldActive(options.accountPolicy || {});
-  if (holdCheck.active) {
+  const defaultDeferredPath = options.deferredBacklogPath
+    ? path.resolve(options.deferredBacklogPath)
+    : path.join(stateRoot(), 'deferred', `patient-comments-${ident.alias}-deferred.json`);
+  let effectivePolicy = options.accountPolicy || null;
+  if (!effectivePolicy && !options.dryRun) {
+    try {
+      effectivePolicy = JSON.parse(await fsp.readFile(defaultDeferredPath, 'utf8'));
+    } catch {}
+  }
+  const holdCheck = isReplyHoldActive(effectivePolicy || {});
+  if (holdCheck.active && !options.dryRun) {
     const planInput = options.plan;
     const planDoc = typeof planInput === 'string'
       ? JSON.parse(await fsp.readFile(path.resolve(planInput), 'utf8'))
       : planInput;
-    const items = Array.isArray(planDoc) ? planDoc : (planDoc?.items || []);
-    const archived = options.deferredBacklogPath
-      ? await archiveDeferredComments(options.deferredBacklogPath, items, { accountId: ident.accountId, holdUntil: holdCheck.holdUntil, reason: holdCheck.reason })
-      : null;
+    const validatedHoldItems = validateReplyPlan(planDoc, { account: ident.accountId });
+    const archived = await archiveDeferredComments(defaultDeferredPath, validatedHoldItems, {
+      accountId: ident.accountId,
+      holdUntil: holdCheck.holdUntil,
+      reason: holdCheck.reason,
+    });
     return {
       ok: true,
       kind: 'patient_comment',
@@ -598,8 +617,8 @@ export async function runPatientCommentApply(controller, options = {}) {
       alias: ident.alias,
       hold_until: holdCheck.holdUntil,
       reason: holdCheck.reason,
-      deferred_count: items.length,
-      ...(archived ? { archived } : {}),
+      deferred_count: validatedHoldItems.length,
+      archived,
     };
   }
   const planInput = options.plan;
@@ -666,6 +685,32 @@ export async function runPatientCommentApply(controller, options = {}) {
     const counts = {};
     for (const r of existingMap.values()) {
       counts[r.status] = (counts[r.status] || 0) + 1;
+    }
+    const mutedReceipt = [...existingMap.values()].find((r) => r.status === 'comment_muted');
+    if (mutedReceipt) {
+      const muteCode = mutedReceipt.detail?.apiCode ?? 10001;
+      const muteMessage = String(mutedReceipt.detail?.apiMsg || mutedReceipt.detail?.toastText || '因违反社区规范被禁言').trim();
+      const unverifiedItems = pending.filter((it) => !TERMINAL_VERIFIED_STATES.has(existingMap.get(it.label)?.status));
+      const deferredTarget = options.deferredBacklogPath
+        ? path.resolve(options.deferredBacklogPath)
+        : path.join(stateRoot(), 'deferred', `patient-comments-${ident.alias}-deferred.json`);
+      const archived = await archiveDeferredComments(deferredTarget, unverifiedItems, {
+        accountId: ident.accountId,
+        reason: `${muteMessage} (code=${muteCode})`,
+      });
+      return {
+        ok: true,
+        kind: 'patient_comment',
+        status: 'deferred_muted',
+        account_id: ident.accountId,
+        alias: ident.alias,
+        mute_code: muteCode,
+        mute_message: muteMessage,
+        deferred_count: unverifiedItems.length,
+        archived,
+        status_counts: counts,
+        receipts: receiptsPath,
+      };
     }
     const ok = !counts.failed && !counts.security_block;
     return {

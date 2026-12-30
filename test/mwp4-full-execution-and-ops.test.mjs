@@ -751,6 +751,56 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     assert.equal(holdRep.status, 'deferred_hold');
     assert.equal(holdRep.archived.totalDeferred, 1);
 
+    // Peer sub-reply directed at another commenter (not addressing creator) must classify as ignore_peer_chat
+    assert.equal(classifyComment('血压和钾是多少？', '我现在只吃30mg螺内酯就能使血压达标', 'clinician-pro').category, 'ignore_peer_chat');
+
+    // Live XHR code=10001 ("因违反社区规范被禁言") auto-defers pending replies without failing
+    const mutedDeferredBacklog = path.join(tmp, 'clinician-muted-deferred.json');
+    const mutedCtrl = {
+      async commentsReply() {
+        return {
+          receipts: [{
+            label: 'P3-01',
+            status: 'comment_muted',
+            comment_id: '6b303ab9000000002d0009ae',
+            detail: { ok: false, reason: 'comment_muted', apiCode: 10001, apiMsg: '因违反社区规范被禁言' },
+          }],
+        };
+      },
+    };
+    const mutedRep = await runPatientCommentApply(mutedCtrl, {
+      account: 'clinician',
+      deferredBacklogPath: mutedDeferredBacklog,
+      receiptsFile: path.join(tmp, 'clinician-muted-receipts.json'),
+      plan: {
+        account_id: 'clinician-pro',
+        items: [
+          {
+            label: 'P3-01',
+            note_id: '6b2f67640000000012039f1c',
+            comment_id: '6b303ab9000000002d0009ae',
+            xsec_token: 'xsec-clin-1',
+            expected_snippet: '醛固酮分泌过多',
+            reply_text: '原醛非血压依赖性靶器官损害显著高于同水平原发性高血压，滴定至肾素去抑制更能降低残余风险。',
+          },
+          {
+            label: 'P2-02',
+            note_id: '6b2f67640000000012039f1c',
+            comment_id: '6b2fa87f000000001702aac2',
+            xsec_token: 'xsec-clin-1',
+            expected_snippet: '吃药后',
+            reply_text: '常见参考终点是将血浆肾素活性拉回去抑制水平（如PRA≥1.0 ng/mL/h），具体请结合各院检验方法判读。',
+          },
+        ],
+      },
+    });
+    assert.equal(mutedRep.ok, true);
+    assert.equal(mutedRep.status, 'deferred_muted');
+    assert.equal(mutedRep.mute_code, 10001);
+    assert.equal(mutedRep.mute_message, '因违反社区规范被禁言');
+    assert.equal(mutedRep.deferred_count, 2);
+    assert.equal(mutedRep.archived.totalDeferred, 2);
+
     // --- 2. original_backfill (original-backfill) ---
     const nowSec = 1_800_000_000;
     const ordered = buildOrderedOriginalBackfillQueue(
