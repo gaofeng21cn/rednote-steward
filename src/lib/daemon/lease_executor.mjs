@@ -311,6 +311,29 @@ export async function executeClaimedMatrixLease({
       && String(liveBinding.live_cover_sha256) === String(staged.coverSha256),
     );
 
+    if (actionKind === 'republish_deleted') {
+      const tdOrigin = String(liveBinding.takedown_origin || '');
+      const tdReviewReq = Boolean(liveBinding.takedown_review_required);
+      const tdDelVideo = String(liveBinding.takedown_deleted_video_sha256 || '').trim();
+      const tdDelCover = String(liveBinding.takedown_deleted_cover_sha256 || '').trim();
+      const tdDelCopy = String(liveBinding.takedown_deleted_copy_sha256 || '').trim();
+      const curCopySha = String(staged.copyFileSha256 || payload?.desired_copy_sha256 || copy.copySha256 || '').trim();
+      const videoUnchangedSinceDelete = Boolean(tdDelVideo && staged.videoSha256 && tdDelVideo === String(staged.videoSha256));
+      const coverAndCopyUnchangedSinceDelete = Boolean(
+        tdDelCover && tdDelCopy
+        && staged.coverSha256 && curCopySha
+        && tdDelCover === String(staged.coverSha256)
+        && tdDelCopy === curCopySha,
+      );
+      if (tdReviewReq || (tdOrigin !== 'self_edit_cap' && (videoUnchangedSinceDelete || coverAndCopyUnchangedSinceDelete))) {
+        const guardErr = new Error(
+          `takedown_republish_guard_blocked: Refusing mechanical republish for ${episodeKey} (review_required=${tdReviewReq}, origin=${tdOrigin || 'unknown'}, video_unchanged=${videoUnchangedSinceDelete}, cover_and_copy_unchanged=${coverAndCopyUnchangedSinceDelete})`,
+        );
+        guardErr.code = 'takedown_republish_guard_blocked';
+        throw guardErr;
+      }
+    }
+
     const postDoc = isCarouselSwap
       ? {
           schemaVersion: 1,
@@ -629,7 +652,13 @@ export async function executeClaimedMatrixLease({
       });
       const ackDeleted = await matrixProvider.acknowledgeTask(
         { leaseId, claimToken, episodeKey, accountId, actionKind: 'republish_deleted' },
-        { liveState: 'deleted_on_platform', noteId: sourceNoteId, publishedAt: utcNowIso() },
+        {
+          liveState: 'deleted_on_platform',
+          noteId: sourceNoteId,
+          deleteOrigin: 'self_edit_cap',
+          takedownReason: 'edit_cap_100024_self_delete',
+          publishedAt: utcNowIso(),
+        },
       );
       return {
         ok: true,
@@ -727,7 +756,16 @@ export async function executeClaimedMatrixLease({
         });
         const ackDeleted = await matrixProvider.acknowledgeTask(
           { leaseId, claimToken, episodeKey, accountId, actionKind: delAckAction },
-          { liveState: 'deleted_on_platform', noteId: sourceNoteId, publishedAt: utcNowIso() },
+          {
+            liveState: 'deleted_on_platform',
+            noteId: sourceNoteId,
+            deleteOrigin: 'platform_takedown',
+            takedownReason: summarizePublishError(errMsg, 240),
+            liveVideoSha256: liveBinding.live_video_sha256 || null,
+            liveCoverSha256: liveBinding.live_cover_sha256 || null,
+            liveCopySha256: liveBinding.live_copy_sha256 || null,
+            publishedAt: utcNowIso(),
+          },
         );
         return {
           ok: true,

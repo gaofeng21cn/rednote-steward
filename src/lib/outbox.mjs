@@ -1166,6 +1166,8 @@ export class MatrixHttpTaskProvider {
       ...(typeof receipt.editCapLocked === 'boolean' ? { edit_cap_locked: receipt.editCapLocked } : {}),
       ...(receipt.editCapWaivedSha256 !== undefined ? { edit_cap_waived_sha256: receipt.editCapWaivedSha256 } : {}),
       ...(typeof receipt.editCapReviewRequired === 'boolean' ? { edit_cap_review_required: receipt.editCapReviewRequired } : {}),
+      ...(receipt.deleteOrigin ? { delete_origin: String(receipt.deleteOrigin) } : {}),
+      ...(receipt.takedownReason ? { takedown_reason: String(receipt.takedownReason) } : {}),
       replaces_note_id: receipt.replacesNoteId || null,
       ...(!preserveExistingPublishedAt ? { published_at: receipt.publishedAt || utcNowIso() } : {}),
     });
