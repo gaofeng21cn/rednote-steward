@@ -21,7 +21,7 @@ import { AccountSoftBlockStateMachine } from '../src/lib/soft-block-cooldown.mjs
 import { isOriginalBackfillHeldByCooldown } from '../src/lib/original_backfill.mjs';
 
 test('rule195 rev2.1 blocks pseudo-doctor, unlicensed-remedy and fear-mongering hooks on non-subtitle surfaces only', () => {
-  assert.equal(ACTIVE_POLICY_REV, '2026.12.25-rev2.1');
+  assert.equal(ACTIVE_POLICY_REV, '2026.12.30-rev2.2');
   const bad = '医生开讲：祖传通络膏药，上班族救星，号称降糖神物，小心按瘫夺命，像要猝死！';
   const bodyHits = auditTextCompliance(bad, { profile: 'medical-science', surface: 'post.body' });
   const codes = new Set(bodyHits.map((v) => v.code));

@@ -1,7 +1,7 @@
 {
   "schema": "opl.compliance_pack.xiaohongshu.v1",
   "pack_id": "xiaohongshu_rule195",
-  "version": "2026.12.25-rev2.1",
+  "version": "2026.12.30-rev2.2",
   "profiles": [
     "off",
     "general",
@@ -95,6 +95,11 @@
         "code": "medical_efficacy_or_drug_absolute",
         "pattern": "立竿见影|神药|免钱神方|神方|特效方|偏方|三年保证|保证催出|保证不复发|保证有效|一辈子清清爽爽|一辈子不复发|一辈子远离|一辈子(?:没事|都不会得|不被啃坏|都是健康人|不用挨刀|不用管|手指笔直|腰杆笔直|不用再挨一刀|都是良民|都不会癌变)|拉断悬韧带|活血防下垂|零成瘾|绝不伤智商?|吃成傻子|吃坏脑子|绝对安全|神效|铁律|(?:^|[^不非])百分(?:之)?百(?:板上钉钉|不切错|断根|排干净|安全|真实存在|恢复如初|对得上号|保住|没事|有效|治愈|不复发|保证|会)|根本不碰大脑成瘾通路|绝不会产生|绝不成瘾|不会吃傻|肠癌接班人|离早癌只差临门一脚|争分夺秒抢救|立刻禁食禁水|绝不会平躺几十秒就自己满血清醒|致命心律失常|保命|救命|特效药",
         "flags": "g"
+      },
+      {
+        "code": "rule30_high_risk_injectable_rx_all_surface",
+        "pattern": "司美[-\\s]*格鲁肽|替尔[-\\s]*泊肽|利拉[-\\s]*鲁肽|度拉[-\\s]*糖肽|玛仕度肽|奥利司他|肉毒毒素|肉毒素|玻尿酸|水光针|溶脂针|减重针|减肥针|瘦瘦针",
+        "flags": "gi"
       }
     ],
     "guideline_context_guard": {
@@ -143,7 +148,7 @@
     ],
     "visual_surface_rule": {
       "code": "visual_injection_or_iv_prop",
-      "pattern": "(?:(?:iv[_\\s-]+hydration|iv[_\\s-]+drip|iv[_\\s-]+bag|thiamine[_\\s-]+bag|infusion[_\\s-]+bag|syringe|hypodermic|botox|hyaluronic[_\\s-]+injection))|输液袋|吊瓶|注射器|针管",
+      "pattern": "(?:(?:iv[_\\s-]+hydration|iv[_\\s-]+drip|iv[_\\s-]+bag|thiamine[_\\s-]+bag|infusion[_\\s-]+bag|glp1[_\\s-]*pen|incretin[_\\s-]*pen|injection[_\\s-]*pen|insulin[_\\s-]*pen|prefilled[_\\s-]*pen|syringe|hypodermic|botox|hyaluronic[_\\s-]+injection))|输液袋|吊瓶|注射器|针管|注射笔|减重针|减肥针|瘦瘦针",
       "flags": "gi"
     }
   },
