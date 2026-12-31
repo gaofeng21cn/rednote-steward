@@ -176,7 +176,8 @@ The CLI, standard MCP Server and assistant Skill share one controller and releas
 - [Publishing and recovery](docs/publishing.md) — content packages, edits, task states, and reconciliation.
 - [Account operations](docs/operations.md) — batches, manual handoff, catalog, metrics history, media lineage, and backups.
 - [Architecture](docs/architecture.md) — the shared controller, account isolation, and private data layout.
-- [Backend compatibility](docs/backend-compatibility.md) — capability evidence and read-only comparisons before an adapter upgrade.
+- [Account governance](docs/account-governance.md) — warmup stages, publish/edit pacing, cooldown holds, diversity gates, and circuit breakers.
+- [Container publisher node](docs/CONTAINER_NODE.md) & [Documentation index](docs/README.md) — Docker + noVNC deployment and full doc map.
 - [Assistant Skill](skills/rednote-steward/SKILL.md) — publishing and account-maintenance guidance.
 
 ```bash

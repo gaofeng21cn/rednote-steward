@@ -174,7 +174,8 @@ CLI、标准 MCP Server 和助手 Skill 共用一个控制器与发行版本。O
 - [发布与恢复](docs/publishing.md)：内容包、编辑、任务状态与结果核对。
 - [账号运维](docs/operations.zh-CN.md)：批次、人工交接、账号目录、指标历史、媒体来源与备份。
 - [架构说明](docs/architecture.md)：统一控制器、账号隔离与私人数据位置。
-- [后端兼容](docs/backend-compatibility.md)：升级前的能力证据与只读比较。
+- [养号与风控治理](docs/account-governance.md)：账号预热分级、发布/编辑配额节奏、系列去重与流量熔断护栏。
+- [无焦点容器节点](docs/CONTAINER_NODE.md) 与 [完整文档索引](docs/README.md)：住宅网络 Docker + noVNC 部署及全量文档导航。
 - [助手 Skill](skills/rednote-steward/SKILL.md)：发布及账号维护方法。
 
 ```bash
