@@ -24,6 +24,7 @@ import {
   lookupMetricsForEditCap,
   resolveManagedAccountsMetadata,
   resolveWarmupStagePolicy,
+  runPrimaryMatrixHttpCycle,
 } from '../src/lib/daemon.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -1142,6 +1143,81 @@ test('local quarantine digest includes manifest revision while preserving 100024
     });
     assert.equal(resCapEpoch.reason, 'episode_quarantined_locally');
     assert.equal(stageCalls, 12);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Hub SSOT precedence overrides stale local daemon-accounts.json and fails closed when hub snapshot is unavailable', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'xhs-hub-ssot-'));
+  try {
+    const staleCfgPath = path.join(tmp, 'daemon-accounts.json');
+    await fs.writeFile(staleCfgPath, JSON.stringify({
+      accounts: {
+        'acct-demo': {
+          account_id: 'acct-demo',
+          alias: 'demo',
+          status: 'active',
+          publish_station_id: 'PUB-03',
+          daily_quota_guard: 50,
+          warmup_policy: {
+            enabled: true,
+            started_at: '2026-12-20',
+            ramp_stages: [{ days: 'D1+', day_offset_start: 0, daily_cap: 5 }],
+          },
+          cooldown_policy: { enabled: true, daily_edit_quota_guard: 20 },
+        },
+      },
+    }));
+    const hubSnap = {
+      accounts: { 'acct-demo': { warmup_daily_cap: 1, live_published_count: 3 } },
+      overview: {
+        accounts_meta: {
+          'acct-demo': {
+            account_id: 'acct-demo',
+            alias: 'demo',
+            status: 'active',
+            publish_station_id: 'PUB-03',
+            daily_publish_quota_guard: 1,
+            warmup_policy: {
+              enabled: true,
+              started_at: '2026-12-30',
+              ramp_stages: [{ days: 'D1-D7', day_offset_start: 0, day_offset_end: 6, daily_cap: 1 }],
+            },
+            cooldown_policy: { enabled: true, daily_edit_quota_guard: 6 },
+          },
+        },
+      },
+    };
+    const resolved = await resolveManagedAccountsMetadata({
+      accountsConfigPath: staleCfgPath,
+      hubSnapshot: hubSnap,
+      boundAccounts: [{ alias: 'demo', userId: 'u1', profile: 'p1', name: 'Demo' }],
+    });
+    assert.equal(resolved['acct-demo'].warmup_policy.started_at, '2026-12-30');
+    assert.equal(resolved['acct-demo'].warmup_policy.ramp_stages[0].daily_cap, 1);
+    assert.equal(resolved['acct-demo'].cooldown_policy.daily_edit_quota_guard, 6);
+    assert.equal(resolved['acct-demo'].dailyQuotaGuard, 1);
+
+    let claimed = false;
+    const mockProvider = {
+      client: { configured: true },
+      outbox: { flushPending: async () => ({ delivered: 0 }) },
+      fetchDashboardSnapshot: async () => { throw new Error('hub_down'); },
+      claimNextPublishLease: async () => { claimed = true; return null; },
+    };
+    const cycleRes = await runPrimaryMatrixHttpCycle({
+      matrixProvider: mockProvider,
+      accountsConfigPath: staleCfgPath,
+      runtimeDir: tmp,
+      stateDir: tmp,
+      lockDir: path.join(tmp, 'locks'),
+      skipOpencliHealthCheck: true,
+      dryRun: true,
+    });
+    assert.equal(cycleRes.ok, false);
+    assert.equal(cycleRes.dispatch_state, 'hub_snapshot_unavailable_fail_closed');
+    assert.equal(claimed, false);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

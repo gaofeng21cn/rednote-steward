@@ -208,14 +208,18 @@ export async function resolveManagedAccountsMetadata({
     const complianceProfile = inferCompliance();
     const profilePreset = PROFILE_DEFAULTS[complianceProfile] || PROFILE_DEFAULTS.general;
 
+    const rawHubBaseCap = hMeta.daily_publish_quota_guard
+      ?? hAcct.warmup_daily_cap
+      ?? hMeta?.platforms?.xiaohongshu?.daily_publish_quota_guard;
     const baseCap = Number(
-      cEntry?.platforms?.xiaohongshu?.daily_publish_quota_guard
+      rawHubBaseCap
+      ?? cEntry?.platforms?.xiaohongshu?.daily_publish_quota_guard
       ?? cEntry?.daily_quota_guard
-      ?? hMeta.daily_publish_quota_guard
       ?? profilePreset.dailyQuotaGuard
       ?? 50,
     );
-    const warmupPolicy = cEntry.warmup_policy || hMeta.warmup_policy || (hWarm
+    // Hub SSOT (`hMeta` / `hWarm`) strictly takes precedence over local `daemon-accounts.json` fallback.
+    const warmupPolicy = hMeta.warmup_policy || (hWarm
       ? {
           enabled: true,
           ramp_stages: [{
@@ -226,7 +230,7 @@ export async function resolveManagedAccountsMetadata({
             mount_collections: Number(hWarm.day_offset || 0) >= 7,
           }],
         }
-      : null);
+      : null) || cEntry.warmup_policy || null;
 
     out[aid] = {
       account_id: aid,
@@ -260,9 +264,9 @@ export async function resolveManagedAccountsMetadata({
         ?? null
       ),
       warmup_policy: warmupPolicy,
-      cooldown_policy: (cEntry.cooldown_policy && typeof cEntry.cooldown_policy === 'object')
-        ? cEntry.cooldown_policy
-        : ((hMeta.cooldown_policy && typeof hMeta.cooldown_policy === 'object') ? hMeta.cooldown_policy : null),
+      cooldown_policy: (hMeta.cooldown_policy && typeof hMeta.cooldown_policy === 'object')
+        ? hMeta.cooldown_policy
+        : ((cEntry.cooldown_policy && typeof cEntry.cooldown_policy === 'object') ? cEntry.cooldown_policy : null),
       hub_account_snapshot: hAcct,
     };
   }

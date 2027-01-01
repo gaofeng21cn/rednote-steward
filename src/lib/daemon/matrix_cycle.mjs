@@ -224,6 +224,16 @@ export async function runPrimaryMatrixHttpCycle({
 
   await matrixProvider.outbox.flushPending({ limit: 32 });
   const hubSnap = await matrixProvider.fetchDashboardSnapshot().catch(() => null);
+  if (matrixProvider.client?.configured && !hubSnap) {
+    return {
+      ok: false,
+      dry_run: Boolean(dryRun),
+      dispatch_state: 'hub_snapshot_unavailable_fail_closed',
+      error: 'hub_snapshot_unavailable_fail_closed',
+      accounts: {},
+      executions: [],
+    };
+  }
   let accountsCfg = await resolveManagedAccountsMetadata({
     accountsConfigPath,
     hubSnapshot: hubSnap,
