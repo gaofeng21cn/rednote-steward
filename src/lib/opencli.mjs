@@ -1,12 +1,187 @@
-import { spawn } from 'node:child_process';
+import { fork, spawn } from 'node:child_process';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateRoot } from './config.mjs';
 import { createProgressReader } from './progress.mjs';
 
 const runner = fileURLToPath(new URL('../opencli-runner.mjs', import.meta.url));
+const workerScript = fileURLToPath(new URL('../opencli-worker.mjs', import.meta.url));
 const VALID_WINDOWS = new Set(['background', 'foreground']);
 const VALID_TRACES = new Set(['off', 'on', 'retain-on-failure']);
+
+const MAX_WARM_WORKERS = 4;
+const MAX_REQUESTS_PER_WORKER = 60;
+const WORKER_READY_TIMEOUT_MS = 15_000;
+
+const warmPool = new Map();
+let warmReqSeq = 0;
+const warmStats = {
+  warmHits: 0,
+  coldSpawns: 0,
+  workerBoots: 0,
+  workerRecycles: 0,
+};
+
+export function getWarmOpencliPoolStats() {
+  return {
+    ...warmStats,
+    activeWorkers: [...warmPool.entries()].map(([slotKey, entry]) => ({
+      slotKey,
+      pid: entry.child?.pid || null,
+      busy: entry.busy,
+      ready: entry.ready,
+      requestsCompleted: entry.requestsCompleted,
+    })),
+  };
+}
+
+function unrefWorkerHandle(entry) {
+  try { entry.child?.unref?.(); } catch {}
+  try { entry.child?.channel?.unref?.(); } catch {}
+}
+
+function refWorkerHandle(entry) {
+  try { entry.child?.ref?.(); } catch {}
+  try { entry.child?.channel?.ref?.(); } catch {}
+}
+
+function destroyWarmWorker(slotKey, { forceKill = false } = {}) {
+  const entry = warmPool.get(slotKey);
+  if (!entry) return;
+  warmPool.delete(slotKey);
+  warmStats.workerRecycles += 1;
+  try {
+    if (entry.child && !entry.child.killed) {
+      if (forceKill) {
+        entry.child.kill('SIGTERM');
+        const esc = setTimeout(() => {
+          try { entry.child.kill('SIGKILL'); } catch {}
+        }, 2500);
+        esc.unref?.();
+      } else {
+        if (entry.child.connected) {
+          try { entry.child.send({ type: 'shutdown' }); } catch {}
+          try { entry.child.disconnect(); } catch {}
+        }
+        const esc = setTimeout(() => {
+          try { if (!entry.child.killed) entry.child.kill('SIGTERM'); } catch {}
+        }, 1500);
+        esc.unref?.();
+      }
+    }
+  } catch {}
+}
+
+export async function shutdownWarmOpencliPool() {
+  for (const key of [...warmPool.keys()]) {
+    destroyWarmWorker(key, { forceKill: false });
+  }
+}
+
+function ensureWarmWorker(slotKey) {
+  const existing = warmPool.get(slotKey);
+  if (existing && existing.child && !existing.child.killed && existing.child.connected) {
+    return existing;
+  }
+  if (existing) warmPool.delete(slotKey);
+
+  if (warmPool.size >= MAX_WARM_WORKERS) {
+    let victimKey = null;
+    let oldestTs = Infinity;
+    for (const [k, v] of warmPool.entries()) {
+      if (!v.busy && v.lastUsedAtMs < oldestTs) {
+        oldestTs = v.lastUsedAtMs;
+        victimKey = k;
+      }
+    }
+    if (!victimKey) return null;
+    destroyWarmWorker(victimKey, { forceKill: false });
+  }
+
+  const child = fork(workerScript, [], {
+    env: { ...process.env },
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  });
+  warmStats.workerBoots += 1;
+
+  const entry = {
+    slotKey,
+    child,
+    ready: false,
+    busy: false,
+    requestsCompleted: 0,
+    lastUsedAtMs: Date.now(),
+    activeHandler: null,
+    readyPromise: null,
+  };
+
+  let resolveReady;
+  let rejectReady;
+  entry.readyPromise = new Promise((res, rej) => {
+    resolveReady = res;
+    rejectReady = rej;
+  });
+  const readyTimer = setTimeout(() => {
+    if (!entry.ready) {
+      destroyWarmWorker(slotKey, { forceKill: true });
+      rejectReady(new Error('warm opencli worker startup timed out'));
+    }
+  }, WORKER_READY_TIMEOUT_MS);
+  readyTimer.unref?.();
+
+  child.on('message', msg => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'ready') {
+      clearTimeout(readyTimer);
+      entry.ready = true;
+      resolveReady(entry);
+      return;
+    }
+    if (entry.activeHandler) {
+      entry.activeHandler(msg);
+    }
+  });
+
+  const onExitOrError = err => {
+    clearTimeout(readyTimer);
+    if (warmPool.get(slotKey) === entry) {
+      warmPool.delete(slotKey);
+    }
+    if (!entry.ready) {
+      rejectReady(err instanceof Error ? err : new Error('warm opencli worker exited before ready'));
+    }
+    if (entry.activeHandler) {
+      const handler = entry.activeHandler;
+      entry.activeHandler = null;
+      handler({ type: 'worker_crash', error: err instanceof Error ? err.message : 'worker exited unexpectedly' });
+    }
+  };
+
+  child.once('exit', code => onExitOrError(new Error(`warm opencli worker exited (${code ?? 'signal'})`)));
+  child.once('error', onExitOrError);
+
+  unrefWorkerHandle(entry);
+  warmPool.set(slotKey, entry);
+  return entry;
+}
+
+function shouldUseWarmOpencli(args) {
+  if (process.env.XHS_OPS_OPENCLI_BIN) return false;
+  if (process.env.XHS_OPS_WARM_OPENCLI === '0') return false;
+  if (!Array.isArray(args) || args.length === 0) return false;
+  if (args[0] === 'daemon') return false;
+  return true;
+}
+
+function computeBrowserTimeoutSeconds(timeoutMs) {
+  const defaultBrowserSeconds = Math.max(1, Math.floor((timeoutMs - Math.min(5000, timeoutMs / 2)) / 1000));
+  const configuredBrowserTimeout = process.env.XHS_OPS_BROWSER_TIMEOUT != null
+    ? Number(process.env.XHS_OPS_BROWSER_TIMEOUT)
+    : null;
+  return Number.isInteger(configuredBrowserTimeout) && configuredBrowserTimeout >= 1
+    ? Math.min(configuredBrowserTimeout, Math.max(1, Math.floor(timeoutMs / 1000)))
+    : defaultBrowserSeconds;
+}
 
 export function resolveWindow(mode = 'read', explicitWindow) {
   const envWindow = mode === 'write' ? process.env.XHS_OPS_WRITE_WINDOW : process.env.XHS_OPS_READ_WINDOW;
@@ -52,24 +227,16 @@ export function extractJson(stdout) {
   return null;
 }
 
-export function runOpencli(args, { timeoutMs = 300_000, profile, onSpawn, onProgress } = {}) {
+function runOpencliColdSpawn(args, { timeoutMs = 300_000, profile, onSpawn, onProgress } = {}) {
+  warmStats.coldSpawns += 1;
   return new Promise(resolve => {
     const override = process.env.XHS_OPS_OPENCLI_BIN;
     const executable = override || process.execPath;
     const argv = override ? args : [runner, ...args];
     const env = { ...process.env };
-    // Only the managed caller consumes progress; raw OpenCLI output stays quiet.
     if (onProgress) env.XHS_OPS_PROGRESS = '1';
     if (profile) env.OPENCLI_PROFILE = profile;
-    // Let OpenCLI report a timeout before the outer process deadline kills it.
-    const defaultBrowserSeconds = Math.max(1, Math.floor((timeoutMs - Math.min(5000, timeoutMs / 2)) / 1000));
-    const configuredBrowserTimeout = process.env.XHS_OPS_BROWSER_TIMEOUT != null
-      ? Number(process.env.XHS_OPS_BROWSER_TIMEOUT)
-      : null;
-    const browserSeconds = Number.isInteger(configuredBrowserTimeout) && configuredBrowserTimeout >= 1
-      ? Math.min(configuredBrowserTimeout, Math.max(1, Math.floor(timeoutMs / 1000)))
-      : defaultBrowserSeconds;
-    env.OPENCLI_BROWSER_COMMAND_TIMEOUT = String(browserSeconds);
+    env.OPENCLI_BROWSER_COMMAND_TIMEOUT = String(computeBrowserTimeoutSeconds(timeoutMs));
     const child = spawn(executable, argv, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '', timedOut = false, settled = false, escalation, spawnSetupError = false;
     const progress = [];
@@ -104,6 +271,155 @@ export function runOpencli(args, { timeoutMs = 300_000, profile, onSpawn, onProg
     child.on('error', error => { stderr += `${error.message}\n`; finish(-1); });
     child.on('close', finish);
   });
+}
+
+async function runOpencliViaWarmPool(args, { timeoutMs = 300_000, profile, onSpawn, onProgress } = {}) {
+  const slotKey = profile ? String(profile) : '__default__';
+  const existing = warmPool.get(slotKey);
+  if (existing?.busy) {
+    return runOpencliColdSpawn(args, { timeoutMs, profile, onSpawn, onProgress });
+  }
+  const entry = ensureWarmWorker(slotKey);
+  if (!entry || entry.busy) {
+    return runOpencliColdSpawn(args, { timeoutMs, profile, onSpawn, onProgress });
+  }
+
+  entry.busy = true;
+  entry.lastUsedAtMs = Date.now();
+  refWorkerHandle(entry);
+
+  try {
+    await entry.readyPromise;
+  } catch {
+    entry.busy = false;
+    unrefWorkerHandle(entry);
+    return runOpencliColdSpawn(args, { timeoutMs, profile, onSpawn, onProgress });
+  }
+
+  if (!entry.child || entry.child.killed || !entry.child.connected) {
+    entry.busy = false;
+    destroyWarmWorker(slotKey, { forceKill: true });
+    return runOpencliColdSpawn(args, { timeoutMs, profile, onSpawn, onProgress });
+  }
+
+  warmStats.warmHits += 1;
+  const reqId = ++warmReqSeq;
+  const browserSeconds = computeBrowserTimeoutSeconds(timeoutMs);
+
+  return new Promise(resolve => {
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    let spawnSetupError = false;
+    const progress = [];
+    const appendDiagnostic = value => { stderr = (stderr + value).slice(-2 * 1024 * 1024); };
+    const progressReader = createProgressReader(event => {
+      if (progress.length < 200) progress.push(event);
+      if (!onProgress || spawnSetupError) return;
+      try {
+        onProgress(event);
+      } catch (error) {
+        spawnSetupError = true;
+        appendDiagnostic(`Progress persistence failed: ${error.message}\n`);
+        destroyWarmWorker(slotKey, { forceKill: true });
+        finish(-1);
+      }
+    }, appendDiagnostic);
+
+    const finish = code => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      entry.activeHandler = null;
+      entry.busy = false;
+      entry.lastUsedAtMs = Date.now();
+      progressReader.end();
+
+      if (!timedOut && !spawnSetupError && warmPool.get(slotKey) === entry) {
+        entry.requestsCompleted += 1;
+        if (entry.requestsCompleted >= MAX_REQUESTS_PER_WORKER) {
+          destroyWarmWorker(slotKey, { forceKill: false });
+        } else {
+          unrefWorkerHandle(entry);
+        }
+      } else {
+        unrefWorkerHandle(entry);
+      }
+
+      resolve({
+        exitCode: spawnSetupError ? -1 : (code ?? -1),
+        stdout,
+        stderr,
+        timedOut,
+        json: extractJson(stdout),
+        progress,
+      });
+    };
+
+    if (entry.child.pid && onSpawn) {
+      try {
+        onSpawn(entry.child.pid);
+      } catch (error) {
+        spawnSetupError = true;
+        stderr += `${error.message}\n`;
+        destroyWarmWorker(slotKey, { forceKill: true });
+        finish(-1);
+        return;
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      destroyWarmWorker(slotKey, { forceKill: true });
+      finish(-1);
+    }, timeoutMs);
+
+    entry.activeHandler = msg => {
+      if (msg.type === 'worker_crash') {
+        appendDiagnostic(`${msg.error || 'warm worker crashed'}\n`);
+        finish(-1);
+        return;
+      }
+      if (msg.id !== reqId) return;
+      if (msg.type === 'stdout') {
+        stdout += String(msg.chunk ?? '');
+      } else if (msg.type === 'stderr') {
+        progressReader.write(Buffer.from(String(msg.chunk ?? ''), 'utf8'));
+      } else if (msg.type === 'done') {
+        finish(Number.isInteger(msg.exitCode) ? msg.exitCode : 0);
+      }
+    };
+
+    try {
+      entry.child.send({
+        type: 'exec',
+        id: reqId,
+        args,
+        envPatch: {
+          OPENCLI_PROFILE: profile ? String(profile) : (process.env.OPENCLI_PROFILE ?? null),
+          XHS_OPS_PROGRESS: onProgress ? '1' : null,
+          OPENCLI_BROWSER_COMMAND_TIMEOUT: String(browserSeconds),
+          XHS_OPS_HOME: process.env.XHS_OPS_HOME ?? null,
+          XHS_OPS_STATE_ROOT: process.env.XHS_OPS_STATE_ROOT ?? null,
+          OPL_PUB03_RUNTIME_ROOT: process.env.OPL_PUB03_RUNTIME_ROOT ?? null,
+          XHS_OPS_FAILURE_SCREENSHOT: process.env.XHS_OPS_FAILURE_SCREENSHOT ?? null,
+          XHS_OPS_FAILURE_SNAPSHOT_DIR: process.env.XHS_OPS_FAILURE_SNAPSHOT_DIR ?? null,
+        },
+      });
+    } catch (error) {
+      appendDiagnostic(`${error.message}\n`);
+      destroyWarmWorker(slotKey, { forceKill: true });
+      finish(-1);
+    }
+  });
+}
+
+export function runOpencli(args, options = {}) {
+  if (shouldUseWarmOpencli(args)) {
+    return runOpencliViaWarmPool(args, options);
+  }
+  return runOpencliColdSpawn(args, options);
 }
 
 export function readAccount(profile, { window } = {}) {

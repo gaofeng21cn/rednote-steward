@@ -6,6 +6,7 @@ ARG OPENCLI_EXT_SHA256="2b2eff46fe4a21a0b02516e743005066e6317b48f15455c1c7b07f69
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
+    LANGUAGE=zh_CN:zh \
     TZ=Asia/Shanghai
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -59,7 +60,7 @@ RUN npm link \
               /tmp/opl-publish-stage
 
 ENV DISPLAY=:99 \
-    SCREEN_GEOMETRY=1600x960x24 \
+    SCREEN_GEOMETRY=2280x960x24 \
     XHS_OPS_HOME=/var/lib/rednote-steward \
     XHS_OPS_STATE_ROOT=/var/lib/rednote-steward \
     XHS_OPS_OWNER_HOME=/var/lib/rednote-steward/owners \
@@ -73,7 +74,13 @@ ENV DISPLAY=:99 \
     XHS_OPS_CHROME_NO_SANDBOX=1 \
     XHS_OPS_CHROME_USE_SHM=1 \
     XHS_OPS_CHROME_CONTAINER_TUNING=1 \
-    XHS_OPS_CHROME_DISABLE_GPU=1 \
+    XHS_OPS_CHROME_GL_MODE=swiftshader \
+    XHS_OPS_CHROME_DISABLE_GPU=0 \
+    XHS_OPS_CHROME_LANG=zh-CN \
+    XHS_OPS_CHROME_MAX_RSS_MB=950 \
+    XHS_OPS_CHROME_MAX_EXECS_BEFORE_RECYCLE=40 \
+    XHS_OPS_WARM_OPENCLI=1 \
+    XHS_OPS_FAILURE_SCREENSHOT=1 \
     XHS_OPS_CHROME_PASSWORD_STORE=basic \
     OPENCLI_BROWSER_COMMAND_TIMEOUT=240 \
     XHS_OPS_COVER_TIMEOUT=180 \

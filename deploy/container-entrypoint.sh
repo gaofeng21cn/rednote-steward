@@ -2,7 +2,7 @@
 set -euo pipefail
 
 DISPLAY_NUM="${DISPLAY:-:99}"
-GEOMETRY="${SCREEN_GEOMETRY:-1600x960x24}"
+GEOMETRY="${SCREEN_GEOMETRY:-2280x960x24}"
 NOVNC_LISTEN="${NOVNC_PORT:-6080}"
 MODE="${REDNOTE_NODE_MODE:-idle}"
 PROVIDER="${REDNOTE_PROVIDER:-matrix-http}"
@@ -23,8 +23,9 @@ export OPL_OUTBOX_DB="${OPL_OUTBOX_DB:-${STATE_ROOT}/state_outbox.sqlite}"
 export OPL_STATE_DIR="${OPL_STATE}"
 export OPL_PUB03_RUNTIME_ROOT="${RUNTIME_DIR}"
 export OPL_PUBLISH_STAGE_ROOT="${STAGE_DIR}"
+export LANGUAGE="${LANGUAGE:-zh_CN:zh}"
 
-mkdir -p "${STATE_ROOT}" "${PROFILES_ROOT}" "${OWNER_ROOT}" "${OPL_STATE}" "${RUNTIME_DIR}" "${STAGE_DIR}"
+mkdir -p "${STATE_ROOT}" "${PROFILES_ROOT}" "${OWNER_ROOT}" "${OPL_STATE}" "${RUNTIME_DIR}" "${RUNTIME_DIR}/failures" "${STAGE_DIR}"
 
 # Clear stale Chromium Singleton locks left behind by crashes or cross-host migration.
 if [[ -d "${PROFILES_ROOT}" ]]; then
@@ -66,16 +67,41 @@ if [[ "${should_start_novnc}" -eq 1 ]]; then
   /usr/local/bin/rednote-novnc start || echo "[rednote-node] warning: noVNC failed to start" >&2
 fi
 
-cleanup() {
+MAIN_PID=""
+CLEANED_UP=0
+
+graceful_shutdown() {
+  if [[ "${CLEANED_UP}" -eq 1 ]]; then
+    return 0
+  fi
+  CLEANED_UP=1
+  if [[ -n "${MAIN_PID}" ]] && kill -0 "${MAIN_PID}" 2>/dev/null; then
+    echo "[rednote-node] forwarding SIGTERM to xhs-ops (pid=${MAIN_PID}) for lease drain & outbox flush" >&2
+    kill -TERM "${MAIN_PID}" 2>/dev/null || true
+    wait "${MAIN_PID}" 2>/dev/null || true
+  fi
+  if pgrep -f "user-data-dir=${PROFILES_ROOT}" >/dev/null 2>&1; then
+    pkill -TERM -f "user-data-dir=${PROFILES_ROOT}" 2>/dev/null || true
+    for _ in $(seq 1 25); do
+      pgrep -f "user-data-dir=${PROFILES_ROOT}" >/dev/null 2>&1 || break
+      sleep 0.1
+    done
+  fi
   /usr/local/bin/rednote-novnc stop >/dev/null 2>&1 || true
   kill "${FLUX_PID}" "${XVFB_PID}" 2>/dev/null || true
 }
-trap cleanup TERM INT EXIT
+
+on_term_signal() {
+  graceful_shutdown
+  exit 0
+}
+trap on_term_signal TERM INT
+trap graceful_shutdown EXIT
 
 # Pre-start OpenCLI daemon so extension bridge attaches immediately.
-xhs-ops opencli daemon restart >/tmp/opencli-daemon.log 2>&1 || true
+XHS_OPS_WARM_OPENCLI=0 xhs-ops opencli daemon restart >/tmp/opencli-daemon.log 2>&1 || true
 for _ in $(seq 1 30); do
-  http_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:19825/status || echo 000)"
+  http_code="$(curl -s -H 'X-OpenCLI: 1' -o /dev/null -w '%{http_code}' --max-time 2 127.0.0.1:19825/status || echo 000)"
   if [[ "${http_code}" =~ ^(200|401|403)$ ]]; then
     break
   fi
@@ -92,22 +118,29 @@ fi
 
 case "${MODE}" in
   daemon)
-    echo "[rednote-node] starting xhs-ops daemon (provider=${PROVIDER}, novnc=${should_start_novnc})" >&2
-    exec xhs-ops daemon --provider "${PROVIDER}" --open-profiles "$@"
+    echo "[rednote-node] starting xhs-ops daemon (provider=${PROVIDER}, geometry=${GEOMETRY}, novnc=${should_start_novnc})" >&2
+    xhs-ops daemon --provider "${PROVIDER}" --open-profiles "$@" &
+    MAIN_PID=$!
+    wait "${MAIN_PID}"
     ;;
   dry-run)
     echo "[rednote-node] running xhs-ops daemon --dry-run --once (provider=${PROVIDER})" >&2
-    exec xhs-ops daemon --provider "${PROVIDER}" --dry-run --once "$@"
+    xhs-ops daemon --provider "${PROVIDER}" --dry-run --once "$@" &
+    MAIN_PID=$!
+    wait "${MAIN_PID}"
     ;;
   shadow-reconcile)
     echo "[rednote-node] running xhs-ops daemon --shadow-reconcile (provider=${PROVIDER})" >&2
-    exec xhs-ops daemon --provider "${PROVIDER}" --shadow-reconcile "$@"
+    xhs-ops daemon --provider "${PROVIDER}" --shadow-reconcile "$@" &
+    MAIN_PID=$!
+    wait "${MAIN_PID}"
     ;;
   idle)
-    echo "[rednote-node] ready in idle mode (novnc=${should_start_novnc}, port=${NOVNC_LISTEN}; use rednote-novnc start|stop)" >&2
+    echo "[rednote-node] ready in idle mode (geometry=${GEOMETRY}, novnc=${should_start_novnc}, port=${NOVNC_LISTEN}; use rednote-novnc start|stop)" >&2
     while true; do
       sleep 3600 &
-      wait $! || break
+      MAIN_PID=$!
+      wait "${MAIN_PID}" || break
     done
     ;;
   *)

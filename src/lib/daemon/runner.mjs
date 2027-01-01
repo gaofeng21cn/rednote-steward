@@ -1,64 +1,20 @@
-import { createHash } from 'node:crypto';
-import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import PQueue from 'p-queue';
-import writeFileAtomic from 'write-file-atomic';
-import { runBoardSyncForAccount } from '../board_sync.mjs';
-import { runCollectionSyncForAccount } from '../collection_sync.mjs';
-import {
-  assertPackageCompliance,
-  auditTextCompliance,
-  fitBodyToXhsBudget,
-  preflightPackageCompliance,
-  sanitizeTextForProfile,
-} from '../compliance.mjs';
-import { listAccounts, stateRoot } from '../config.mjs';
+import { stateRoot } from '../config.mjs';
 import { Controller } from '../controller.mjs';
-import { verifyRemoteCoverMatchesLocal } from '../cover-evidence.mjs';
-import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError, withKernelFlock } from '../flock.mjs';
-import { runOpencli } from '../opencli.mjs';
-import { pub03AccountFgLockPath, pub03UrgentVideoFlagPath } from '../original_backfill.mjs';
+import { acquireKernelFlock } from '../flock.mjs';
+import { shutdownWarmOpencliPool } from '../opencli.mjs';
 import {
-  atomicWriteJsonFile,
   LocalQueueTaskProvider,
   MatrixHttpTaskProvider,
-  utcNowIso,
 } from '../outbox.mjs';
-import {
-  buildGovernancePreset,
-  evaluateDailyPublishQuota,
-  evaluateEditQuotaBlock,
-  evaluateGovernancePreflight,
-  evaluatePublishDiversityGuard,
-  evaluateTrafficAutoFreeze,
-  evaluateWarmupPublishBlock,
-  getStoredGovernancePolicy,
-  isActionHeldByCooldownPolicy,
-  listGovernancePresets,
-  resolveWarmupStagePolicy,
-} from '../governance.mjs';
-import { AccountSoftBlockStateMachine, buildQuarantineGuardDigest, cstDateString, summarizePublishError } from '../soft-block-cooldown.mjs';
-import {
-  CST_OFFSET_MS,
-  COVER_SSIM_MIN_THRESHOLD,
-  XHS_CDN_DOMAIN,
-  HTTPS_PROTO,
-  HTTP_PROTO,
-  DELETED_NOTE_SIGNAL_RE,
-  NOTE_EDIT_CAP_100024_RE,
-  INVALID_TOPIC_PUNCT_RE,
-  MEDIA_KIND_MISMATCH_RE,
-  HARD_TERMINAL_PLATFORM_CODES,
-  DEFAULT_BANNED_TOPICS,
-  PROFILE_DEFAULTS,
-} from './constants.mjs';
+import { AccountSoftBlockStateMachine } from '../soft-block-cooldown.mjs';
+import { HARD_TERMINAL_PLATFORM_CODES } from './constants.mjs';
 export { HARD_TERMINAL_PLATFORM_CODES };
 
-import { ensureOpencliBridgeHealthy } from './accounts.mjs';
 import { runLocalQueueCycle } from './local_cycle.mjs';
-import { optionsShouldWritePrimaryStatus, runPrimaryMatrixHttpCycle, runShadowReconcileCycle } from './matrix_cycle.mjs';
+import { runPrimaryMatrixHttpCycle, runShadowReconcileCycle } from './matrix_cycle.mjs';
 
 export async function runDaemon(options = {}) {
   const providerName = String(options.provider || 'local-queue').trim().toLowerCase();
@@ -119,13 +75,38 @@ export async function runDaemon(options = {}) {
   let cycle = 0;
   let lastResult = null;
   let stopping = false;
+  let wakeSleep = null;
+  let matrixProvider = null;
   const sessionState = {
     liveEditsVerified: {},
     publishesVerified: {},
+    browserRecycles: {},
+    execsAtLastBrowserRecycle: {},
+    lastBrowserRecycleAtMs: {},
     lastWriteAtMs: {},
     lastEditAtMs: {},
   };
-  const onSig = () => { stopping = true; };
+
+  const sleepInterruptible = (ms) => new Promise((resolve) => {
+    if (stopping) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      wakeSleep = null;
+      resolve();
+    }, ms);
+    wakeSleep = () => {
+      clearTimeout(timer);
+      wakeSleep = null;
+      resolve();
+    };
+  });
+
+  const onSig = () => {
+    stopping = true;
+    if (wakeSleep) wakeSleep();
+  };
   process.once('SIGTERM', onSig);
   process.once('SIGINT', onSig);
 
@@ -145,14 +126,14 @@ export async function runDaemon(options = {}) {
           lockDir,
           dryRun,
         });
-        if (once) return lastResult;
+        if (once || stopping) return lastResult;
         if (maxSeconds != null && (Date.now() - startedAtMs) >= maxSeconds * 1000) return lastResult;
-        await new Promise((r) => setTimeout(r, intervalSec * 1000));
+        await sleepInterruptible(intervalSec * 1000);
       }
       return lastResult;
     }
 
-    const matrixProvider = new MatrixHttpTaskProvider({
+    matrixProvider = new MatrixHttpTaskProvider({
       apiUrl: options['state-api-url'] || options.stateApiUrl || null,
       artifactGatewayUrl: options['artifact-gateway-url'] || options.artifactGatewayUrl || null,
       bearerToken: options['bearer-token'] || options.bearerToken || null,
@@ -188,20 +169,24 @@ export async function runDaemon(options = {}) {
           minWriteIntervalMs: once ? 0 : (options['min-interval-sec'] != null ? Number(options['min-interval-sec']) * 1000 : null),
           enablePostPublishHooks: !options['skip-post-hooks'],
           sessionState,
+          shouldStop: () => stopping,
         });
       }
-      if (once) return lastResult;
+      if (once || stopping) return lastResult;
       if (maxSeconds != null && (Date.now() - startedAtMs) >= maxSeconds * 1000) return lastResult;
-      await new Promise((r) => setTimeout(r, intervalSec * 1000));
+      await sleepInterruptible(intervalSec * 1000);
     }
     return lastResult;
   } finally {
     process.removeListener('SIGTERM', onSig);
     process.removeListener('SIGINT', onSig);
+    if (matrixProvider?.outbox && !dryRun) {
+      await matrixProvider.outbox.flushPending({ limit: 64, ignoreRetrySchedule: true }).catch(() => {});
+    }
+    await shutdownWarmOpencliPool().catch(() => {});
     await daemonLock.release();
     if (once && daemonLockName.includes(`once-${process.pid}`)) {
       await fsp.rm(path.join(lockDir, daemonLockName), { force: true }).catch(() => {});
     }
   }
 }
-
