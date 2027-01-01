@@ -4,6 +4,8 @@ ARG OPENCLI_EXT_URL="https://github.com/jackwener/OpenCLI/releases/download/v2.0
 ARG OPENCLI_EXT_SHA256="2b2eff46fe4a21a0b02516e743005066e6317b48f15455c1c7b07f69ad7af211"
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
     TZ=Asia/Shanghai
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
