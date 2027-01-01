@@ -25,6 +25,7 @@ import { canonicalize } from 'json-canonicalize';
 import PQueue from 'p-queue';
 import writeFileAtomic from 'write-file-atomic';
 import { verifyBundleComplianceAdmission } from './compliance.mjs';
+import { withKernelFlock } from './flock.mjs';
 import { openWalSqliteDb } from './sqlite-util.mjs';
 
 const BACKOFF_SCHEDULE_SEC = [5, 15, 60, 300];
@@ -822,7 +823,13 @@ export class TransactionalOutbox {
   }
 
   async flushPending(opts = {}) {
-    return this._flushQueue.add(() => this._flushPendingSerial(opts));
+    return this._flushQueue.add(() =>
+      withKernelFlock(
+        `${this.dbPath}.flush.lock`,
+        { nonBlocking: false, timeoutMs: 15_000, ownerTag: 'outbox-flush' },
+        () => this._flushPendingSerial(opts),
+      ),
+    );
   }
 
   async _flushPendingSerial({ limit = 32, ignoreRetrySchedule = false, nowMs = Date.now() } = {}) {
@@ -886,17 +893,17 @@ export class TransactionalOutbox {
       try {
         wdb.exec('BEGIN IMMEDIATE;');
         try {
-          // Monotonic terminal seal: never overwrite an already 'delivered' row (SM-R1)
+          // Monotonic terminal seal: never overwrite already 'delivered' or 'rejected_permanent' rows (SM-R1)
           wdb.prepare(`
             UPDATE outbox_acks
-            SET status = CASE WHEN status = 'delivered' THEN 'delivered' ELSE ? END,
+            SET status = CASE WHEN status IN ('delivered', 'rejected_permanent') THEN status ELSE ? END,
                 attempt_count = ?,
                 next_retry_at = ?,
                 last_http_status = ?,
                 last_error = ?,
                 delivered_at = CASE WHEN ? = 'delivered' AND delivered_at IS NULL THEN ? ELSE delivered_at END,
                 updated_at = ?
-            WHERE idempotency_key = ?
+            WHERE idempotency_key = ? AND status = 'pending'
           `).run(nextStatus, attempts, nextRetry, httpStatus, errMsg, nextStatus, updNow, updNow, idem);
           wdb.exec('COMMIT;');
         } catch (err) {

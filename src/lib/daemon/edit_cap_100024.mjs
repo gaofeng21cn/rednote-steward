@@ -210,7 +210,7 @@ export function evaluateEditCap100024Strategy({
       reason: 'routine_upgrade_preserve_engagement_watermark_waiver',
     };
   }
-  if (comments >= 1 && comments < 20 && likes < 200 && collects < 200) {
+  if (comments < 20 && likes < 200 && collects < 200) {
     return {
       tier: 3,
       action: 'archive_comments_and_republish',
