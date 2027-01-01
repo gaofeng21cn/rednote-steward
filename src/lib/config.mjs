@@ -6,7 +6,11 @@ import { openDatabase, transaction } from './db.mjs';
 import { registerAccountOwner, transferAccountOwner } from './owner.mjs';
 
 export function stateRoot() {
-  return path.resolve(process.env.XHS_OPS_HOME || path.join(os.homedir(), '.local', 'share', 'rednote-steward'));
+  return path.resolve(
+    process.env.XHS_OPS_HOME
+    || process.env.XHS_OPS_STATE_ROOT
+    || path.join(os.homedir(), '.local', 'share', 'rednote-steward'),
+  );
 }
 export function privateDirectory(dir) { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); return dir; }
 export function accountFile() { return path.join(stateRoot(), 'accounts.json'); }

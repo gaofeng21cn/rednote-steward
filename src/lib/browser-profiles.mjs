@@ -68,6 +68,27 @@ function defaultProcessProbe(profileDir) {
   }
 }
 
+export function cleanupStaleProfileLocks(profileDir) {
+  const removed = [];
+  for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    const target = path.join(profileDir, name);
+    try {
+      fs.lstatSync(target);
+      fs.rmSync(target, { force: true });
+      removed.push(name);
+    } catch {}
+  }
+  return removed;
+}
+
+export function resolveExtensionDir({ env = process.env, exists = fs.existsSync } = {}) {
+  const raw = String(env.XHS_OPS_CHROME_EXTENSION_DIR || '').trim();
+  if (!raw) return null;
+  const abs = path.resolve(raw);
+  if (exists(path.join(abs, 'manifest.json'))) return abs;
+  return null;
+}
+
 export function resolveLinuxChromeBinary({ env = process.env, exists = fs.existsSync } = {}) {
   const candidates = [
     env.XHS_OPS_CHROME_BIN,
@@ -99,8 +120,10 @@ export function buildChromeLaunchSpec({
     '--no-first-run',
     '--no-default-browser-check',
   ];
+  const extDir = platform === 'linux' ? resolveExtensionDir({ env, exists }) : null;
+  const effectiveExtInstalled = extInstalled || Boolean(extDir);
   const targetUrls = [];
-  if (!extInstalled && webstoreTarget) targetUrls.push(webstoreTarget);
+  if (!effectiveExtInstalled && webstoreTarget) targetUrls.push(webstoreTarget);
   if (creatorTabs && creatorTarget) targetUrls.push(creatorTarget);
 
   if (platform === 'darwin') {
@@ -110,7 +133,40 @@ export function buildChromeLaunchSpec({
     const chromeBin = resolveLinuxChromeBinary({ env, exists });
     const extraFlags = [];
     if (env.XHS_OPS_CHROME_NO_SANDBOX === '1') {
-      extraFlags.push('--no-sandbox', '--disable-dev-shm-usage');
+      extraFlags.push('--no-sandbox');
+      if (env.XHS_OPS_CHROME_USE_SHM !== '1') {
+        extraFlags.push('--disable-dev-shm-usage');
+      }
+    }
+    if (env.XHS_OPS_CHROME_PASSWORD_STORE !== 'none') {
+      const store = String(env.XHS_OPS_CHROME_PASSWORD_STORE || 'basic').trim() || 'basic';
+      extraFlags.push(`--password-store=${store}`);
+    }
+    if (extDir) {
+      extraFlags.push(`--load-extension=${extDir}`, `--disable-extensions-except=${extDir}`);
+    }
+    if (env.XHS_OPS_CHROME_CONTAINER_TUNING === '1') {
+      const diskCacheBytes = Number(env.XHS_OPS_CHROME_DISK_CACHE_BYTES) || 67_108_864;
+      const rendererLimit = Number(env.XHS_OPS_CHROME_RENDERER_LIMIT) || 4;
+      extraFlags.push(
+        '--disable-background-networking',
+        '--disable-component-update',
+        '--disable-sync',
+        '--disable-default-apps',
+        '--disable-translate',
+        '--metrics-recording-only',
+        '--mute-audio',
+        '--no-pings',
+        `--disk-cache-size=${diskCacheBytes}`,
+        `--renderer-process-limit=${rendererLimit}`,
+      );
+      if (env.XHS_OPS_CHROME_DISABLE_GPU !== '0') {
+        extraFlags.push('--disable-gpu');
+      }
+    }
+    const proxyServer = String(env.XHS_OPS_CHROME_PROXY || '').trim();
+    if (proxyServer) {
+      extraFlags.push(`--proxy-server=${proxyServer}`);
     }
     return { command: chromeBin, args: [...extraFlags, ...baseArgs, ...targetUrls], detached: true };
   }
@@ -150,19 +206,28 @@ export function ensureBrowserProfiles({
     }
     const profileDir = path.join(profilesRoot, slot);
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    const extDir = path.join(profileDir, 'External Extensions');
-    fs.mkdirSync(extDir, { recursive: true, mode: 0o700 });
-    const extJsonPath = path.join(extDir, `${OPENCLI_WEBSTORE_EXT_ID}.json`);
-    if (!fs.existsSync(extJsonPath)) {
-      fs.writeFileSync(extJsonPath, `${JSON.stringify({ external_update_url: extUpdateTarget }, null, 2)}\n`, { mode: 0o600 });
+    const extDir = platform === 'linux' ? resolveExtensionDir({ exists }) : null;
+    if (!extDir) {
+      const extMetaDir = path.join(profileDir, 'External Extensions');
+      fs.mkdirSync(extMetaDir, { recursive: true, mode: 0o700 });
+      const extJsonPath = path.join(extMetaDir, `${OPENCLI_WEBSTORE_EXT_ID}.json`);
+      if (!fs.existsSync(extJsonPath)) {
+        fs.writeFileSync(extJsonPath, `${JSON.stringify({ external_update_url: extUpdateTarget }, null, 2)}\n`, { mode: 0o600 });
+      }
     }
 
     const viewport = DEFAULT_SIDE_BY_SIDE_VIEWPORTS[idx % DEFAULT_SIDE_BY_SIDE_VIEWPORTS.length];
-    const extState = inspectProfileExtensionState(profileDir);
+    const extState = extDir
+      ? { installed: true, offlineDir: extDir, pendingExternalToggle: false, disableReasons: [] }
+      : inspectProfileExtensionState(profileDir);
     let running = Boolean(processProbe(profileDir));
     let launched = false;
+    let clearedLocks = [];
 
     if (open && !running) {
+      if (platform === 'linux') {
+        clearedLocks = cleanupStaleProfileLocks(profileDir);
+      }
       const spec = buildChromeLaunchSpec({
         platform,
         profileDir,
@@ -196,6 +261,7 @@ export function ensureBrowserProfiles({
       viewport,
       running,
       launched,
+      clearedLocks,
       extension: extState,
     });
   }

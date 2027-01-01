@@ -6,20 +6,46 @@ services:
     container_name: rednote-steward-node
     restart: unless-stopped
     shm_size: "2gb"
+    mem_limit: "${XHS_MEM_LIMIT:-4g}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "16m"
+        max-file: "3"
     ports:
       - "127.0.0.1:${NOVNC_PORT:-6080}:6080"
     environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      SCREEN_GEOMETRY: "${SCREEN_GEOMETRY:-1600x960x24}"
       NOVNC_PORT: "6080"
       NOVNC_PASSWORD: "${NOVNC_PASSWORD:-}"
       REDNOTE_NODE_MODE: "${REDNOTE_NODE_MODE:-idle}"
+      REDNOTE_PROVIDER: "${REDNOTE_PROVIDER:-matrix-http}"
+      REDNOTE_NOVNC_MODE: "${REDNOTE_NOVNC_MODE:-auto}"
       XHS_OPS_AUTO_LAUNCH_SLOTS: "${XHS_OPS_AUTO_LAUNCH_SLOTS:-}"
+      XHS_OPS_NO_CREATOR_TABS: "${XHS_OPS_NO_CREATOR_TABS:-0}"
+      XHS_OPS_HOME: /var/lib/rednote-steward
       XHS_OPS_STATE_ROOT: /var/lib/rednote-steward
+      XHS_OPS_OWNER_HOME: /var/lib/rednote-steward/owners
       XHS_OPS_CHROME_PROFILES_ROOT: /var/lib/rednote-steward/chrome-profiles
+      XHS_OPS_CHROME_EXTENSION_DIR: /opt/opencli-extension
       XHS_OPS_CHROME_NO_SANDBOX: "1"
+      XHS_OPS_CHROME_USE_SHM: "1"
+      XHS_OPS_CHROME_CONTAINER_TUNING: "1"
+      XHS_OPS_CHROME_DISABLE_GPU: "1"
+      XHS_OPS_CHROME_PASSWORD_STORE: "basic"
+      XHS_OPS_CHROME_PROXY: "${XHS_OPS_CHROME_PROXY:-}"
+      OPL_OUTBOX_DB: /var/lib/rednote-steward/state_outbox.sqlite
+      OPL_STATE_DIR: /var/lib/rednote-steward/autocast-state
+      OPL_PUB03_RUNTIME_ROOT: /var/lib/rednote-steward/runtime
+      OPL_PUBLISH_STAGE_ROOT: /tmp/opl-publish-stage
       OPL_STATE_API_URL: "${OPL_STATE_API_URL:-}"
+      OPL_ARTIFACT_GATEWAY_URL: "${OPL_ARTIFACT_GATEWAY_URL:-}"
       OPL_STATE_BEARER_TOKEN: "${OPL_STATE_BEARER_TOKEN:-}"
+    tmpfs:
+      - /tmp/opl-publish-stage:rw,size=2g
     volumes:
-      - rednote-steward-state:/var/lib/rednote-steward
+      - "${REDNOTE_STATE_DIR:-rednote-steward-state}:/var/lib/rednote-steward"
 
 volumes:
   rednote-steward-state:
