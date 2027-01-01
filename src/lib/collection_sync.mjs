@@ -31,8 +31,8 @@ const CHINESE_DOMAIN_FALLBACK_RULES = {
     ['checkup_onco_firstaid_aging', /体检|防癌|肿瘤标志物|贫血|血常规|药箱|急救|烧烫伤|狂犬|破伤风|中暑|食物中毒|登革热|老年|多重用药|麻醉|围术期/i],
   ],
   anthropologist: [
-    ['ai_tech_engineering', /AI|智能体|Agent|大模型|LLM|数据科学|编程|代码|工作流|算力/i],
-    ['mobility_aviation_systems', /航空|民航|飞机|航班|机场|航司|常旅客|明珠|高铁|铁路|新干线|航天|战机/i],
+    ['ai_tech_engineering', /\bAI\b|智能体|\bAgent\b|大模型|\bLLM\b|数据科学|编程|代码化|写代码|工作流|算力/i],
+    ['mobility_aviation_systems', /航空|民航|飞机|航班|机场|航司|领空|航路|常旅客|明珠|高铁|铁路|铁轨|轨距|新干线|航天|战机/i],
     ['mythology_civilization_history', /神话|山海经|希腊|奥林匹斯|埃及|两河|上古/i],
     ['archaeology_material_anthropology', /考古|物证|沉船|时间胶囊|文物|同位素|地层/i],
     ['language_writing_and_knowledge', /语言|文字|词源|古文字|历法|大学|图书馆/i],

@@ -747,3 +747,24 @@ test('v0.5.15 compliance rev1.5: psych Rx, dosing, persona, absolutes, empty ref
   const srtClean = sanitizeTextForProfile(srtRaw, { profile: 'medical-science', isSrt: true });
   assert.equal(auditTextCompliance(srtClean, { profile: 'medical-science', surface: 'subtitle/subtitles.srt' }).length, 0, srtClean);
 });
+
+test('anthropologist S48-S88 taxonomy coverage and AI word-boundary guard against airspace/rail/code collisions', async () => {
+  const { inferDomainFromChineseHint, loadTaxonomyForAccount } = await import('../src/lib/collection_sync.mjs');
+  const tax = await loadTaxonomyForAccount('traveling-anthropologist', 'anthropologist');
+  assert.equal(tax.domains.length, 9);
+
+  // S48-S88 declarative series map deterministically to their canonical domains
+  assert.equal(tax.inferDomainFromTopicOrSeries('', 'sub_saharan_african_myth_history_s01'), 'mythology_civilization_history');
+  assert.equal(tax.inferDomainFromTopicOrSeries('', 'cinema_acoustics_and_dream_machines_s01'), 'gastronomy_hospitality_culture');
+  assert.equal(tax.inferDomainFromTopicOrSeries('', 'aviation_strategy_and_airspace_anthropology_s01'), 'mobility_aviation_systems');
+  assert.equal(tax.inferDomainFromTopicOrSeries('', 'rail_transit_and_city_building_anthropology_s01'), 'mobility_aviation_systems');
+  assert.equal(tax.inferDomainFromTopicOrSeries('', 'polyglot_harbor_and_caravan_slang_storyteller_s02'), 'language_writing_and_knowledge');
+  assert.equal(tax.inferDomainFromTopicOrSeries('', 'rebellion_of_tools_and_agent_lineage_storyteller_s01'), 'ai_tech_engineering');
+  assert.equal(tax.inferDomainFromTopicOrSeries('', 'ancient_modern_expedition_survival_duet_s02'), 'cultural_and_medical_anthropology');
+
+  // Word-bounded AI fallback must not hijack airspace/rail substrings or airport IATA code series names
+  assert.equal(inferDomainFromChineseHint('anthropologist', '航班号奇偶与配对：方向惯例与例外边界', '航班代码与登机逻辑'), 'mobility_aviation_systems');
+  assert.equal(inferDomainFromChineseHint('anthropologist', '天空账本01：飞越领空为何要买路钱', 'airspace_and_rail_transit'), 'mobility_aviation_systems');
+  assert.equal(inferDomainFromChineseHint('anthropologist', '一人实验室多智能体协同与AI工程', ''), 'ai_tech_engineering');
+});
+
