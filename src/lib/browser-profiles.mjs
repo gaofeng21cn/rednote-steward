@@ -3,15 +3,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { addAccount, listAccounts, stateRoot } from './config.mjs';
-import { readAccount, rowOf, runOpencli } from './opencli.mjs';
+import { invalidateVerifiedIdentity, readAccount, rowOf, runOpencli } from './opencli.mjs';
 
 export const OPENCLI_WEBSTORE_EXT_ID = 'ildkmabpimmkaediidaifkhjpohdnifk';
+export const DEFAULT_SCREEN_GEOMETRY = '2280x960x24';
 
 export const DEFAULT_SIDE_BY_SIDE_VIEWPORTS = Object.freeze([
-  { x: 30, y: 55, width: 730, height: 860 },
-  { x: 775, y: 55, width: 730, height: 860 },
-  { x: 400, y: 70, width: 730, height: 860 },
-  { x: 80, y: 90, width: 730, height: 860 },
+  { x: 20, y: 45, width: 730, height: 870 },
+  { x: 775, y: 45, width: 730, height: 870 },
+  { x: 1530, y: 45, width: 730, height: 870 },
+  { x: 395, y: 60, width: 730, height: 870 },
 ]);
 
 export function defaultProfilesRoot() {
@@ -56,16 +57,53 @@ export function inspectProfileExtensionState(profileDir, extId = OPENCLI_WEBSTOR
   };
 }
 
-function defaultProcessProbe(profileDir) {
+export function listProfilePids(profileDir, { execFileSyncFn = execFileSync } = {}) {
   try {
-    const out = execFileSync('pgrep', ['-f', `user-data-dir=${profileDir}`], {
+    const out = execFileSyncFn('pgrep', ['-f', `user-data-dir=${profileDir}`], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    return out.length > 0;
+    if (!out) return [];
+    return out
+      .split(/\s+/)
+      .map(s => Number(s))
+      .filter(n => Number.isInteger(n) && n > 1 && n !== process.pid);
   } catch {
-    return false;
+    return [];
   }
+}
+
+function defaultProcessProbe(profileDir) {
+  return listProfilePids(profileDir).length > 0;
+}
+
+export function probeProfileResourceUsage(profileDir, {
+  pidsFn = listProfilePids,
+  execFileSyncFn = execFileSync,
+} = {}) {
+  const pids = pidsFn(profileDir);
+  if (!Array.isArray(pids) || pids.length === 0) {
+    return { running: false, pidCount: 0, rssKb: 0, rssMb: 0, pids: [] };
+  }
+  let rssKb = 0;
+  try {
+    const out = execFileSyncFn('ps', ['-o', 'rss=', '-p', pids.join(',')], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    for (const token of String(out || '').trim().split(/\s+/)) {
+      const val = Number(token);
+      if (Number.isFinite(val) && val > 0) rssKb += val;
+    }
+  } catch {}
+  const rssMb = Math.round((rssKb / 1024) * 10) / 10;
+  return {
+    running: true,
+    pidCount: pids.length,
+    rssKb,
+    rssMb,
+    pids,
+  };
 }
 
 export function cleanupStaleProfileLocks(profileDir) {
@@ -102,6 +140,17 @@ export function resolveLinuxChromeBinary({ env = process.env, exists = fs.exists
   return null;
 }
 
+export function resolveChromeGlMode(env = process.env) {
+  const explicit = String(env.XHS_OPS_CHROME_GL_MODE || '').trim().toLowerCase();
+  if (explicit) {
+    if (['disabled', 'off', 'none', '0'].includes(explicit)) return 'disabled';
+    if (['native', 'hardware', 'hw'].includes(explicit)) return 'native';
+    return 'swiftshader';
+  }
+  if (env.XHS_OPS_CHROME_DISABLE_GPU === '1') return 'disabled';
+  return 'swiftshader';
+}
+
 export function buildChromeLaunchSpec({
   platform = process.platform,
   profileDir,
@@ -127,11 +176,12 @@ export function buildChromeLaunchSpec({
   if (creatorTabs && creatorTarget) targetUrls.push(creatorTarget);
 
   if (platform === 'darwin') {
-    return { command: 'open', args: ['-na', 'Google Chrome', '--args', ...baseArgs, ...targetUrls], detached: false };
+    return { command: 'open', args: ['-na', 'Google Chrome', '--args', ...baseArgs, ...targetUrls], detached: false, env };
   }
   if (platform === 'linux') {
     const chromeBin = resolveLinuxChromeBinary({ env, exists });
     const extraFlags = [];
+    const childEnv = { ...env };
     if (env.XHS_OPS_CHROME_NO_SANDBOX === '1') {
       extraFlags.push('--no-sandbox');
       if (env.XHS_OPS_CHROME_USE_SHM !== '1') {
@@ -148,8 +198,19 @@ export function buildChromeLaunchSpec({
     if (env.XHS_OPS_CHROME_CONTAINER_TUNING === '1') {
       const diskCacheBytes = Number(env.XHS_OPS_CHROME_DISK_CACHE_BYTES) || 67_108_864;
       const rendererLimit = Number(env.XHS_OPS_CHROME_RENDERER_LIMIT) || 4;
+      const chromeLang = String(env.XHS_OPS_CHROME_LANG || 'zh-CN').trim() || 'zh-CN';
+      const acceptLang = String(
+        env.XHS_OPS_CHROME_ACCEPT_LANG || (chromeLang.toLowerCase().startsWith('zh') ? 'zh-CN,zh' : chromeLang),
+      ).trim();
+      if (!childEnv.LANGUAGE && chromeLang.toLowerCase().startsWith('zh')) {
+        childEnv.LANGUAGE = 'zh_CN:zh';
+      }
       extraFlags.push(
         '--disable-background-networking',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        '--disable-background-timer-throttling',
+        '--disable-ipc-flooding-protection',
         '--disable-component-update',
         '--disable-sync',
         '--disable-default-apps',
@@ -157,24 +218,61 @@ export function buildChromeLaunchSpec({
         '--metrics-recording-only',
         '--mute-audio',
         '--no-pings',
+        `--lang=${chromeLang}`,
+        `--accept-lang=${acceptLang}`,
+        '--force-color-profile=srgb',
         `--disk-cache-size=${diskCacheBytes}`,
         `--renderer-process-limit=${rendererLimit}`,
       );
-      if (env.XHS_OPS_CHROME_DISABLE_GPU !== '0') {
+      const glMode = resolveChromeGlMode(env);
+      if (glMode === 'disabled') {
         extraFlags.push('--disable-gpu');
+      } else if (glMode === 'swiftshader') {
+        extraFlags.push(
+          '--use-gl=angle',
+          '--use-angle=swiftshader',
+          '--enable-unsafe-swiftshader',
+          '--ignore-gpu-blocklist',
+        );
       }
     }
     const proxyServer = String(env.XHS_OPS_CHROME_PROXY || '').trim();
     if (proxyServer) {
       extraFlags.push(`--proxy-server=${proxyServer}`);
     }
-    return { command: chromeBin, args: [...extraFlags, ...baseArgs, ...targetUrls], detached: true };
+    return { command: chromeBin, args: [...extraFlags, ...baseArgs, ...targetUrls], detached: true, env: childEnv };
   }
-  return { command: null, args: [...baseArgs, ...targetUrls], detached: false };
+  return { command: null, args: [...baseArgs, ...targetUrls], detached: false, env };
+}
+
+function resolveSlotViewportIndex({
+  slot,
+  idx,
+  targetSlotsLength,
+  viewportOrder = null,
+  boundSlots = [],
+  env = process.env,
+}) {
+  if (Array.isArray(viewportOrder) && viewportOrder.length > 0) {
+    const explicitOrder = viewportOrder.map(s => String(s || '').trim()).filter(Boolean);
+    const explicitIdx = explicitOrder.indexOf(slot);
+    if (explicitIdx >= 0) return explicitIdx;
+  }
+  if (targetSlotsLength === 1) {
+    const autoSlots = String(env.XHS_OPS_AUTO_LAUNCH_SLOTS || '')
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    const fallbackOrder = [...new Set([...autoSlots, ...boundSlots])];
+    const foundIdx = fallbackOrder.indexOf(slot);
+    if (foundIdx >= 0) return foundIdx;
+  }
+  return idx;
 }
 
 export function ensureBrowserProfiles({
   slots = null,
+  viewportOrder = null,
   profilesRoot = defaultProfilesRoot(),
   open = false,
   creatorTabs = true,
@@ -182,11 +280,14 @@ export function ensureBrowserProfiles({
   processProbe = defaultProcessProbe,
   launcher = null,
   exists = fs.existsSync,
+  env = process.env,
 } = {}) {
   const boundSlots = listAccounts().map(a => a.alias);
-  const targetSlots = (Array.isArray(slots) && slots.length ? slots : boundSlots)
-    .map(s => String(s || '').trim())
-    .filter(Boolean);
+  const targetSlots = [...new Set(
+    (Array.isArray(slots) && slots.length ? slots : boundSlots)
+      .map(s => String(s || '').trim())
+      .filter(Boolean),
+  )];
   if (!targetSlots.length) {
     return { ok: true, profilesRoot, profiles: [], message: 'No account slots specified or bound yet' };
   }
@@ -200,13 +301,13 @@ export function ensureBrowserProfiles({
   const webstoreTarget = `${webstoreOrigin}/detail/${OPENCLI_WEBSTORE_EXT_ID}`;
 
   const profiles = [];
-  for (const [idx, slot] of [...new Set(targetSlots)].entries()) {
+  for (const [idx, slot] of targetSlots.entries()) {
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(slot)) {
       throw new Error(`Invalid browser profile slot "${slot}"`);
     }
     const profileDir = path.join(profilesRoot, slot);
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    const extDir = platform === 'linux' ? resolveExtensionDir({ exists }) : null;
+    const extDir = platform === 'linux' ? resolveExtensionDir({ env, exists }) : null;
     if (!extDir) {
       const extMetaDir = path.join(profileDir, 'External Extensions');
       fs.mkdirSync(extMetaDir, { recursive: true, mode: 0o700 });
@@ -216,7 +317,15 @@ export function ensureBrowserProfiles({
       }
     }
 
-    const viewport = DEFAULT_SIDE_BY_SIDE_VIEWPORTS[idx % DEFAULT_SIDE_BY_SIDE_VIEWPORTS.length];
+    const viewportIdx = resolveSlotViewportIndex({
+      slot,
+      idx,
+      targetSlotsLength: targetSlots.length,
+      viewportOrder,
+      boundSlots,
+      env,
+    });
+    const viewport = DEFAULT_SIDE_BY_SIDE_VIEWPORTS[viewportIdx % DEFAULT_SIDE_BY_SIDE_VIEWPORTS.length];
     const extState = extDir
       ? { installed: true, offlineDir: extDir, pendingExternalToggle: false, disableReasons: [] }
       : inspectProfileExtensionState(profileDir);
@@ -236,19 +345,20 @@ export function ensureBrowserProfiles({
         creatorTabs,
         webstoreTarget,
         creatorTarget,
+        env,
         exists,
       });
 
       if (typeof launcher === 'function') {
-        launcher(spec.command || 'chrome', spec.args, { slot, profileDir, viewport, platform });
+        launcher(spec.command || 'chrome', spec.args, { slot, profileDir, viewport, platform, env: spec.env });
         launched = true;
         running = true;
       } else if (platform === 'darwin') {
-        const res = spawnSync(spec.command, spec.args, { timeout: 15_000 });
+        const res = spawnSync(spec.command, spec.args, { timeout: 15_000, env: spec.env });
         launched = res.status === 0;
         running = launched || Boolean(processProbe(profileDir));
       } else if (platform === 'linux' && spec.command) {
-        const child = spawn(spec.command, spec.args, { detached: true, stdio: 'ignore' });
+        const child = spawn(spec.command, spec.args, { detached: true, stdio: 'ignore', env: spec.env });
         child.unref();
         launched = Boolean(child.pid);
         running = launched || Boolean(processProbe(profileDir));
@@ -271,6 +381,103 @@ export function ensureBrowserProfiles({
     profilesRoot,
     profiles,
     pendingExtensionToggles: profiles.filter(p => p.extension.pendingExternalToggle).map(p => p.slot),
+  };
+}
+
+export async function terminateBrowserProfileSlot(profileDir, {
+  pidsFn = listProfilePids,
+  killFn = (pid, sig) => process.kill(pid, sig),
+  graceTimeoutMs = 3000,
+  pollMs = 150,
+} = {}) {
+  const initialPids = pidsFn(profileDir);
+  for (const pid of initialPids) {
+    try { killFn(pid, 'SIGTERM'); } catch {}
+  }
+  const deadline = Date.now() + Math.max(0, graceTimeoutMs);
+  let remaining = pidsFn(profileDir);
+  while (remaining.length > 0 && Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, pollMs));
+    remaining = pidsFn(profileDir);
+  }
+  const forceKilled = [];
+  if (remaining.length > 0) {
+    for (const pid of remaining) {
+      try {
+        killFn(pid, 'SIGKILL');
+        forceKilled.push(pid);
+      } catch {}
+    }
+    await new Promise(r => setTimeout(r, Math.min(200, pollMs)));
+    remaining = pidsFn(profileDir);
+  }
+  const clearedLocks = cleanupStaleProfileLocks(profileDir);
+  return {
+    terminatedPids: initialPids,
+    forceKilledPids: forceKilled,
+    stillRunningPids: remaining,
+    clearedLocks,
+  };
+}
+
+export async function recycleBrowserProfileSlot({
+  slot,
+  viewportOrder = null,
+  profilesRoot = defaultProfilesRoot(),
+  creatorTabs = process.env.XHS_OPS_NO_CREATOR_TABS !== '1',
+  platform = process.platform,
+  pidsFn = listProfilePids,
+  killFn = (pid, sig) => process.kill(pid, sig),
+  usageProbeFn = probeProfileResourceUsage,
+  ensureFn = ensureBrowserProfiles,
+  autoBindSpecs = null,
+  autoBindFn = autoBindAccounts,
+  settleMs = 1200,
+  graceTimeoutMs = 3000,
+} = {}) {
+  const normalizedSlot = String(slot || '').trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(normalizedSlot)) {
+    throw new Error(`Invalid browser profile slot "${normalizedSlot}"`);
+  }
+  const profileDir = path.join(profilesRoot, normalizedSlot);
+  const beforeUsage = usageProbeFn(profileDir);
+  const existingAccount = listAccounts().find(a => a.alias === normalizedSlot);
+  if (existingAccount?.profile) {
+    await invalidateVerifiedIdentity(existingAccount.profile).catch(() => {});
+  }
+  const termination = await terminateBrowserProfileSlot(profileDir, {
+    pidsFn,
+    killFn,
+    graceTimeoutMs,
+  });
+  const ensureRes = ensureFn({
+    slots: [normalizedSlot],
+    viewportOrder,
+    profilesRoot,
+    open: true,
+    creatorTabs,
+    platform,
+  });
+  if (settleMs > 0) {
+    await new Promise(r => setTimeout(r, settleMs));
+  }
+  let rebindResult = null;
+  if (Array.isArray(autoBindSpecs) && autoBindSpecs.length > 0 && typeof autoBindFn === 'function') {
+    try {
+      rebindResult = await autoBindFn({ specs: autoBindSpecs, window: 'background' });
+    } catch {}
+  }
+  const afterUsage = usageProbeFn(profileDir);
+  return {
+    ok: Boolean(ensureRes?.ok),
+    slot: normalizedSlot,
+    profileDir,
+    beforeUsage,
+    afterUsage,
+    termination,
+    launched: Boolean(ensureRes?.profiles?.[0]?.launched),
+    viewport: ensureRes?.profiles?.[0]?.viewport || null,
+    rebindResult,
   };
 }
 
@@ -305,7 +512,6 @@ export async function autoBindAccounts({
     name: String(spec.name || spec.displayName || spec.alias || '').trim(),
   })).filter(s => s.alias);
 
-  // Also include already-configured accounts whose profile contextId may have rotated on reconnect
   for (const existing of current) {
     if (!normalizedSpecs.some(s => s.alias === existing.alias)) {
       normalizedSpecs.push({ alias: existing.alias, userId: existing.userId, name: existing.name || existing.alias });
@@ -360,7 +566,6 @@ export async function autoBindAccounts({
       continue;
     }
     if (prev && (prev.userId !== obsUid || prev.profile !== profile)) {
-      // Update profile contextId rotation for the exact same stable platform userId safely
       if (prev.userId === obsUid) {
         const accountsPath = path.join(stateRoot(), 'accounts.json');
         const all = listAccounts().map(a => (a.alias === prev.alias ? { ...a, profile, name: matchedSpec.name || a.name } : a));

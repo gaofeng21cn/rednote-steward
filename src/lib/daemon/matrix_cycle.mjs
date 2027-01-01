@@ -1,66 +1,38 @@
-import { ensureOpencliBridgeHealthy } from './accounts.mjs';
-import { createHash } from 'node:crypto';
-import * as fs from 'node:fs';
+import { ensureOpencliBridgeHealthy, countLedgerStats, readJsonSafe, resolveManagedAccountsMetadata } from './accounts.mjs';
 import * as fsp from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import PQueue from 'p-queue';
-import writeFileAtomic from 'write-file-atomic';
-import { runBoardSyncForAccount } from '../board_sync.mjs';
-import { runCollectionSyncForAccount } from '../collection_sync.mjs';
-import { runCreatorCardMetrics } from '../creator_card_metrics.mjs';
 import {
-  assertPackageCompliance,
-  auditTextCompliance,
-  fitBodyToXhsBudget,
-  preflightPackageCompliance,
-  sanitizeTextForProfile,
-} from '../compliance.mjs';
-import { listAccounts, stateRoot } from '../config.mjs';
-import { Controller } from '../controller.mjs';
-import { verifyRemoteCoverMatchesLocal } from '../cover-evidence.mjs';
-import { acquireCanonicalMultiFlock, acquireKernelFlock, FlockBusyError, withKernelFlock } from '../flock.mjs';
-import { runOpencli } from '../opencli.mjs';
-import { pub03AccountFgLockPath, pub03UrgentVideoFlagPath } from '../original_backfill.mjs';
+  defaultProfilesRoot,
+  probeProfileResourceUsage,
+  recycleBrowserProfileSlot,
+} from '../browser-profiles.mjs';
+import { runCreatorCardMetrics } from '../creator_card_metrics.mjs';
+import { listAccounts } from '../config.mjs';
+import { acquireCanonicalMultiFlock, FlockBusyError } from '../flock.mjs';
+import { getWarmOpencliPoolStats } from '../opencli.mjs';
+import { pub03AccountFgLockPath } from '../original_backfill.mjs';
 import {
   atomicWriteJsonFile,
-  LocalQueueTaskProvider,
-  MatrixHttpTaskProvider,
   utcNowIso,
 } from '../outbox.mjs';
 import {
-  buildGovernancePreset,
   evaluateDailyPublishQuota,
   evaluateEditQuotaBlock,
-  evaluateGovernancePreflight,
-  evaluatePublishDiversityGuard,
   evaluateTrafficAutoFreeze,
   evaluateWarmupPublishBlock,
-  getStoredGovernancePolicy,
   isActionHeldByCooldownPolicy,
-  listGovernancePresets,
   resolveWarmupStagePolicy,
 } from '../governance.mjs';
-import { AccountSoftBlockStateMachine, buildQuarantineGuardDigest, cstDateString, summarizePublishError } from '../soft-block-cooldown.mjs';
+import { cstDateString } from '../soft-block-cooldown.mjs';
 import {
   CST_OFFSET_MS,
-  COVER_SSIM_MIN_THRESHOLD,
-  XHS_CDN_DOMAIN,
-  HTTPS_PROTO,
-  HTTP_PROTO,
-  DELETED_NOTE_SIGNAL_RE,
-  NOTE_EDIT_CAP_100024_RE,
-  INVALID_TOPIC_PUNCT_RE,
-  MEDIA_KIND_MISMATCH_RE,
   HARD_TERMINAL_PLATFORM_CODES,
-  DEFAULT_BANNED_TOPICS,
-  PROFILE_DEFAULTS,
 } from './constants.mjs';
 export { HARD_TERMINAL_PLATFORM_CODES };
 
-import { countLedgerStats, readJsonSafe, resolveManagedAccountsMetadata } from './accounts.mjs';
 import { executeClaimedMatrixLease } from './lease_executor.mjs';
-import { healAccountQueueBeforeDispatch } from './local_cycle.mjs';
 
 function optionsShouldWritePrimaryStatus(accountFilter, actionKindsFilter) {
   return (!accountFilter || accountFilter.length === 0) && (!actionKindsFilter || actionKindsFilter.length === 0);
@@ -161,7 +133,6 @@ export async function runShadowReconcileCycle({
   return record;
 }
 
-
 export async function runPrimaryMatrixHttpCycle({
   matrixProvider,
   guardMachine,
@@ -183,6 +154,14 @@ export async function runPrimaryMatrixHttpCycle({
   enableMetricsAutoSync = null,
   metricsSyncIntervalMs = 6 * 3600 * 1000,
   runCreatorMetricsFn = runCreatorCardMetrics,
+  enableBrowserWatchdog = null,
+  browserMaxRssMb = null,
+  browserMaxExecsBeforeRecycle = null,
+  browserRecycleCooldownMs = 5 * 60 * 1000,
+  profilesRoot = null,
+  probeProfileUsageFn = probeProfileResourceUsage,
+  recycleProfileSlotFn = recycleBrowserProfileSlot,
+  shouldStop = () => false,
   sessionState = null,
   nowMs: explicitNowMs = null,
 }) {
@@ -199,12 +178,25 @@ export async function runPrimaryMatrixHttpCycle({
   activeSession.liveEditsVerified = activeSession.liveEditsVerified || {};
   activeSession.publishesVerified = activeSession.publishesVerified || {};
   activeSession.prefetchHits = activeSession.prefetchHits || {};
+  activeSession.browserRecycles = activeSession.browserRecycles || {};
+  activeSession.execsAtLastBrowserRecycle = activeSession.execsAtLastBrowserRecycle || {};
+  activeSession.lastBrowserRecycleAtMs = activeSession.lastBrowserRecycleAtMs || {};
   activeSession.lastWriteAtMs = activeSession.lastWriteAtMs || {};
   activeSession.lastEditAtMs = activeSession.lastEditAtMs || {};
   activeSession.lastMetricsSyncAtMs = activeSession.lastMetricsSyncAtMs || {};
 
+  const resolvedProfilesRoot = profilesRoot || defaultProfilesRoot();
+  const watchdogEnabled = enableBrowserWatchdog != null
+    ? Boolean(enableBrowserWatchdog)
+    : (!dryRun && !skipOpencliHealthCheck && openProfiles && process.env.XHS_OPS_CHROME_WATCHDOG !== '0');
+  const maxRssMb = Number(browserMaxRssMb ?? process.env.XHS_OPS_CHROME_MAX_RSS_MB ?? 950);
+  const maxExecsBeforeRecycle = Number(
+    browserMaxExecsBeforeRecycle ?? process.env.XHS_OPS_CHROME_MAX_EXECS_BEFORE_RECYCLE ?? 40,
+  );
+
   function triggerAccountPrefetch(aid, allowedKinds) {
-    if (dryRun || !matrixProvider?.peekPublishLeases || !matrixProvider?.artifacts?.prefetchLeaseBundle) return;
+    if (dryRun || (typeof shouldStop === 'function' && shouldStop())) return;
+    if (!matrixProvider?.peekPublishLeases || !matrixProvider?.artifacts?.prefetchLeaseBundle) return;
     if (!Array.isArray(allowedKinds) || !allowedKinds.length) return;
     matrixProvider.peekPublishLeases({ accountId: aid, actionKinds: allowedKinds, limit: 1 })
       .then((cands) => {
@@ -241,7 +233,7 @@ export async function runPrimaryMatrixHttpCycle({
 
   const activeAliases = [];
   const specs = [];
-  for (const [aid, adoc] of Object.entries(accountsCfg)) {
+  for (const [, adoc] of Object.entries(accountsCfg)) {
     if (!['deferred', 'paused', 'planning'].includes(adoc.status) && adoc.publish_station_id === 'PUB-03') {
       activeAliases.push(adoc.alias);
     }
@@ -254,7 +246,12 @@ export async function runPrimaryMatrixHttpCycle({
   if (!dryRun && !skipOpencliHealthCheck && activeAliases.length) {
     if (openProfiles) {
       try {
-        const bRes = controller.browserEnsure({ slots: activeAliases, open: true, creatorTabs: true });
+        const bRes = controller.browserEnsure({
+          slots: activeAliases,
+          viewportOrder: activeAliases,
+          open: true,
+          creatorTabs: process.env.XHS_OPS_NO_CREATOR_TABS !== '1',
+        });
         for (const p of (bRes?.profiles || [])) {
           if (p?.slot) chromeProfilesRunning[p.slot] = Boolean(p.running);
         }
@@ -373,6 +370,7 @@ export async function runPrimaryMatrixHttpCycle({
       live_edits_verified_in_session: Number(activeSession.liveEditsVerified[aid] || 0),
       publishes_verified_in_session: Number(activeSession.publishesVerified[aid] || 0),
       prefetch_hits_in_session: Number(activeSession.prefetchHits[aid] || 0),
+      browser_recycles_in_session: Number(activeSession.browserRecycles[aid] || 0),
     };
 
     if (
@@ -405,10 +403,60 @@ export async function runPrimaryMatrixHttpCycle({
 
   const executionResults = [];
 
+  async function maybeRecycleIdleSlot(aid, adoc) {
+    if (!watchdogEnabled || !adoc?.alias) return;
+    if (typeof shouldStop === 'function' && shouldStop()) return;
+    const slotProfileDir = path.join(resolvedProfilesRoot, adoc.alias);
+    const usage = probeProfileUsageFn(slotProfileDir);
+    if (usage && typeof usage === 'object') {
+      accountsStatus[aid].chrome_rss_mb = Number(usage.rssMb || 0);
+      accountsStatus[aid].chrome_pid_count = Number(usage.pidCount || 0);
+    }
+    const lastRecycleAt = Number(activeSession.lastBrowserRecycleAtMs[aid] || 0);
+    if (lastRecycleAt > 0 && (nowMs - lastRecycleAt) < browserRecycleCooldownMs) return;
+
+    const totalVerifiedExecs = Number(activeSession.publishesVerified[aid] || 0)
+      + Number(activeSession.liveEditsVerified[aid] || 0);
+    const execsSinceRecycle = totalVerifiedExecs - Number(activeSession.execsAtLastBrowserRecycle[aid] || 0);
+    const rssExceeded = Number.isFinite(maxRssMb) && maxRssMb > 0 && usage?.running && Number(usage.rssMb || 0) >= maxRssMb;
+    const execsExceeded = Number.isFinite(maxExecsBeforeRecycle)
+      && maxExecsBeforeRecycle > 0
+      && execsSinceRecycle >= maxExecsBeforeRecycle;
+
+    if (!rssExceeded && !execsExceeded) return;
+    const reason = rssExceeded
+      ? `rss_${usage.rssMb}mb_ge_${maxRssMb}mb`
+      : `execs_${execsSinceRecycle}_ge_${maxExecsBeforeRecycle}`;
+    try {
+      const recRes = await recycleProfileSlotFn({
+        slot: adoc.alias,
+        viewportOrder: activeAliases,
+        profilesRoot: resolvedProfilesRoot,
+        creatorTabs: process.env.XHS_OPS_NO_CREATOR_TABS !== '1',
+        autoBindSpecs: specs,
+      });
+      if (recRes?.ok) {
+        activeSession.browserRecycles[aid] = Number(activeSession.browserRecycles[aid] || 0) + 1;
+        activeSession.lastBrowserRecycleAtMs[aid] = nowMs;
+        activeSession.execsAtLastBrowserRecycle[aid] = totalVerifiedExecs;
+        accountsStatus[aid].browser_recycles_in_session = activeSession.browserRecycles[aid];
+        accountsStatus[aid].last_browser_recycle_reason = reason;
+        if (recRes.afterUsage) {
+          accountsStatus[aid].chrome_rss_mb = Number(recRes.afterUsage.rssMb || 0);
+          accountsStatus[aid].chrome_pid_count = Number(recRes.afterUsage.pidCount || 0);
+        }
+      }
+    } catch {}
+  }
+
   if (matrixProvider.client.configured && eligibleAccounts.length) {
-    // Dispatch concurrently across isolated account Chrome profiles under per-account OS flock()
     const accountDispatchQueue = new PQueue({ concurrency: Math.max(1, eligibleAccounts.length) });
     const perAccountOutcomes = await Promise.all(eligibleAccounts.map(({ aid, adoc, ledgerDoc, trafficFreeze, canPublishNew, canRepublishDeleted }) => accountDispatchQueue.add(async () => {
+      if (typeof shouldStop === 'function' && shouldStop()) {
+        accountsStatus[aid].dispatch_state = 'draining_sigterm';
+        return null;
+      }
+
       const pacingTargetMs = minWriteIntervalMs != null
         ? Number(minWriteIntervalMs)
         : (45_000 + Math.floor(Math.random() * 10_000));
@@ -424,20 +472,32 @@ export async function runPrimaryMatrixHttpCycle({
       });
       if (pacingTargetMs > 0 && lastWrite > 0 && (nowMs - lastWrite) < pacingTargetMs) {
         accountsStatus[aid].dispatch_state = 'anti_risk_pacing_45_55s';
-        // Overlap next episode bundle download from :18926 during the natural 45–55s anti-risk pacing window.
         triggerAccountPrefetch(aid, allowedKinds);
-        return null;
-      }
-
-      if (!allowedKinds.length) {
-        accountsStatus[aid].dispatch_state = adoc.cooldown_policy?.enabled
-          ? (trafficFreeze?.frozen ? trafficFreeze.reason : 'cooldown_policy_held_idle')
-          : ((canPublishNew || canRepublishDeleted) ? 'all_actions_circuit_open' : 'warmup_or_daily_cap_edits_only_idle');
         return null;
       }
 
       const localAcctLock = path.join(lockDir, `acct-${aid.replace(/[^A-Za-z0-9_.-]/g, '_')}.flock`);
       const lockPaths = useSharedPub03Locks ? [localAcctLock, pub03AccountFgLockPath(aid)] : [localAcctLock];
+
+      if (!allowedKinds.length) {
+        accountsStatus[aid].dispatch_state = adoc.cooldown_policy?.enabled
+          ? (trafficFreeze?.frozen ? trafficFreeze.reason : 'cooldown_policy_held_idle')
+          : ((canPublishNew || canRepublishDeleted) ? 'all_actions_circuit_open' : 'warmup_or_daily_cap_edits_only_idle');
+        if (watchdogEnabled) {
+          let idleLock = null;
+          try {
+            idleLock = await acquireCanonicalMultiFlock(lockPaths, {
+              timeoutMs: 100,
+              pollMs: 25,
+              ownerTag: `watchdog:${aid}`,
+            });
+            await maybeRecycleIdleSlot(aid, adoc);
+          } catch {} finally {
+            if (idleLock) await idleLock.release().catch(() => {});
+          }
+        }
+        return null;
+      }
 
       let multiLock = null;
       try {
@@ -455,6 +515,10 @@ export async function runPrimaryMatrixHttpCycle({
       }
 
       try {
+        if (typeof shouldStop === 'function' && shouldStop()) {
+          accountsStatus[aid].dispatch_state = 'draining_sigterm';
+          return null;
+        }
         const lease = await matrixProvider.claimNextPublishLease({
           accountId: aid,
           actionKinds: allowedKinds,
@@ -462,6 +526,7 @@ export async function runPrimaryMatrixHttpCycle({
         });
         if (!lease) {
           accountsStatus[aid].dispatch_state = 'queue_idle';
+          await maybeRecycleIdleSlot(aid, adoc);
           return null;
         }
         accountsStatus[aid].dispatch_state = `executing:${lease.action_kind}:${lease.episode_key}`;
@@ -508,6 +573,7 @@ export async function runPrimaryMatrixHttpCycle({
   const cstHour = new Date(nowMs + CST_OFFSET_MS).getUTCHours();
   if (
     shouldAutoSyncMetrics
+    && !(typeof shouldStop === 'function' && shouldStop())
     && matrixProvider.client.configured
     && executionResults.length === 0
     && cstHour >= 8
@@ -543,6 +609,8 @@ export async function runPrimaryMatrixHttpCycle({
   await fsp.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
   await atomicWriteJsonFile(countersFile, activeSession);
 
+  const warmPoolStats = getWarmOpencliPoolStats();
+
   await matrixProvider.client.sendNodeHeartbeat({
     role: 'publisher',
     capabilities: ['xhs_chrome', 'publisher', 'rednote_steward_daemon'],
@@ -551,6 +619,7 @@ export async function runPrimaryMatrixHttpCycle({
       publish_busy: executionResults.filter((r) => r.ok && !r.skipped).length,
       publish_profiles: Math.max(1, Object.keys(accountsStatus).length),
       chrome_profiles_running: chromeProfilesRunning,
+      warm_opencli_hits: warmPoolStats.warmHits,
       accounts_runtime: accountsStatus,
     },
     status: 'online',
@@ -568,6 +637,7 @@ export async function runPrimaryMatrixHttpCycle({
     outbox_pending: outboxPending,
     quarantined_episodes: guardMachine.countQuarantinedEpisodes(),
     chrome_profiles_running: chromeProfilesRunning,
+    warm_opencli_pool: warmPoolStats,
     executed_count: executionResults.length,
     executions: executionResults,
     accounts: accountsStatus,
@@ -581,5 +651,3 @@ export async function runPrimaryMatrixHttpCycle({
   }
   return statusPayload;
 }
-
-

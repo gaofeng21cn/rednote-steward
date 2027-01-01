@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -8,6 +10,86 @@ let sendCommandPromise;
 function daemonSendCommand() {
   sendCommandPromise ??= import(daemonClientUrl).then(module => module.sendCommand);
   return sendCommandPromise;
+}
+
+export function resolveFailureSnapshotsDir(env = process.env) {
+  if (env.XHS_OPS_FAILURE_SCREENSHOT === '0') return null;
+  const explicit = String(env.XHS_OPS_FAILURE_SNAPSHOT_DIR || '').trim();
+  if (explicit) return path.resolve(explicit);
+  const runtimeRoot = String(env.OPL_PUB03_RUNTIME_ROOT || '').trim();
+  if (runtimeRoot) return path.resolve(runtimeRoot, 'failures');
+  const stewardRoot = String(env.XHS_OPS_HOME || env.XHS_OPS_STATE_ROOT || '').trim();
+  if (stewardRoot) return path.resolve(stewardRoot, 'runtime', 'failures');
+  return null;
+}
+
+async function pruneFailureSnapshots(failuresDir, maxSnapshots = 40) {
+  const cap = Math.max(4, Number(maxSnapshots) || 40);
+  const entries = await fsp.readdir(failuresDir, { withFileTypes: true }).catch(() => []);
+  const jpgs = entries
+    .filter(e => e.isFile() && e.name.startsWith('failure-') && e.name.endsWith('.jpg'))
+    .map(e => e.name)
+    .sort();
+  if (jpgs.length <= cap) return;
+  const excess = jpgs.slice(0, jpgs.length - cap);
+  for (const jpgName of excess) {
+    const stem = jpgName.slice(0, -4);
+    await fsp.rm(path.join(failuresDir, jpgName), { force: true }).catch(() => {});
+    await fsp.rm(path.join(failuresDir, `${stem}.json`), { force: true }).catch(() => {});
+  }
+}
+
+export async function captureOwnedTabFailureSnapshot(page, error, {
+  env = process.env,
+  report = console.error,
+  maxSnapshots = 40,
+} = {}) {
+  const failuresDir = resolveFailureSnapshotsDir(env);
+  if (!failuresDir) return null;
+  if (typeof page?.screenshot !== 'function') return null;
+  if (!page._page) return null;
+
+  await fsp.mkdir(failuresDir, { recursive: true, mode: 0o700 });
+  const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const safeCtx = String(page.contextId || page.session || 'tab')
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .slice(-32);
+  const nonce = Math.random().toString(36).slice(2, 7);
+  const stem = `failure-${ts}-${safeCtx}-${nonce}`;
+  const jpgPath = path.join(failuresDir, `${stem}.jpg`);
+  const metaPath = path.join(failuresDir, `${stem}.json`);
+
+  const base64 = await page.screenshot({
+    path: jpgPath,
+    format: 'jpeg',
+    quality: 72,
+    fullPage: false,
+  });
+  if (!fs.existsSync(jpgPath) && typeof base64 === 'string' && base64.length > 0) {
+    await fsp.writeFile(jpgPath, Buffer.from(base64, 'base64'), { mode: 0o600 });
+  }
+  let currentUrl = null;
+  if (typeof page.getCurrentUrl === 'function') {
+    currentUrl = await Promise.resolve(page.getCurrentUrl()).catch(() => null);
+  } else if (typeof page._lastUrl === 'string') {
+    currentUrl = page._lastUrl;
+  }
+  const meta = {
+    schema: 'rednote.steward.failure_snapshot.v1',
+    capturedAt: new Date().toISOString(),
+    session: page.session || null,
+    contextId: page.contextId || null,
+    pageTarget: page._page || null,
+    url: currentUrl,
+    errorMessage: error instanceof Error ? error.message : String(error ?? 'unknown'),
+    imagePath: jpgPath,
+  };
+  await fsp.writeFile(metaPath, `${JSON.stringify(meta, null, 2)}\n`, { mode: 0o600 });
+  await pruneFailureSnapshots(failuresDir, maxSnapshots).catch(() => {});
+  try {
+    report(`[failure-snapshot] archived ${jpgPath}`);
+  } catch {}
+  return { jpgPath, metaPath, meta };
 }
 
 /**
@@ -31,9 +113,6 @@ export async function closeOwnedTab(page, { sendCommand, clearDocument } = {}) {
     ...(page.windowMode ? { windowMode: page.windowMode } : {}),
   };
   let preparedForClose = false;
-  // Page records its target after navigation. An argument failure before that
-  // point must not create a new tab just to clear its document. The pinned
-  // Bridge rejects tab selection for borrowed leases before any mutation.
   if (typeof page._page === 'string' && page._page && typeof (clearDocument ?? page.evaluate) === 'function') {
     try {
       const tabs = await send('tabs', { ...scope, op: 'list' });
@@ -41,8 +120,6 @@ export async function closeOwnedTab(page, { sendCommand, clearDocument } = {}) {
         return { skipped: 'page-identity-mismatch', preparedForClose: false };
       }
       await send('tabs', { ...scope, op: 'select', page: page._page });
-      // document.open/close replaces the current document without navigation,
-      // which removes unsaved-editor event listeners before the tab is closed.
       await (clearDocument ?? (source => page.evaluate(source)))(`(() => {
         window.onbeforeunload = null;
         document.open();
@@ -89,7 +166,8 @@ export function configureOwnedTabRetention(argv, command, env = process.env) {
 /**
  * Close a one-shot adapter's owned tab on success or failure. Prepared
  * composers and explicitly retained/persistent sessions remain available.
- * Cleanup and its diagnostics never change the business result.
+ * On failure, captures a compact CDP JPEG snapshot before tab disposal when
+ * runtime failure snapshot archival is enabled.
  */
 export function withOwnedTabCleanup(fn, { close = closeOwnedTab, report = console.error, env = process.env } = {}) {
   return async (...args) => {
@@ -99,6 +177,13 @@ export function withOwnedTabCleanup(fn, { close = closeOwnedTab, report = consol
       page?.siteSession === 'persistent' || env.REDNOTE_STEWARD_KEEP_TAB === '1';
     try {
       return await fn(...args);
+    } catch (operationError) {
+      try {
+        await captureOwnedTabFailureSnapshot(page, operationError, { env, report });
+      } catch {
+        // Snapshot archival must never mask or alter the business error.
+      }
+      throw operationError;
     } finally {
       if (!keep) {
         try {

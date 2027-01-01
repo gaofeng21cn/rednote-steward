@@ -277,8 +277,8 @@ test('Pillar 4: browser-profiles ensure, account auto-bind, and multi-account ru
   });
   assert.equal(provisioned.ok, true);
   assert.equal(provisioned.profiles.length, 2);
-  assert.deepEqual(provisioned.profiles[0].viewport, { x: 30, y: 55, width: 730, height: 860 });
-  assert.deepEqual(provisioned.profiles[1].viewport, { x: 775, y: 55, width: 730, height: 860 });
+  assert.deepEqual(provisioned.profiles[0].viewport, { x: 20, y: 45, width: 730, height: 870 });
+  assert.deepEqual(provisioned.profiles[1].viewport, { x: 775, y: 45, width: 730, height: 870 });
   assert.equal(launchedCalls.length, 2);
 
   // Simulate Chrome Secure Preferences with 8192 pending external toggle
