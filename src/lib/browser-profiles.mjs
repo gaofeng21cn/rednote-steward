@@ -80,11 +80,41 @@ function defaultProcessProbe(profileDir) {
 export function probeProfileResourceUsage(profileDir, {
   pidsFn = listProfilePids,
   execFileSyncFn = execFileSync,
+  readFileSyncFn = fs.readFileSync,
 } = {}) {
   const pids = pidsFn(profileDir);
   if (!Array.isArray(pids) || pids.length === 0) {
-    return { running: false, pidCount: 0, rssKb: 0, rssMb: 0, pids: [] };
+    return { running: false, pidCount: 0, rssKb: 0, rssMb: 0, metric: 'none', pids: [] };
   }
+  let pssKb = 0;
+  let pssHits = 0;
+  for (const pid of pids) {
+    try {
+      const rollup = String(readFileSyncFn(`/proc/${pid}/smaps_rollup`, 'utf8') || '');
+      for (const line of rollup.split('\n')) {
+        if (line.startsWith('Pss:')) {
+          const val = Number(line.trim().split(/\s+/)[1]);
+          if (Number.isFinite(val) && val >= 0) {
+            pssKb += val;
+            pssHits += 1;
+          }
+          break;
+        }
+      }
+    } catch {}
+  }
+  if (pssHits > 0) {
+    const rssMb = Math.round((pssKb / 1024) * 10) / 10;
+    return {
+      running: true,
+      pidCount: pids.length,
+      rssKb: pssKb,
+      rssMb,
+      metric: 'pss',
+      pids,
+    };
+  }
+
   let rssKb = 0;
   try {
     const out = execFileSyncFn('ps', ['-o', 'rss=', '-p', pids.join(',')], {
@@ -102,6 +132,7 @@ export function probeProfileResourceUsage(profileDir, {
     pidCount: pids.length,
     rssKb,
     rssMb,
+    metric: 'rss',
     pids,
   };
 }

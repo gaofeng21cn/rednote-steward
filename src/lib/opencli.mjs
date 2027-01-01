@@ -99,6 +99,7 @@ function ensureWarmWorker(slotKey) {
   }
 
   const child = fork(workerScript, [], {
+    execArgv: [],
     env: { ...process.env },
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
   });

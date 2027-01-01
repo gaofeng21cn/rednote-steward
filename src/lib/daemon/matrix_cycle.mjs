@@ -231,16 +231,24 @@ export async function runPrimaryMatrixHttpCycle({
     hubSnapshot: hubSnap,
   });
 
-  const activeAliases = [];
+  const autoSlotOrder = String(process.env.XHS_OPS_AUTO_LAUNCH_SLOTS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const rawActiveAliases = [];
   const specs = [];
   for (const [, adoc] of Object.entries(accountsCfg)) {
     if (!['deferred', 'paused', 'planning'].includes(adoc.status) && adoc.publish_station_id === 'PUB-03') {
-      activeAliases.push(adoc.alias);
+      rawActiveAliases.push(adoc.alias);
     }
     if (adoc.userId) {
       specs.push({ alias: adoc.alias, userId: adoc.userId, name: adoc.display_name });
     }
   }
+  const activeAliases = [
+    ...autoSlotOrder.filter((s) => rawActiveAliases.includes(s)),
+    ...rawActiveAliases.filter((s) => !autoSlotOrder.includes(s)),
+  ];
 
   const chromeProfilesRunning = {};
   if (!dryRun && !skipOpencliHealthCheck && activeAliases.length) {

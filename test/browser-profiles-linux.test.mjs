@@ -199,12 +199,23 @@ test('ensureBrowserProfiles preserves canonical slot column order during single-
   }
 });
 
-test('probeProfileResourceUsage aggregates multi-process RSS in MiB', () => {
+test('probeProfileResourceUsage prefers Linux smaps_rollup Pss and falls back to ps rss', () => {
+  const pssUsage = probeProfileResourceUsage('/tmp/fake-prof-linux', {
+    pidsFn: () => [101, 102],
+    readFileSyncFn: p => (p.includes('/101/') ? 'Rss: 600000 kB\nPss: 153600 kB\n' : 'Rss: 600000 kB\nPss: 153600 kB\n'),
+    execFileSyncFn: () => { throw new Error('must not spawn ps when /proc smaps_rollup succeeds'); },
+  });
+  assert.equal(pssUsage.running, true);
+  assert.equal(pssUsage.metric, 'pss');
+  assert.equal(pssUsage.rssMb, 300);
+
   const usage = probeProfileResourceUsage('/tmp/fake-prof', {
     pidsFn: () => [101, 102, 103],
+    readFileSyncFn: () => { throw new Error('ENOENT'); },
     execFileSyncFn: () => ' 204800\n 307200\n 512000\n',
   });
   assert.equal(usage.running, true);
+  assert.equal(usage.metric, 'rss');
   assert.equal(usage.pidCount, 3);
   assert.equal(usage.rssKb, 1024000);
   assert.equal(usage.rssMb, 1000);
