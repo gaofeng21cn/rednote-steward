@@ -1,5 +1,6 @@
+import * as os from 'node:os';
 import * as path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { copyFile, readFile, rm } from 'node:fs/promises';
 import { CommandExecutionError } from '@jackwener/opencli/errors';
 import { compareCoverImages } from '../../../src/lib/cover-evidence.mjs';
 import { waitFor } from './editor-helpers.mjs';
@@ -163,10 +164,14 @@ export async function attachFilesViaDataTransfer(page, files, selector) {
         for (const f of stagedFiles) transfer.items.add(f);
         delete window.__stewardUploadFiles;
         delete window.__stewardUploadParts;
-        Object.defineProperty(input, 'files', {
-          configurable: true,
-          value: transfer.files,
-        });
+        try {
+          input.files = transfer.files;
+        } catch {
+          Object.defineProperty(input, 'files', {
+            configurable: true,
+            value: transfer.files,
+          });
+        }
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
         return { ok: true, count: input.files?.length ?? 0 };
@@ -293,7 +298,22 @@ export async function applyCover(page, cover, {
   fetchPreview = null,
   compare = compareCoverImages,
 } = {}) {
-  const filename = path.basename(cover);
+  let effectiveCover = cover;
+  let tempAsciiCover = null;
+  if (typeof cover === 'string' && /[^\x00-\x7F]/.test(cover)) {
+    const ext = path.extname(cover).toLowerCase() || '.jpg';
+    const candidate = path.join(os.tmpdir(), `xhs-cover-${process.pid}-${Date.now()}${ext}`);
+    try {
+      await copyFile(cover, candidate);
+      tempAsciiCover = candidate;
+      effectiveCover = candidate;
+    } catch {
+      tempAsciiCover = null;
+      effectiveCover = cover;
+    }
+  }
+  const filename = path.basename(effectiveCover);
+  try {
   await ensureLockFreePage(page);
   const before = await page.evaluate(previewSourceScript);
   const previewSelector = await page.evaluate(`() => {
@@ -490,13 +510,41 @@ export async function applyCover(page, cover, {
     return Array.from(dialog?.querySelectorAll('img') || []).map(img => img.currentSrc || img.src || '');
   }`);
   console.error('Cover stage: file input ready');
-  await attachFiles(page, [cover], selector, { direct: process.env.XHS_HANDOFF_DIRECT_COVER === '1' });
+  await attachFiles(page, [effectiveCover], selector, { direct: process.env.XHS_HANDOFF_DIRECT_COVER === '1' });
   console.error('Cover stage: file attachment acknowledged');
   await ensureLockFreePage(page);
 
+  const previewWaitStartedAt = Date.now();
+  let dataTransferFallbackTried = false;
   try {
-    await waitFor(page, async () => Boolean(await page.evaluate(selectionStateScript(filename, previousSources))),
-      previewTimeoutMs, 500, 'custom cover preview');
+    await waitFor(page, async () => {
+      if (await page.evaluate(selectionStateScript(filename, previousSources))) return true;
+      if (!dataTransferFallbackTried && typeof page.cdp === 'function' && Date.now() - previewWaitStartedAt >= 6_000) {
+        const dialogIdle = await page.evaluate(`(() => {
+          ${IS_VIS_HELPER}
+          const dialog = document.querySelector(${JSON.stringify(ACTIVE_DIALOG_SELECTOR)});
+          if (!isVis(dialog)) return false;
+          const input = document.querySelector(${JSON.stringify(INPUT_SELECTOR)});
+          if (input && (input.files?.length || 0) > 0) return false;
+          if (Array.from(dialog.querySelectorAll('[class*="loading"], [class*="uploading"], .d-spin')).some(isVis)) return false;
+          const hasBlob = Array.from(dialog.querySelectorAll('img')).some(img => {
+            const s = img.currentSrc || img.src || '';
+            return s.startsWith('blob:') && img.naturalWidth > 0;
+          });
+          if (hasBlob) return false;
+          const dialogButtons = Array.from(dialog.querySelectorAll('button, [role="button"]'));
+          if (dialogButtons.some(el => isVis(el) && el.getAttribute?.('aria-label') === '清除已上传封面')) return false;
+          return Boolean(input && dialog.contains(input));
+        })()`);
+        if (dialogIdle) {
+          dataTransferFallbackTried = true;
+          console.error('Cover stage: native file input remained idle after 6s; retrying via DataTransfer');
+          await attachFilesViaDataTransfer(page, [effectiveCover], selector);
+          await ensureLockFreePage(page);
+        }
+      }
+      return Boolean(await page.evaluate(selectionStateScript(filename, previousSources)));
+    }, previewTimeoutMs, 500, 'custom cover preview');
   } catch (error) {
     const prevDiag = await page.evaluate(`(() => {
       ${IS_VIS_HELPER}
@@ -649,4 +697,9 @@ export async function applyCover(page, cover, {
     bytesCompared,
     ...(previewComparison ? { previewComparison } : {}),
   };
+  } finally {
+    if (tempAsciiCover) {
+      await rm(tempAsciiCover, { force: true }).catch(() => {});
+    }
+  }
 }
