@@ -244,6 +244,8 @@ export async function runBoardSyncForAccount(controller, accountInput, options =
       for (const sk of (assignRes?.skipped || [])) {
         if (sk?.noteId) stateDoc.assigned_notes[String(sk.noteId).toLowerCase()] = 'unavailable_on_platform';
       }
+      stateDoc.updated_at = new Date().toISOString();
+      await atomicWriteJsonFile(statePath, stateDoc);
       if (assignRes?.rateLimited) {
         rateLimited = assignRes.rateLimited;
         break;

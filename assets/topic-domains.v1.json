@@ -1,6 +1,6 @@
 {
   "schema": "opl.topic_domains.v1",
-  "updated_at": "2026-12-29",
+  "updated_at": "2027-01-01",
   "domains": [
     {
       "domain_id": "mythology_civilization_history",
@@ -27,7 +27,13 @@
         "sacred_plants_and_food_myths",
         "sacred_geography_and_underworld",
         "demonized_gods_and_defeated_pantheons",
-        "ocean_monsters_and_extreme_currents"
+        "ocean_monsters_and_extreme_currents",
+        "sub_saharan_african_myth_history",
+        "trans_eurasian_traveling_gods",
+        "sacred_beasts_zoological_forensics",
+        "festival_taboos_and_ritual_masks",
+        "phantom_lands_and_cartographic_myths",
+        "modern_pseudomyths_and_urban_legends"
       ],
       "keywords": [
         "mythology",
@@ -65,7 +71,9 @@
         "archaeological_forensics_fakes",
         "bargaining_with_death_eternity",
         "anthro_material_technology_anthropology",
-        "ta_forensic_body_fieldwork_duet"
+        "ta_forensic_body_fieldwork_duet",
+        "east_west_civilization_duel_storyteller",
+        "microscopic_archaeology_forensics"
       ],
       "keywords": [
         "archaeology",
@@ -104,7 +112,14 @@
         "national_ethos_and_institution_anthropology",
         "disaster_and_resilience_anthropology",
         "anthro_medicine_artifacts_anthropology",
-        "anthro_urban_public_health_anthropology"
+        "anthro_urban_public_health_anthropology",
+        "aristocratic_absurdities_standup",
+        "travel_and_workplace_awkward_history_standup",
+        "urban_lifelines_and_extreme_resilience",
+        "office_cubicle_absurdities_standup",
+        "cartography_time_and_hidden_diagrams",
+        "customs_duty_free_and_border_ledgers_storyteller",
+        "ancient_modern_expedition_survival_duet"
       ],
       "keywords": [
         "medical_and_body_anthropology",
@@ -138,7 +153,10 @@
         "knowledge_and_university_anthropology",
         "anthro_scripts_calendars_civilization",
         "archaeoacoustics_and_sacred_sound",
-        "epic_battlefield_forensics"
+        "epic_battlefield_forensics",
+        "polyglot_bazaar_storyteller",
+        "polyglot_borderlands_and_wanderers",
+        "polyglot_harbor_and_caravan_slang_storyteller"
       ],
       "keywords": [
         "linguistic_anthropology",
@@ -168,7 +186,13 @@
         "time_ledger_and_money_anthropology",
         "games_chance_and_risk_anthropology",
         "anthro_food_artifacts_anthropology",
-        "anthro_maritime_trade_anthropology"
+        "anthro_maritime_trade_anthropology",
+        "guild_espionage_chronicles_storyteller",
+        "travelers_fraud_and_heist_chronicles",
+        "trust_ledgers_and_institutional_codes",
+        "financial_bubbles_and_ledger_mysteries_storyteller",
+        "middle_class_status_tax_standup",
+        "probability_auctions_and_actuarial_tales_storyteller"
       ],
       "keywords": [
         "table_and_routes",
@@ -201,7 +225,9 @@
         "anthro_urban_history_narratives",
         "anthro_japan_onsen_cities_transit",
         "anthro_japan_rail_parks_onsen",
-        "anthro_greece_mediterranean_field"
+        "anthro_greece_mediterranean_field",
+        "fieldwork_flaneur_eurasian_cities",
+        "fieldwork_flaneur_eurasian_port_cities"
       ],
       "keywords": [
         "urban_history",
@@ -234,7 +260,13 @@
         "anthro_aviation_aerospace_warbirds",
         "anthro_airline_hubs_ffp_strategy",
         "anthro_high_speed_rail_systems",
-        "anthro_ww2_warbirds_engineering"
+        "anthro_ww2_warbirds_engineering",
+        "rail_transit_and_city_building_anthropology",
+        "aviation_strategy_and_airspace_anthropology",
+        "black_box_engineering_forensics_storyteller",
+        "polyglot_terminal_and_station_chronicles",
+        "airline_pricing_and_gate_games_standup",
+        "everyday_precision_hidden_engineering"
       ],
       "keywords": [
         "aviation",
@@ -264,7 +296,12 @@
         "anthro_hotel_brands_etiquette",
         "anthro_cinema_acoustics_tabletop",
         "anthro_gba_typhoon_urban_resilience",
-        "anthro_platform_milestones_specials"
+        "anthro_platform_milestones_specials",
+        "cinema_acoustics_and_dream_machines",
+        "dining_rituals_and_hospitality_space",
+        "polyglot_menu_and_kitchen_chronicles",
+        "hotel_lobby_spatial_psychology_flaneur",
+        "culinary_status_tax_and_table_myths_standup"
       ],
       "keywords": [
         "dining_ingredients",
@@ -290,7 +327,8 @@
       "title_en": "AI Engineering, Agents & Productivity",
       "topics": [
         "anthro_ai_coding_personal_tools",
-        "anthro_devices_workflow_notes"
+        "anthro_devices_workflow_notes",
+        "rebellion_of_tools_and_agent_lineage_storyteller"
       ],
       "keywords": [
         "ai_coding",
