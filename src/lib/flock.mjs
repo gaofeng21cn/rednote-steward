@@ -17,16 +17,35 @@ export class FlockBusyError extends Error {
   }
 }
 
+async function canonicalizeLockPath(lockPath) {
+  const resolved = path.resolve(lockPath);
+  try {
+    return await fs.realpath(resolved);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      return resolved;
+    }
+  }
+  const parent = path.dirname(resolved);
+  const base = path.basename(resolved);
+  if (parent === resolved) {
+    return resolved;
+  }
+  const canonParent = await canonicalizeLockPath(parent);
+  return path.join(canonParent, base);
+}
+
 export async function acquireKernelFlock(lockPath, {
   nonBlocking = true,
   timeoutMs = 15_000,
   ownerTag = '',
   staleMs = 60_000,
 } = {}) {
-  const resolved = path.resolve(lockPath);
+  const resolved = await canonicalizeLockPath(lockPath);
   await fs.mkdir(path.dirname(resolved), { recursive: true, mode: 0o700 });
   const fh = await fs.open(resolved, 'a', 0o600);
   await fh.close();
+  const canonicalTarget = await fs.realpath(resolved).catch(() => resolved);
 
   const maxWait = Math.max(200, Number(timeoutMs) || 15_000);
   const retries = nonBlocking
@@ -40,15 +59,15 @@ export async function acquireKernelFlock(lockPath, {
 
   let unlockFn;
   try {
-    unlockFn = await lockfile.lock(resolved, {
-      realpath: false,
+    unlockFn = await lockfile.lock(canonicalTarget, {
+      realpath: true,
       stale: Math.max(5_000, Number(staleMs) || 60_000),
       update: Math.max(2_000, Math.floor((Number(staleMs) || 60_000) / 3)),
       retries,
     });
   } catch (error) {
     if (error?.code === 'ELOCKED') {
-      throw new FlockBusyError(resolved);
+      throw new FlockBusyError(canonicalTarget);
     }
     throw error;
   }
@@ -58,7 +77,7 @@ export async function acquireKernelFlock(lockPath, {
     ownerTag: ownerTag || 'rednote-steward',
     acquiredAt: new Date().toISOString(),
   });
-  await fs.writeFile(resolved, `${meta}\n`, { mode: 0o600 }).catch(() => {});
+  await fs.writeFile(canonicalTarget, `${meta}\n`, { mode: 0o600 }).catch(() => {});
 
   let released = false;
   const release = async () => {
@@ -72,7 +91,7 @@ export async function acquireKernelFlock(lockPath, {
 
   return {
     ok: true,
-    lockPath: resolved,
+    lockPath: canonicalTarget,
     holderPid: process.pid,
     ownerPid: process.pid,
     release,
@@ -91,7 +110,8 @@ export async function withKernelFlock(lockPath, options, fn) {
 }
 
 export async function acquireCanonicalMultiFlock(lockPaths, { timeoutMs = 15_000, pollMs = 150, ownerTag = '' } = {}) {
-  const ordered = [...new Set(lockPaths.map((p) => path.resolve(p)))].sort();
+  const canonicals = await Promise.all(lockPaths.map((p) => canonicalizeLockPath(p)));
+  const ordered = [...new Set(canonicals)].sort();
   const deadline = Date.now() + Math.max(300, timeoutMs);
   while (true) {
     const held = [];
