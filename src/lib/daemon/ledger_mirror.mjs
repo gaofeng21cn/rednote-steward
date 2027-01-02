@@ -42,12 +42,14 @@ export async function updateRuntimeLedgerMirror({ stateDir, lockDir, accountId, 
       }
       if (!rows.some((r) => String(r?.note_id || '') === String(noteId))) {
         const epNum = parseEpisodeNumber(iid, title);
+        const resolvedMediaKind = String(payload.media_kind || (actionKind === 'swap_carousel' ? 'image_carousel' : 'video')).trim().toLowerCase() || 'video';
+        const isCarousel = resolvedMediaKind === 'image_carousel';
         rows.push({
           note_id: noteId, series_id: sid, item_id: iid, episode: iid, number: epNum, episode_number: epNum, title,
           account: accountMeta?.display_name || accountId, topics, channel_id: payload.channel_id || 'general-science-video',
-          media_kind: 'video', steward_task_id: taskId, publish_station_id: accountMeta?.publish_station_id || 'PUB-03',
+          media_kind: resolvedMediaKind, steward_task_id: taskId, publish_station_id: accountMeta?.publish_station_id || 'PUB-03',
           published_at: `${cstDateString()} ${new Date(Date.now() + CST_OFFSET_MS).toISOString().slice(11, 16)}`,
-          created_at: nowIso, duration_seconds: durationSec, sha256: videoSha256, video_sha256: videoSha256, live_video_sha256: videoSha256,
+          created_at: nowIso, duration_seconds: isCarousel ? 0 : durationSec, sha256: isCarousel ? (coverSha256 || videoSha256) : videoSha256, video_sha256: videoSha256, live_video_sha256: videoSha256,
           cover_sha256: coverSha256, status: 'published', verified: true, ...(replacesNoteId ? { replaces_note_id: replacesNoteId } : {}),
         });
       }
