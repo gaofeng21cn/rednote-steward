@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import writeFileAtomic from 'write-file-atomic';
 import { addAccount, listAccounts, stateRoot } from './config.mjs';
 import { invalidateVerifiedIdentity, readAccount, rowOf, runOpencli } from './opencli.mjs';
 
@@ -227,7 +228,7 @@ export async function autoBindAccounts({ specs = [], window = 'background', prob
     if (prev) {
       if (prev.userId === uid) {
         const all = listAccounts().map((a) => (a.alias === prev.alias ? { ...a, profile, name: spec.name || a.name } : a));
-        fs.writeFileSync(path.join(stateRoot(), 'accounts.json'), `${JSON.stringify({ schemaVersion: 1, accounts: all }, null, 2)}\n`, { mode: 0o600 });
+        await writeFileAtomic(path.join(stateRoot(), 'accounts.json'), `${JSON.stringify({ schemaVersion: 1, accounts: all }, null, 2)}\n`, { mode: 0o600 });
         bound.push({ alias: prev.alias, userId: uid, profile, previousProfile: prev.profile, rotatedProfile: true });
       } else skipped.push({ profile, alias: spec.alias, userId: uid, reason: 'existing_alias_user_id_conflict' });
       continue;

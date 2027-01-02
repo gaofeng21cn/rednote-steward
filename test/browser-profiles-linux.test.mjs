@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import {
   DEFAULT_SCREEN_GEOMETRY,
   DEFAULT_SIDE_BY_SIDE_VIEWPORTS,
+  autoBindAccounts,
   buildChromeLaunchSpec,
   cleanupStaleProfileLocks,
   ensureBrowserProfiles,
@@ -15,7 +16,7 @@ import {
   resolveExtensionDir,
   resolveLinuxChromeBinary,
 } from '../src/lib/browser-profiles.mjs';
-import { stateRoot } from '../src/lib/config.mjs';
+import { addAccount, listAccounts, stateRoot } from '../src/lib/config.mjs';
 
 test('resolveLinuxChromeBinary prefers XHS_OPS_CHROME_BIN then standard paths', () => {
   const bin = resolveLinuxChromeBinary({
@@ -260,5 +261,51 @@ test('stateRoot falls back to XHS_OPS_STATE_ROOT when XHS_OPS_HOME is unset', ()
     else process.env.XHS_OPS_HOME = prevHome;
     if (prevRoot === undefined) delete process.env.XHS_OPS_STATE_ROOT;
     else process.env.XHS_OPS_STATE_ROOT = prevRoot;
+  }
+});
+
+test('autoBindAccounts rotates existing profile via atomic accounts.json write without temp leftovers', async () => {
+  const prevHome = process.env.XHS_OPS_HOME;
+  const prevOwnerHome = process.env.XHS_OPS_OWNER_HOME;
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rednote-autobind-atomic-'));
+  const tmpHome = path.join(tmpRoot, 'state');
+  const tmpOwnerHome = path.join(tmpRoot, 'owners');
+  try {
+    process.env.XHS_OPS_HOME = tmpHome;
+    process.env.XHS_OPS_OWNER_HOME = tmpOwnerHome;
+    addAccount({ alias: 'acct_a', userId: 'uid_123456', profile: 'prof_old', name: 'Old Name' });
+
+    const res = await autoBindAccounts({
+      specs: [{ alias: 'acct_a', userId: 'uid_123456', name: 'Rotated Name' }],
+      listProfilesFn: async () => ['prof_new'],
+      probeFn: async () => ({ logged_in: true, userId: 'uid_123456', nickname: 'Rotated Name' }),
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.bound.length, 1);
+    assert.equal(res.bound[0].rotatedProfile, true);
+    assert.equal(res.bound[0].previousProfile, 'prof_old');
+    assert.equal(res.bound[0].profile, 'prof_new');
+
+    const accounts = listAccounts();
+    assert.equal(accounts.length, 1);
+    assert.deepEqual(accounts[0], {
+      alias: 'acct_a',
+      userId: 'uid_123456',
+      profile: 'prof_new',
+      name: 'Rotated Name',
+    });
+
+    const acctFile = path.join(tmpHome, 'accounts.json');
+    const mode = fs.statSync(acctFile).mode & 0o777;
+    assert.equal(mode, 0o600);
+    const leftovers = fs.readdirSync(tmpHome).filter(name => name.startsWith('accounts.json.') || name.includes('.tmp'));
+    assert.deepEqual(leftovers, []);
+  } finally {
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME;
+    else process.env.XHS_OPS_HOME = prevHome;
+    if (prevOwnerHome === undefined) delete process.env.XHS_OPS_OWNER_HOME;
+    else process.env.XHS_OPS_OWNER_HOME = prevOwnerHome;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
