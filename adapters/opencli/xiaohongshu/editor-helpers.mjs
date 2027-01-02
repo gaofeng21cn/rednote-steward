@@ -17,6 +17,7 @@ import {
   captureDomDriftSnapshot,
 } from '../../../src/lib/resilience.mjs';
 import { hydrateOriginalStatementPermission } from './declarations.mjs';
+import { attachFiles, attachFilesViaDataTransfer } from './cover-editor.mjs';
 import { ensureLockFreePage, pumpCompositorFrame } from './lockfree.mjs';
 import { assertCreatorLocation, detectSecurityRateLimitUrl } from './page-check.mjs';
 import {
@@ -1144,72 +1145,7 @@ async function replaceImages(page, images) {
     // while respecting the 18-image editor ceiling.
     const attachImageBatch = async (batchFiles, startIndex, expectedTotalAfter) => {
       emitProgress('uploading', { mediaType: 'image', index: startIndex + 1, batchCount: batchFiles.length, total: images.length });
-      await page.evaluate('window.__opencliXhsBatchFiles = []; window.__opencliXhsUploadParts = []; true');
-      const chunkSize = 512 * 1024;
-      let totalBatchBytes = 0;
-      try {
-        for (const fp of batchFiles) {
-          const bytes = fs.readFileSync(fp);
-          totalBatchBytes += bytes.length;
-          const meta = {
-            name: path.basename(fp),
-            mimeType: IMAGE_MIME_TYPES[path.extname(fp).toLowerCase()] || 'image/png',
-          };
-          await page.evaluate('window.__opencliXhsUploadParts = []; true');
-          for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-            const chunk = bytes.subarray(offset, offset + chunkSize);
-            const received = await page.evaluate(
-              `(encoded => {
-                const binary = atob(encoded);
-                const part = new Uint8Array(binary.length);
-                for (let i = 0; i < binary.length; i += 1) part[i] = binary.charCodeAt(i);
-                window.__opencliXhsUploadParts.push(part);
-                return part.byteLength;
-              })(${JSON.stringify(chunk.toString('base64'))})`,
-            );
-            if (Number(received) !== chunk.length) {
-              throw new CommandExecutionError(`Incomplete image transfer: ${meta.name}`);
-            }
-          }
-          const pushed = await page.evaluate(
-            `(meta => {
-              const parts = window.__opencliXhsUploadParts;
-              if (!Array.isArray(parts)) return { ok: false };
-              const file = new File(parts, meta.name, { type: meta.mimeType, lastModified: Date.now() });
-              window.__opencliXhsUploadParts = [];
-              window.__opencliXhsBatchFiles.push(file);
-              return { ok: true, bytes: file.size };
-            })(${JSON.stringify(meta)})`,
-          );
-          if (!pushed?.ok || Number(pushed.bytes) !== bytes.length) {
-            throw new CommandExecutionError(`Failed reconstructing image ${meta.name}`);
-          }
-        }
-        const upload = await page.evaluate(
-          `((inputSelector, expectedFiles) => {
-            const input = Array.from(document.querySelectorAll(inputSelector))
-              .find((element) => element.offsetParent !== null) ||
-              document.querySelector(inputSelector);
-            if (!input) return { ok: false, error: 'No image file input found' };
-            const files = window.__opencliXhsBatchFiles;
-            if (!Array.isArray(files) || files.length !== expectedFiles) return { ok: false, error: 'Batch file count mismatch' };
-            const transfer = new DataTransfer();
-            let sumBytes = 0;
-            for (const f of files) { transfer.items.add(f); sumBytes += f.size; }
-            delete window.__opencliXhsBatchFiles;
-            delete window.__opencliXhsUploadParts;
-            Object.defineProperty(input, 'files', { configurable: true, value: transfer.files });
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-            input.dispatchEvent(new Event('change', { bubbles: true }));
-            return { ok: true, count: transfer.files.length, bytes: sumBytes };
-          })(${JSON.stringify(IMAGE_INPUT_SELECTOR)}, ${JSON.stringify(batchFiles.length)})`,
-        );
-        if (!upload?.ok || upload.count !== batchFiles.length || upload.bytes !== totalBatchBytes) {
-          throw new CommandExecutionError(`Batch image upload failed: ${upload?.error ?? 'unknown error'}`);
-        }
-      } finally {
-        await page.evaluate('delete window.__opencliXhsBatchFiles; delete window.__opencliXhsUploadParts; true').catch(() => {});
-      }
+      await attachFiles(page, batchFiles, IMAGE_INPUT_SELECTOR, { direct: true });
       emitProgress('processing', { mediaType: 'image', index: startIndex + batchFiles.length, total: images.length });
       await waitFor(
         page,
@@ -1243,55 +1179,8 @@ async function replaceImages(page, images) {
   } else {
     for (const [index, filePath] of images.entries()) {
       emitProgress('uploading', { mediaType: 'image', index: index + 1, total: images.length });
-      const bytes = fs.readFileSync(filePath);
-      const encoded = {
-        name: path.basename(filePath),
-        mimeType: IMAGE_MIME_TYPES[path.extname(filePath).toLowerCase()],
-      };
-      await page.evaluate('window.__opencliXhsUploadParts = []; true');
-      const chunkSize = 512 * 1024;
-      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-        const chunk = bytes.subarray(offset, offset + chunkSize);
-        const received = await page.evaluate(
-          `(encoded => {
-            const binary = atob(encoded);
-            const part = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i += 1) part[i] = binary.charCodeAt(i);
-            window.__opencliXhsUploadParts.push(part);
-            return part.byteLength;
-          })(${JSON.stringify(chunk.toString('base64'))})`,
-        );
-        if (Number(received) !== chunk.length) {
-          throw new CommandExecutionError(`Incomplete image transfer: ${encoded.name}`);
-        }
-      }
       const expectedCount = remainingOriginals + index + 1;
-      const upload = await page.evaluate(
-        `((image, inputSelector) => {
-          const input = Array.from(document.querySelectorAll(inputSelector))
-            .find((element) => element.offsetParent !== null) ||
-            document.querySelector(inputSelector);
-          if (!input) return { ok: false, error: 'No image file input found' };
-          const parts = window.__opencliXhsUploadParts;
-          if (!Array.isArray(parts)) return { ok: false, error: 'Missing image chunks' };
-          const transfer = new DataTransfer();
-          const file = new File(parts, image.name, { type: image.mimeType });
-          delete window.__opencliXhsUploadParts;
-          transfer.items.add(file);
-          Object.defineProperty(input, 'files', {
-            configurable: true,
-            value: transfer.files,
-          });
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-          return { ok: true, count: transfer.files.length, bytes: file.size };
-        })(${JSON.stringify(encoded)}, ${JSON.stringify(IMAGE_INPUT_SELECTOR)})`,
-      );
-      if (!upload?.ok || upload.count !== 1 || upload.bytes !== bytes.length) {
-        throw new CommandExecutionError(
-          `Image upload did not attach ${path.basename(filePath)}: ${upload?.error ?? 'unknown error'}`,
-        );
-      }
+      await attachFiles(page, [filePath], IMAGE_INPUT_SELECTOR, { direct: true });
       emitProgress('processing', { mediaType: 'image', index: index + 1, total: images.length });
       await waitFor(
         page,
@@ -1573,49 +1462,7 @@ async function replaceVideo(page, video, timeoutMs = 600000, { beforeSnapshot = 
     if (!(/Not allowed/i.test(msg) || msg.includes('-32000')) || typeof page.evaluate !== 'function') {
       throw error;
     }
-    await page.evaluate('window.__stewardReplaceParts = []; true');
-    try {
-      const bytes = fs.readFileSync(video);
-      const chunkSize = 512 * 1024;
-      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-        const chunk = bytes.subarray(offset, offset + chunkSize);
-        const received = await page.evaluate(
-          `(encoded => {
-            const binary = atob(encoded);
-            const part = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i += 1) part[i] = binary.charCodeAt(i);
-            window.__stewardReplaceParts.push(part);
-            return part.byteLength;
-          })(${JSON.stringify(chunk.toString('base64'))})`,
-        );
-        if (Number(received) !== chunk.length) {
-          throw new CommandExecutionError('Incomplete replacement video chunk transfer');
-        }
-      }
-      const ext = path.extname(video).toLowerCase();
-      const mimeMap = { '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.m4v': 'video/x-m4v' };
-      const attached = await page.evaluate(
-        `((meta, selector) => {
-          const input = document.querySelector(selector);
-          if (!input) return { ok: false, error: 'Replacement video input disappeared' };
-          const parts = window.__stewardReplaceParts;
-          if (!Array.isArray(parts)) return { ok: false, error: 'Missing replacement video chunks' };
-          const file = new File(parts, meta.name, { type: meta.mimeType, lastModified: Date.now() });
-          delete window.__stewardReplaceParts;
-          const transfer = new DataTransfer();
-          transfer.items.add(file);
-          Object.defineProperty(input, 'files', { configurable: true, value: transfer.files });
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-          return { ok: true, count: input.files?.length ?? 0, bytes: file.size };
-        })(${JSON.stringify({ name: path.basename(video), mimeType: mimeMap[ext] || 'video/mp4' })}, ${JSON.stringify(videoInput)})`,
-      );
-      if (!attached?.ok || attached.count !== 1) {
-        throw new CommandExecutionError(`Replacement video DataTransfer failed: ${attached?.error ?? 'unknown'}`);
-      }
-    } finally {
-      await page.evaluate('delete window.__stewardReplaceParts; true').catch(() => {});
-    }
+    await attachFilesViaDataTransfer(page, [video], videoInput);
   }
   emitProgress('processing', { mediaType: 'video', replacement: true });
   const selectedFile = await page.evaluate(`(selector => {

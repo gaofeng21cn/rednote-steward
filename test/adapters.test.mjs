@@ -1426,27 +1426,39 @@ test('replaceImages pre-trims excess originals so 13..18-image carousels never e
           dialogGuardActive = false;
           return true;
         }
-        if (source === 'window.__opencliXhsUploadParts = []; true') {
+        if (source === 'window.__stewardUploadFiles = []; window.__stewardUploadParts = []; true') {
+          win.parts = [];
+          win.files = [];
+          return true;
+        }
+        if (source === 'window.__stewardUploadParts = []; true') {
           win.parts = [];
           return true;
         }
-        if (source.includes('window.__opencliXhsUploadParts.push')) {
+        if (source.includes('window.__stewardUploadParts.push')) {
           const m = source.match(/\("([^"]+)"\)$/);
           const buf = Buffer.from(m[1], 'base64');
           win.parts.push(buf);
           return buf.length;
         }
+        if (source.includes('window.__stewardUploadFiles.push')) {
+          const size = win.parts.reduce((acc, b) => acc + b.length, 0);
+          win.files.push(size);
+          win.parts = [];
+          return { ok: true, size };
+        }
         if (source.includes('new DataTransfer()')) {
-          const totalBytes = win.parts.reduce((acc, b) => acc + b.length, 0);
-          delete win.parts;
+          const cnt = win.files.length;
+          win.files = [];
           if (items.length >= 18) {
             return { ok: false, error: 'Xiaohongshu 18-image ceiling exceeded' };
           }
           uploadedAny = true;
           items.push(`new-${items.length + 1}`);
           maxObserved = Math.max(maxObserved, items.length);
-          return { ok: true, count: 1, bytes: totalBytes };
+          return { ok: true, count: cnt };
         }
+        if (source.includes('delete window.__stewardUploadFiles')) return true;
         throw new Error(`Unexpected evaluate: ${source}`);
       },
     };
@@ -1511,23 +1523,35 @@ test('replaceImages falls back to direct Vue DOM .close-btn.click() when native 
         items.shift();
         return true;
       }
-      if (source === 'window.__opencliXhsUploadParts = []; true') {
+      if (source === 'window.__stewardUploadFiles = []; window.__stewardUploadParts = []; true') {
+        win.parts = [];
+        win.files = [];
+        return true;
+      }
+      if (source === 'window.__stewardUploadParts = []; true') {
         win.parts = [];
         return true;
       }
-      if (source.includes('window.__opencliXhsUploadParts.push')) {
+      if (source.includes('window.__stewardUploadParts.push')) {
         const m = source.match(/\("([^"]+)"\)$/);
         const buf = Buffer.from(m[1], 'base64');
         win.parts.push(buf);
         return buf.length;
       }
+      if (source.includes('window.__stewardUploadFiles.push')) {
+        const size = win.parts.reduce((acc, b) => acc + b.length, 0);
+        win.files.push(size);
+        win.parts = [];
+        return { ok: true, size };
+      }
       if (source.includes('new DataTransfer()')) {
-        const totalBytes = win.parts.reduce((acc, b) => acc + b.length, 0);
-        delete win.parts;
+        const cnt = win.files.length;
+        win.files = [];
         if (items.length >= 18) return { ok: false, error: '18-image ceiling exceeded' };
         items.push(`new-${items.length + 1}`);
-        return { ok: true, count: 1, bytes: totalBytes };
+        return { ok: true, count: cnt };
       }
+      if (source.includes('delete window.__stewardUploadFiles')) return true;
       throw new Error(`Unexpected evaluate: ${source}`);
     },
   };
@@ -1639,38 +1663,37 @@ test('live-CDP replaceImages uploads 6 slides in a single multi-file DataTransfe
         items.shift();
         return items.length;
       }
-      if (source.includes('window.__opencliXhsBatchFiles = []')) {
+            if (source.includes('window.__stewardUploadFiles = []')) {
         batchFilesPushed = [];
         parts = [];
         return true;
       }
-      if (source === 'window.__opencliXhsUploadParts = []; true') {
+      if (source === 'window.__stewardUploadParts = []; true') {
         parts = [];
         return true;
       }
-      if (source.includes('window.__opencliXhsUploadParts.push')) {
+      if (source.includes('window.__stewardUploadParts.push')) {
         const m = source.match(/\("([^"]+)"\)$/);
         const buf = Buffer.from(m[1], 'base64');
         parts.push(buf);
         return buf.length;
       }
-      if (source.includes('window.__opencliXhsBatchFiles.push')) {
+      if (source.includes('window.__stewardUploadFiles.push')) {
         const size = parts.reduce((a, b) => a + b.length, 0);
         batchFilesPushed.push(size);
         parts = [];
-        return { ok: true, bytes: size };
+        return { ok: true, size };
       }
-      if (source.includes('const files = window.__opencliXhsBatchFiles')) {
+      if (source.includes('const stagedFiles = window.__stewardUploadFiles')) {
         dataTransferEvents += 1;
-        const sumBytes = batchFilesPushed.reduce((a, b) => a + b, 0);
         for (let k = 0; k < batchFilesPushed.length; k += 1) {
           items.push(`new-${k + 1}`);
         }
         const count = batchFilesPushed.length;
         batchFilesPushed = [];
-        return { ok: true, count, bytes: sumBytes };
+        return { ok: true, count };
       }
-      if (source.includes('delete window.__opencliXhsBatchFiles')) return true;
+      if (source.includes('delete window.__stewardUploadFiles')) return true;
       throw new Error(`Unexpected evaluate in live-CDP batch test: ${source}`);
     },
   };
