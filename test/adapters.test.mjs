@@ -1639,38 +1639,37 @@ test('live-CDP replaceImages uploads 6 slides in a single multi-file DataTransfe
         items.shift();
         return items.length;
       }
-      if (source.includes('window.__opencliXhsBatchFiles = []')) {
+            if (source.includes('window.__stewardUploadFiles = []')) {
         batchFilesPushed = [];
         parts = [];
         return true;
       }
-      if (source === 'window.__opencliXhsUploadParts = []; true') {
+      if (source === 'window.__stewardUploadParts = []; true') {
         parts = [];
         return true;
       }
-      if (source.includes('window.__opencliXhsUploadParts.push')) {
-        const m = source.match(/\("([^"]+)"\)$/);
+      if (source.includes('window.__stewardUploadParts.push')) {
+        const m = source.match(/\("([^"]+)"\)\)$/);
         const buf = Buffer.from(m[1], 'base64');
         parts.push(buf);
         return buf.length;
       }
-      if (source.includes('window.__opencliXhsBatchFiles.push')) {
+      if (source.includes('window.__stewardUploadFiles.push')) {
         const size = parts.reduce((a, b) => a + b.length, 0);
         batchFilesPushed.push(size);
         parts = [];
-        return { ok: true, bytes: size };
+        return { ok: true, size };
       }
-      if (source.includes('const files = window.__opencliXhsBatchFiles')) {
+      if (source.includes('const stagedFiles = window.__stewardUploadFiles')) {
         dataTransferEvents += 1;
-        const sumBytes = batchFilesPushed.reduce((a, b) => a + b, 0);
         for (let k = 0; k < batchFilesPushed.length; k += 1) {
           items.push(`new-${k + 1}`);
         }
         const count = batchFilesPushed.length;
         batchFilesPushed = [];
-        return { ok: true, count, bytes: sumBytes };
+        return { ok: true, count };
       }
-      if (source.includes('delete window.__opencliXhsBatchFiles')) return true;
+      if (source.includes('delete window.__stewardUploadFiles')) return true;
       throw new Error(`Unexpected evaluate in live-CDP batch test: ${source}`);
     },
   };
