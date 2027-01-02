@@ -899,6 +899,31 @@ test('M-WP4 Red Card #2: all 5 operational subcommands (patient-comments, origin
     assert.equal(autoCreatedLed.account_id, 'clinician-pro');
     assert.equal(autoCreatedLed.rows.length, 1);
     assert.equal(autoCreatedLed.rows[0].note_id, '6b31a730000000000f039999');
+    assert.equal(autoCreatedLed.rows[0].media_kind, 'video');
+    assert.equal(autoCreatedLed.rows[0].duration_seconds, 120);
+    assert.equal(autoCreatedLed.rows[0].sha256, 'vsha_pro_01');
+
+    // Carousel publish_new mirrors media_kind='image_carousel', duration_seconds=0, and cover-preferred sha256
+    await updateRuntimeLedgerMirror({
+      stateDir: autoLedStateDir,
+      lockDir: path.join(tmp, 'auto-led-locks'),
+      accountId: 'clinician-pro',
+      accountMeta: { display_name: 'Dr.咩Pro', publish_station_id: 'PUB-03' },
+      lease: { input_payload: { media_kind: 'image_carousel', series_id: 'pro_q1_2027_onepage_decision_cards_s01', item_id: '01_card', channel_id: 'clinical-field-notes' } },
+      actionKind: 'publish_new',
+      noteId: '6b31a730000000000f03aaaa',
+      taskId: 'xhs_pro_car_01',
+      title: '一页读懂甲状腺结节随访要点',
+      topics: ['循证医学'],
+      durationSec: 90,
+      videoSha256: 'vsha_fallback',
+      coverSha256: 'csha_slide1_01',
+    });
+    const carMirrorLed = JSON.parse(await fsp.readFile(path.join(autoLedStateDir, 'ledgers', 'clinician-pro', 'content_ledger.json'), 'utf8'));
+    const carRow = carMirrorLed.rows.find((r) => r.note_id === '6b31a730000000000f03aaaa');
+    assert.equal(carRow.media_kind, 'image_carousel');
+    assert.equal(carRow.duration_seconds, 0);
+    assert.equal(carRow.sha256, 'csha_slide1_01');
 
     const taxLedgerPath = path.join(tmp, 'tax-ledger.json');
     const activeNid = '6b1ecea70000000029031111';
