@@ -205,6 +205,10 @@ export async function attachFiles(page, files, selector, { direct = false, force
       return;
     }
     if (typeof page.setFileInput !== 'function') {
+      if (typeof page.cdp === 'function' && typeof page.evaluate === 'function') {
+        await attachFilesViaDataTransfer(page, files, selector);
+        return;
+      }
       throw new CommandExecutionError('Update OpenCLI Browser Bridge: local file upload is unavailable');
     }
     // No retry after an ambiguous CDP upload. The controller retains the attempt.
