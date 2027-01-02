@@ -205,7 +205,7 @@ export async function attachFiles(page, files, selector, { direct = false, force
       return;
     }
     if (typeof page.setFileInput !== 'function') {
-      if (typeof page.cdp === 'function' && typeof page.evaluate === 'function') {
+      if (typeof page.evaluate === 'function') {
         await attachFilesViaDataTransfer(page, files, selector);
         return;
       }

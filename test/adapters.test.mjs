@@ -1511,23 +1511,35 @@ test('replaceImages falls back to direct Vue DOM .close-btn.click() when native 
         items.shift();
         return true;
       }
-      if (source === 'window.__opencliXhsUploadParts = []; true') {
+      if (source === 'window.__stewardUploadFiles = []; window.__stewardUploadParts = []; true') {
+        win.parts = [];
+        win.files = [];
+        return true;
+      }
+      if (source === 'window.__stewardUploadParts = []; true') {
         win.parts = [];
         return true;
       }
-      if (source.includes('window.__opencliXhsUploadParts.push')) {
+      if (source.includes('window.__stewardUploadParts.push')) {
         const m = source.match(/\("([^"]+)"\)$/);
         const buf = Buffer.from(m[1], 'base64');
         win.parts.push(buf);
         return buf.length;
       }
+      if (source.includes('window.__stewardUploadFiles.push')) {
+        const size = win.parts.reduce((acc, b) => acc + b.length, 0);
+        win.files.push(size);
+        win.parts = [];
+        return { ok: true, size };
+      }
       if (source.includes('new DataTransfer()')) {
-        const totalBytes = win.parts.reduce((acc, b) => acc + b.length, 0);
-        delete win.parts;
+        const cnt = win.files.length;
+        win.files = [];
         if (items.length >= 18) return { ok: false, error: '18-image ceiling exceeded' };
         items.push(`new-${items.length + 1}`);
-        return { ok: true, count: 1, bytes: totalBytes };
+        return { ok: true, count: cnt };
       }
+      if (source.includes('delete window.__stewardUploadFiles')) return true;
       throw new Error(`Unexpected evaluate: ${source}`);
     },
   };
