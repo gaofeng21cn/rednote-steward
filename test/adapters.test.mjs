@@ -1649,7 +1649,7 @@ test('live-CDP replaceImages uploads 6 slides in a single multi-file DataTransfe
         return true;
       }
       if (source.includes('window.__stewardUploadParts.push')) {
-        const m = source.match(/\("([^"]+)"\)\)$/);
+        const m = source.match(/\("([^"]+)"\)$/);
         const buf = Buffer.from(m[1], 'base64');
         parts.push(buf);
         return buf.length;
