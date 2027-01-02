@@ -1,49 +1,37 @@
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, CommandExecutionError } from '@jackwener/opencli/errors';
 import { withOwnedTabCleanup } from './owned-tab.mjs';
+import { CREATOR_HOST, CREATOR_ORIGIN } from './shared-dom.mjs';
 
-// Read the creator session itself: a public-site login may belong to a different account.
-export function creatorIdentityScript() {
-  return `async () => {
-    const response = await fetch('/api/galaxy/creator/home/personal_info', { credentials: 'include' });
-    const result = await response.json();
-    if (!response.ok || !result?.data) return { logged_in: false, status: response.status };
-    const data = result.data;
-    const candidate = data.user_id || data.userId || data.userid || data.id || '';
-    let userId = /^[a-f0-9]{24}$/i.test(String(candidate)) ? String(candidate) : '';
-    const username = String(data.name || data.nickname || '');
-    let identitySource = userId ? 'creator-personal-info' : 'unresolved';
-    if (!userId && data.red_num) {
-      // The current creator UI stores the stable ID beside its public account
-      // number. Tie that representation to this fresh authenticated response;
-      // stale browser state alone is never sufficient identity evidence.
-      let creator = null;
-      try { creator = JSON.parse(localStorage.getItem('USER_INFO_FOR_BIZ') || 'null'); } catch {}
-      if (creator && String(creator.redId) === String(data.red_num) &&
-          String(creator.userName) === username && /^[a-f0-9]{24}$/i.test(String(creator.userId))) {
-        userId = String(creator.userId);
-        identitySource = 'creator-profile-linked-state';
-      }
+export const creatorIdentityScript = () => `async () => {
+  const response = await fetch('/api/galaxy/creator/home/personal_info', { credentials: 'include' });
+  const result = await response.json();
+  if (!response.ok || !result?.data) return { logged_in: false, status: response.status };
+  const d = result.data;
+  const cand = d.user_id || d.userId || d.userid || d.id || '';
+  let userId = /^[a-f0-9]{24}$/i.test(String(cand)) ? String(cand) : '';
+  const username = String(d.name || d.nickname || '');
+  let identitySource = userId ? 'creator-personal-info' : 'unresolved';
+  if (!userId && d.red_num) {
+    let c = null; try { c = JSON.parse(localStorage.getItem('USER_INFO_FOR_BIZ') || 'null'); } catch {}
+    if (c && String(c.redId) === String(d.red_num) && String(c.userName) === username && /^[a-f0-9]{24}$/i.test(String(c.userId))) {
+      userId = String(c.userId); identitySource = 'creator-profile-linked-state';
     }
-    return { logged_in: true, userId, username, identitySource };
-  }`;
-}
+  }
+  return { logged_in: true, userId, username, identitySource };
+}`;
 
 export async function readCreatorIdentity(page) {
-  await page.goto('https://creator.xiaohongshu.com/new/home');
+  await page.goto(`${CREATOR_ORIGIN}/new/home`);
   const row = await page.evaluate(creatorIdentityScript());
-  if (!row?.logged_in) throw new AuthRequiredError('creator.xiaohongshu.com');
-  if (!row.userId) {
-    throw new CommandExecutionError('Creator login is present, but its stable user ID is unavailable. Account binding needs a stable ID from the creator session.');
-  }
+  if (!row?.logged_in) throw new AuthRequiredError(CREATOR_HOST);
+  if (!row.userId) throw new CommandExecutionError('Creator login is present, but its stable user ID is unavailable. Account binding needs a stable ID from the creator session.');
   return row;
 }
 
 cli({
-  site: 'xiaohongshu', name: 'steward-account',
-  description: 'Read the creator session account name and stable user ID',
-  access: 'read', domain: 'creator.xiaohongshu.com', strategy: Strategy.COOKIE,
-  browser: true, navigateBefore: false, args: [],
+  site: 'xiaohongshu', name: 'steward-account', description: 'Read the creator session account name and stable user ID',
+  access: 'read', domain: CREATOR_HOST, strategy: Strategy.COOKIE, browser: true, navigateBefore: false, args: [],
   columns: ['logged_in', 'userId', 'username', 'identitySource'],
-  func: withOwnedTabCleanup(async page => [await readCreatorIdentity(page)]),
+  func: withOwnedTabCleanup(async (page) => [await readCreatorIdentity(page)]),
 });

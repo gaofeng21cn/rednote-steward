@@ -1,4 +1,5 @@
 import { fork, spawn } from 'node:child_process';
+import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stateRoot } from './config.mjs';
@@ -8,399 +9,223 @@ const runner = fileURLToPath(new URL('../opencli-runner.mjs', import.meta.url));
 const workerScript = fileURLToPath(new URL('../opencli-worker.mjs', import.meta.url));
 const VALID_WINDOWS = new Set(['background', 'foreground']);
 const VALID_TRACES = new Set(['off', 'on', 'retain-on-failure']);
-
 const MAX_WARM_WORKERS = 4;
 const MAX_REQUESTS_PER_WORKER = 60;
 const WORKER_READY_TIMEOUT_MS = 15_000;
 
 const warmPool = new Map();
 let warmReqSeq = 0;
-const warmStats = {
-  warmHits: 0,
-  coldSpawns: 0,
-  workerBoots: 0,
-  workerRecycles: 0,
+const warmStats = { warmHits: 0, coldSpawns: 0, workerBoots: 0, workerRecycles: 0 };
+
+export const getWarmOpencliPoolStats = () => ({
+  ...warmStats,
+  activeWorkers: [...warmPool.entries()].map(([slotKey, e]) => ({
+    slotKey, pid: e.child?.pid || null, busy: e.busy, ready: e.ready, requestsCompleted: e.requestsCompleted,
+  })),
+});
+
+const toggleRef = (e, ref) => {
+  for (const t of [e.child, e.child?.channel]) try { t?.[ref ? 'ref' : 'unref']?.(); } catch {}
 };
-
-export function getWarmOpencliPoolStats() {
-  return {
-    ...warmStats,
-    activeWorkers: [...warmPool.entries()].map(([slotKey, entry]) => ({
-      slotKey,
-      pid: entry.child?.pid || null,
-      busy: entry.busy,
-      ready: entry.ready,
-      requestsCompleted: entry.requestsCompleted,
-    })),
-  };
-}
-
-function unrefWorkerHandle(entry) {
-  try { entry.child?.unref?.(); } catch {}
-  try { entry.child?.channel?.unref?.(); } catch {}
-}
-
-function refWorkerHandle(entry) {
-  try { entry.child?.ref?.(); } catch {}
-  try { entry.child?.channel?.ref?.(); } catch {}
-}
 
 function destroyWarmWorker(slotKey, { forceKill = false } = {}) {
   const entry = warmPool.get(slotKey);
   if (!entry) return;
   warmPool.delete(slotKey);
   warmStats.workerRecycles += 1;
+  const c = entry.child;
+  if (!c || c.killed) return;
   try {
-    if (entry.child && !entry.child.killed) {
-      if (forceKill) {
-        entry.child.kill('SIGTERM');
-        const esc = setTimeout(() => {
-          try { entry.child.kill('SIGKILL'); } catch {}
-        }, 2500);
-        esc.unref?.();
-      } else {
-        if (entry.child.connected) {
-          try { entry.child.send({ type: 'shutdown' }); } catch {}
-          try { entry.child.disconnect(); } catch {}
-        }
-        const esc = setTimeout(() => {
-          try { if (!entry.child.killed) entry.child.kill('SIGTERM'); } catch {}
-        }, 1500);
-        esc.unref?.();
-      }
-    }
+    if (!forceKill && c.connected) {
+      try { c.send({ type: 'shutdown' }); } catch {}
+      try { c.disconnect(); } catch {}
+    } else if (forceKill) c.kill('SIGTERM');
+    const esc = setTimeout(() => { try { if (forceKill || !c.killed) c.kill(forceKill ? 'SIGKILL' : 'SIGTERM'); } catch {} }, forceKill ? 2500 : 1500);
+    esc.unref?.();
   } catch {}
 }
 
 export async function shutdownWarmOpencliPool() {
-  for (const key of [...warmPool.keys()]) {
-    destroyWarmWorker(key, { forceKill: false });
-  }
+  for (const key of [...warmPool.keys()]) destroyWarmWorker(key, { forceKill: false });
 }
 
 function ensureWarmWorker(slotKey) {
   const existing = warmPool.get(slotKey);
-  if (existing && existing.child && !existing.child.killed && existing.child.connected) {
-    return existing;
-  }
+  if (existing?.child && !existing.child.killed && existing.child.connected) return existing;
   if (existing) warmPool.delete(slotKey);
-
   if (warmPool.size >= MAX_WARM_WORKERS) {
-    let victimKey = null;
-    let oldestTs = Infinity;
-    for (const [k, v] of warmPool.entries()) {
-      if (!v.busy && v.lastUsedAtMs < oldestTs) {
-        oldestTs = v.lastUsedAtMs;
-        victimKey = k;
-      }
-    }
-    if (!victimKey) return null;
-    destroyWarmWorker(victimKey, { forceKill: false });
+    let victim = null, oldest = Infinity;
+    for (const [k, v] of warmPool.entries()) if (!v.busy && v.lastUsedAtMs < oldest) { oldest = v.lastUsedAtMs; victim = k; }
+    if (!victim) return null;
+    destroyWarmWorker(victim, { forceKill: false });
   }
-
-  const child = fork(workerScript, [], {
-    execArgv: [],
-    env: { ...process.env },
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-  });
+  const child = fork(workerScript, [], { execArgv: [], env: { ...process.env }, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
   warmStats.workerBoots += 1;
-
+  let resolveReady, rejectReady;
   const entry = {
-    slotKey,
-    child,
-    ready: false,
-    busy: false,
-    requestsCompleted: 0,
-    lastUsedAtMs: Date.now(),
-    activeHandler: null,
-    readyPromise: null,
+    slotKey, child, ready: false, busy: false, requestsCompleted: 0, lastUsedAtMs: Date.now(), activeHandler: null,
+    readyPromise: new Promise((res, rej) => { resolveReady = res; rejectReady = rej; }),
   };
-
-  let resolveReady;
-  let rejectReady;
-  entry.readyPromise = new Promise((res, rej) => {
-    resolveReady = res;
-    rejectReady = rej;
-  });
   const readyTimer = setTimeout(() => {
-    if (!entry.ready) {
-      destroyWarmWorker(slotKey, { forceKill: true });
-      rejectReady(new Error('warm opencli worker startup timed out'));
-    }
+    if (!entry.ready) { destroyWarmWorker(slotKey, { forceKill: true }); rejectReady(new Error('warm opencli worker startup timed out')); }
   }, WORKER_READY_TIMEOUT_MS);
   readyTimer.unref?.();
-
-  child.on('message', msg => {
+  child.on('message', (msg) => {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'ready') {
-      clearTimeout(readyTimer);
-      entry.ready = true;
-      resolveReady(entry);
-      return;
-    }
-    if (entry.activeHandler) {
-      entry.activeHandler(msg);
-    }
+    if (msg.type === 'ready') { clearTimeout(readyTimer); entry.ready = true; resolveReady(entry); return; }
+    entry.activeHandler?.(msg);
   });
-
-  const onExitOrError = err => {
+  const onStop = (err) => {
     clearTimeout(readyTimer);
-    if (warmPool.get(slotKey) === entry) {
-      warmPool.delete(slotKey);
-    }
-    if (!entry.ready) {
-      rejectReady(err instanceof Error ? err : new Error('warm opencli worker exited before ready'));
-    }
+    if (warmPool.get(slotKey) === entry) warmPool.delete(slotKey);
+    if (!entry.ready) rejectReady(err instanceof Error ? err : new Error('warm opencli worker exited before ready'));
     if (entry.activeHandler) {
-      const handler = entry.activeHandler;
+      const h = entry.activeHandler;
       entry.activeHandler = null;
-      handler({ type: 'worker_crash', error: err instanceof Error ? err.message : 'worker exited unexpectedly' });
+      h({ type: 'worker_crash', error: err instanceof Error ? err.message : 'worker exited unexpectedly' });
     }
   };
-
-  child.once('exit', code => onExitOrError(new Error(`warm opencli worker exited (${code ?? 'signal'})`)));
-  child.once('error', onExitOrError);
-
-  unrefWorkerHandle(entry);
+  child.once('exit', (code) => onStop(new Error(`warm opencli worker exited (${code ?? 'signal'})`)));
+  child.once('error', onStop);
+  toggleRef(entry, false);
   warmPool.set(slotKey, entry);
   return entry;
 }
 
-function shouldUseWarmOpencli(args) {
-  if (process.env.XHS_OPS_OPENCLI_BIN) return false;
-  if (process.env.XHS_OPS_WARM_OPENCLI === '0') return false;
-  if (!Array.isArray(args) || args.length === 0) return false;
-  if (args[0] === 'daemon') return false;
-  return true;
-}
+const shouldUseWarmOpencli = (args) => !process.env.XHS_OPS_OPENCLI_BIN && process.env.XHS_OPS_WARM_OPENCLI !== '0'
+  && Array.isArray(args) && args.length > 0 && args[0] !== 'daemon';
 
 function computeBrowserTimeoutSeconds(timeoutMs) {
-  const defaultBrowserSeconds = Math.max(1, Math.floor((timeoutMs - Math.min(5000, timeoutMs / 2)) / 1000));
-  const configuredBrowserTimeout = process.env.XHS_OPS_BROWSER_TIMEOUT != null
-    ? Number(process.env.XHS_OPS_BROWSER_TIMEOUT)
-    : null;
-  return Number.isInteger(configuredBrowserTimeout) && configuredBrowserTimeout >= 1
-    ? Math.min(configuredBrowserTimeout, Math.max(1, Math.floor(timeoutMs / 1000)))
-    : defaultBrowserSeconds;
+  const def = Math.max(1, Math.floor((timeoutMs - Math.min(5000, timeoutMs / 2)) / 1000));
+  const cfg = process.env.XHS_OPS_BROWSER_TIMEOUT != null ? Number(process.env.XHS_OPS_BROWSER_TIMEOUT) : null;
+  return Number.isInteger(cfg) && cfg >= 1 ? Math.min(cfg, Math.max(1, Math.floor(timeoutMs / 1000))) : def;
 }
 
 export function resolveWindow(mode = 'read', explicitWindow) {
-  const envWindow = mode === 'write' ? process.env.XHS_OPS_WRITE_WINDOW : process.env.XHS_OPS_READ_WINDOW;
-  const candidate = [explicitWindow, envWindow, process.env.XHS_OPS_WINDOW, 'background']
-    .find(value => typeof value === 'string' && value.trim().length > 0);
-  const value = String(candidate || 'background').trim();
-  if (!VALID_WINDOWS.has(value)) {
-    throw new Error(`Invalid browser window "${value}"; expected background or foreground`);
-  }
-  return value;
+  const envW = mode === 'write' ? process.env.XHS_OPS_WRITE_WINDOW : process.env.XHS_OPS_READ_WINDOW;
+  const val = String([explicitWindow, envW, process.env.XHS_OPS_WINDOW, 'background'].find((v) => typeof v === 'string' && v.trim()) || 'background').trim();
+  if (!VALID_WINDOWS.has(val)) throw new Error(`Invalid browser window "${val}"; expected background or foreground`);
+  return val;
 }
 
 export function resolveTrace(mode = 'read', explicitTrace) {
   const raw = explicitTrace ?? (mode === 'write' ? process.env.XHS_OPS_TRACE : undefined);
   if (raw == null || String(raw).trim() === '') return null;
-  const trimmed = String(raw).trim().toLowerCase();
-  const normalized = ['1', 'true'].includes(trimmed) ? 'on'
-    : ['0', 'false'].includes(trimmed) ? 'off'
-    : trimmed;
-  if (!VALID_TRACES.has(normalized)) {
-    throw new Error(`Invalid trace mode "${raw}"; expected off, on, or retain-on-failure`);
-  }
-  return normalized;
+  const t = String(raw).trim().toLowerCase();
+  const norm = ['1', 'true'].includes(t) ? 'on' : ['0', 'false'].includes(t) ? 'off' : t;
+  if (!VALID_TRACES.has(norm)) throw new Error(`Invalid trace mode "${raw}"; expected off, on, or retain-on-failure`);
+  return norm;
 }
 
 export function browserArgsFor({ mode = 'read', window, keepTab = false, trace } = {}) {
-  const resolvedWindow = resolveWindow(mode, window);
   const resolvedTrace = resolveTrace(mode, trace);
-  const args = ['--window', resolvedWindow, '--keep-tab', keepTab ? 'true' : 'false'];
-  if (resolvedTrace) {
-    args.push('--trace', resolvedTrace);
-  }
-  args.push('-f', 'json');
-  return args;
+  return ['--window', resolveWindow(mode, window), '--keep-tab', keepTab ? 'true' : 'false', ...(resolvedTrace ? ['--trace', resolvedTrace] : []), '-f', 'json'];
 }
 
 export function extractJson(stdout) {
-  try { return JSON.parse(stdout.trim()); } catch { /* OpenCLI may prefix diagnostics. */ }
-  for (const [index, char] of [...stdout].entries()) {
-    if (char !== '{' && char !== '[') continue;
-    try { return JSON.parse(stdout.slice(index).trim()); } catch { /* next candidate */ }
+  try { return JSON.parse(stdout.trim()); } catch {}
+  for (const [i, ch] of [...stdout].entries()) {
+    if (ch !== '{' && ch !== '[') continue;
+    try { return JSON.parse(stdout.slice(i).trim()); } catch {}
   }
   return null;
 }
 
+function makeRunState(onProgress, onProgressError) {
+  const st = { stdout: '', stderr: '', timedOut: false, settled: false, spawnSetupError: false, progress: [] };
+  st.appendDiag = (v) => { st.stderr = (st.stderr + v).slice(-2 * 1024 * 1024); };
+  st.reader = createProgressReader((ev) => {
+    if (st.progress.length < 200) st.progress.push(ev);
+    if (!onProgress || st.spawnSetupError) return;
+    try { onProgress(ev); } catch (err) {
+      st.spawnSetupError = true;
+      st.appendDiag(`Progress persistence failed: ${err.message}\n`);
+      onProgressError();
+    }
+  }, st.appendDiag);
+  return st;
+}
+
 function runOpencliColdSpawn(args, { timeoutMs = 300_000, profile, onSpawn, onProgress } = {}) {
   warmStats.coldSpawns += 1;
-  return new Promise(resolve => {
+  return new Promise((resolve) => {
     const override = process.env.XHS_OPS_OPENCLI_BIN;
-    const executable = override || process.execPath;
-    const argv = override ? args : [runner, ...args];
-    const env = { ...process.env };
+    const env = { ...process.env, OPENCLI_BROWSER_COMMAND_TIMEOUT: String(computeBrowserTimeoutSeconds(timeoutMs)) };
     if (onProgress) env.XHS_OPS_PROGRESS = '1';
     if (profile) env.OPENCLI_PROFILE = profile;
-    env.OPENCLI_BROWSER_COMMAND_TIMEOUT = String(computeBrowserTimeoutSeconds(timeoutMs));
-    const child = spawn(executable, argv, { env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '', stderr = '', timedOut = false, settled = false, escalation, spawnSetupError = false;
-    const progress = [];
-    const appendDiagnostic = value => { stderr = (stderr + value).slice(-2 * 1024 * 1024); };
-    const progressReader = createProgressReader(event => {
-      if (progress.length < 200) progress.push(event);
-      if (!onProgress || spawnSetupError) return;
-      try { onProgress(event); }
-      catch (error) {
-        spawnSetupError = true;
-        appendDiagnostic(`Progress persistence failed: ${error.message}\n`);
-        child.kill('SIGTERM');
-      }
-    }, appendDiagnostic);
-    if (child.pid && onSpawn) {
-      try { onSpawn(child.pid); } catch (error) { spawnSetupError = true; stderr += `${error.message}\n`; child.kill('SIGTERM'); }
-    }
-    const finish = code => {
-      if (settled) return;
-      settled = true;
+    const child = spawn(override || process.execPath, override ? args : [runner, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let escalation;
+    const st = makeRunState(onProgress, () => child.kill('SIGTERM'));
+    const finish = (code) => {
+      if (st.settled) return;
+      st.settled = true;
       clearTimeout(timer); clearTimeout(escalation);
-      progressReader.end();
-      resolve({ exitCode: spawnSetupError ? -1 : code ?? -1, stdout, stderr, timedOut, json: extractJson(stdout), progress });
+      st.reader.end();
+      resolve({ exitCode: st.spawnSetupError ? -1 : code ?? -1, stdout: st.stdout, stderr: st.stderr, timedOut: st.timedOut, json: extractJson(st.stdout), progress: st.progress });
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      escalation = setTimeout(() => child.kill('SIGKILL'), 5000);
-    }, timeoutMs);
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { progressReader.write(chunk); });
-    child.on('error', error => { stderr += `${error.message}\n`; finish(-1); });
+    if (child.pid && onSpawn) try { onSpawn(child.pid); } catch (err) { st.spawnSetupError = true; st.stderr += `${err.message}\n`; child.kill('SIGTERM'); }
+    const timer = setTimeout(() => { st.timedOut = true; child.kill('SIGTERM'); escalation = setTimeout(() => child.kill('SIGKILL'), 5000); }, timeoutMs);
+    child.stdout.on('data', (c) => { st.stdout += c; });
+    child.stderr.on('data', (c) => { st.reader.write(c); });
+    child.on('error', (err) => { st.stderr += `${err.message}\n`; finish(-1); });
     child.on('close', finish);
   });
 }
 
-async function runOpencliViaWarmPool(args, { timeoutMs = 300_000, profile, onSpawn, onProgress } = {}) {
+async function runOpencliViaWarmPool(args, opts = {}) {
+  const { timeoutMs = 300_000, profile, onSpawn, onProgress } = opts;
   const slotKey = profile ? String(profile) : '__default__';
-  const existing = warmPool.get(slotKey);
-  if (existing?.busy) {
-    return runOpencliColdSpawn(args, { timeoutMs, profile, onSpawn, onProgress });
-  }
+  if (warmPool.get(slotKey)?.busy) return runOpencliColdSpawn(args, opts);
   const entry = ensureWarmWorker(slotKey);
-  if (!entry || entry.busy) {
-    return runOpencliColdSpawn(args, { timeoutMs, profile, onSpawn, onProgress });
-  }
-
+  if (!entry || entry.busy) return runOpencliColdSpawn(args, opts);
   entry.busy = true;
   entry.lastUsedAtMs = Date.now();
-  refWorkerHandle(entry);
-
-  try {
-    await entry.readyPromise;
-  } catch {
-    entry.busy = false;
-    unrefWorkerHandle(entry);
-    return runOpencliColdSpawn(args, { timeoutMs, profile, onSpawn, onProgress });
-  }
-
+  toggleRef(entry, true);
+  try { await entry.readyPromise; } catch { entry.busy = false; toggleRef(entry, false); return runOpencliColdSpawn(args, opts); }
   if (!entry.child || entry.child.killed || !entry.child.connected) {
     entry.busy = false;
     destroyWarmWorker(slotKey, { forceKill: true });
-    return runOpencliColdSpawn(args, { timeoutMs, profile, onSpawn, onProgress });
+    return runOpencliColdSpawn(args, opts);
   }
-
   warmStats.warmHits += 1;
   const reqId = ++warmReqSeq;
-  const browserSeconds = computeBrowserTimeoutSeconds(timeoutMs);
-
-  return new Promise(resolve => {
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let settled = false;
-    let spawnSetupError = false;
-    const progress = [];
-    const appendDiagnostic = value => { stderr = (stderr + value).slice(-2 * 1024 * 1024); };
-    const progressReader = createProgressReader(event => {
-      if (progress.length < 200) progress.push(event);
-      if (!onProgress || spawnSetupError) return;
-      try {
-        onProgress(event);
-      } catch (error) {
-        spawnSetupError = true;
-        appendDiagnostic(`Progress persistence failed: ${error.message}\n`);
-        destroyWarmWorker(slotKey, { forceKill: true });
-        finish(-1);
-      }
-    }, appendDiagnostic);
-
-    const finish = code => {
-      if (settled) return;
-      settled = true;
+  return new Promise((resolve) => {
+    let finishRef = () => {};
+    const st = makeRunState(onProgress, () => { destroyWarmWorker(slotKey, { forceKill: true }); finishRef(-1); });
+    const finish = (code) => {
+      if (st.settled) return;
+      st.settled = true;
       clearTimeout(timer);
       entry.activeHandler = null;
       entry.busy = false;
       entry.lastUsedAtMs = Date.now();
-      progressReader.end();
-
-      if (!timedOut && !spawnSetupError && warmPool.get(slotKey) === entry) {
+      st.reader.end();
+      if (!st.timedOut && !st.spawnSetupError && warmPool.get(slotKey) === entry) {
         entry.requestsCompleted += 1;
-        if (entry.requestsCompleted >= MAX_REQUESTS_PER_WORKER) {
-          destroyWarmWorker(slotKey, { forceKill: false });
-        } else {
-          unrefWorkerHandle(entry);
-        }
-      } else {
-        unrefWorkerHandle(entry);
-      }
-
-      resolve({
-        exitCode: spawnSetupError ? -1 : (code ?? -1),
-        stdout,
-        stderr,
-        timedOut,
-        json: extractJson(stdout),
-        progress,
-      });
+        if (entry.requestsCompleted >= MAX_REQUESTS_PER_WORKER) destroyWarmWorker(slotKey, { forceKill: false });
+        else toggleRef(entry, false);
+      } else toggleRef(entry, false);
+      resolve({ exitCode: st.spawnSetupError ? -1 : (code ?? -1), stdout: st.stdout, stderr: st.stderr, timedOut: st.timedOut, json: extractJson(st.stdout), progress: st.progress });
     };
-
+    finishRef = finish;
     if (entry.child.pid && onSpawn) {
-      try {
-        onSpawn(entry.child.pid);
-      } catch (error) {
-        spawnSetupError = true;
-        stderr += `${error.message}\n`;
-        destroyWarmWorker(slotKey, { forceKill: true });
-        finish(-1);
-        return;
-      }
+      try { onSpawn(entry.child.pid); } catch (err) { st.spawnSetupError = true; st.stderr += `${err.message}\n`; destroyWarmWorker(slotKey, { forceKill: true }); finish(-1); return; }
     }
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      destroyWarmWorker(slotKey, { forceKill: true });
-      finish(-1);
-    }, timeoutMs);
-
-    entry.activeHandler = msg => {
-      if (msg.type === 'worker_crash') {
-        appendDiagnostic(`${msg.error || 'warm worker crashed'}\n`);
-        finish(-1);
-        return;
-      }
+    const timer = setTimeout(() => { st.timedOut = true; destroyWarmWorker(slotKey, { forceKill: true }); finish(-1); }, timeoutMs);
+    entry.activeHandler = (msg) => {
+      if (msg.type === 'worker_crash') { st.appendDiag(`${msg.error || 'warm worker crashed'}\n`); finish(-1); return; }
       if (msg.id !== reqId) return;
-      if (msg.type === 'stdout') {
-        stdout += String(msg.chunk ?? '');
-      } else if (msg.type === 'stderr') {
-        progressReader.write(Buffer.from(String(msg.chunk ?? ''), 'utf8'));
-      } else if (msg.type === 'done') {
-        finish(Number.isInteger(msg.exitCode) ? msg.exitCode : 0);
-      }
+      if (msg.type === 'stdout') st.stdout += String(msg.chunk ?? '');
+      else if (msg.type === 'stderr') st.reader.write(Buffer.from(String(msg.chunk ?? ''), 'utf8'));
+      else if (msg.type === 'done') finish(Number.isInteger(msg.exitCode) ? msg.exitCode : 0);
     };
-
     try {
       entry.child.send({
-        type: 'exec',
-        id: reqId,
-        args,
+        type: 'exec', id: reqId, args,
         envPatch: {
           OPENCLI_PROFILE: profile ? String(profile) : (process.env.OPENCLI_PROFILE ?? null),
           XHS_OPS_PROGRESS: onProgress ? '1' : null,
-          OPENCLI_BROWSER_COMMAND_TIMEOUT: String(browserSeconds),
+          OPENCLI_BROWSER_COMMAND_TIMEOUT: String(computeBrowserTimeoutSeconds(timeoutMs)),
           XHS_OPS_HOME: process.env.XHS_OPS_HOME ?? null,
           XHS_OPS_STATE_ROOT: process.env.XHS_OPS_STATE_ROOT ?? null,
           OPL_PUB03_RUNTIME_ROOT: process.env.OPL_PUB03_RUNTIME_ROOT ?? null,
@@ -408,249 +233,122 @@ async function runOpencliViaWarmPool(args, { timeoutMs = 300_000, profile, onSpa
           XHS_OPS_FAILURE_SNAPSHOT_DIR: process.env.XHS_OPS_FAILURE_SNAPSHOT_DIR ?? null,
         },
       });
-    } catch (error) {
-      appendDiagnostic(`${error.message}\n`);
-      destroyWarmWorker(slotKey, { forceKill: true });
-      finish(-1);
-    }
+    } catch (err) { st.appendDiag(`${err.message}\n`); destroyWarmWorker(slotKey, { forceKill: true }); finish(-1); }
   });
 }
 
-export function runOpencli(args, options = {}) {
-  if (shouldUseWarmOpencli(args)) {
-    return runOpencliViaWarmPool(args, options);
-  }
-  return runOpencliColdSpawn(args, options);
-}
-
-export function readAccount(profile, { window } = {}) {
-  return runOpencli(['xiaohongshu', 'steward-account', ...browserArgsFor({ mode: 'read', window })], { timeoutMs: 60_000, profile });
-}
-
-export function readInventory(limit = 30, profile, { includeMeta = false, window } = {}) {
-  return runOpencli([
-    'xiaohongshu',
-    'inventory',
-    '--limit',
-    String(limit),
-    ...(includeMeta ? ['--include-meta', 'true'] : []),
-    ...browserArgsFor({ mode: 'read', window }),
-  ], { profile });
-}
-
-export function readNote(id, profile, noteType = 'normal', { coverHash = false, window } = {}) {
-  return runOpencli([
-    'xiaohongshu',
-    'steward-read-note',
-    id,
-    '--note-type',
-    noteType,
-    ...(coverHash ? ['--cover-hash', 'true'] : []),
-    ...browserArgsFor({ mode: 'read', window }),
-  ], { profile });
-}
-
-export function readMetrics(limit = 120, profile, { window } = {}) {
-  return runOpencli([
-    'xiaohongshu',
-    'creator-notes-summary',
-    '--limit',
-    String(limit),
-    '--timeout',
-    '600',
-    ...browserArgsFor({ mode: 'read', window }),
-  ], { timeoutMs: 660_000, profile });
-}
-
-export function readDrafts(type = 'video', profile, { window } = {}) {
-  return runOpencli([
-    'xiaohongshu',
-    'drafts',
-    '--type',
-    type,
-    ...browserArgsFor({ mode: 'read', window }),
-  ], { timeoutMs: 120_000, profile });
-}
-
-export function deleteDraft(id, type = 'video', profile, { execute = false, window } = {}) {
-  return runOpencli([
-    'xiaohongshu',
-    'draft-delete',
-    id,
-    '--type',
-    type,
-    ...(execute ? ['--execute'] : []),
-    ...browserArgsFor({ mode: 'write', window }),
-  ], { timeoutMs: 120_000, profile });
-}
+export const runOpencli = (args, options = {}) => shouldUseWarmOpencli(args) ? runOpencliViaWarmPool(args, options) : runOpencliColdSpawn(args, options);
+export const readAccount = (profile, { window } = {}) => runOpencli(['xiaohongshu', 'steward-account', ...browserArgsFor({ mode: 'read', window })], { timeoutMs: 60_000, profile });
+export const readInventory = (limit = 30, profile, { includeMeta = false, window } = {}) => runOpencli(['xiaohongshu', 'inventory', '--limit', String(limit), ...(includeMeta ? ['--include-meta', 'true'] : []), ...browserArgsFor({ mode: 'read', window })], { profile });
+export const readNote = (id, profile, noteType = 'normal', { coverHash = false, window } = {}) => runOpencli(['xiaohongshu', 'steward-read-note', id, '--note-type', noteType, ...(coverHash ? ['--cover-hash', 'true'] : []), ...browserArgsFor({ mode: 'read', window })], { profile });
+export const readMetrics = (limit = 120, profile, { window } = {}) => runOpencli(['xiaohongshu', 'creator-notes-summary', '--limit', String(limit), '--timeout', '600', ...browserArgsFor({ mode: 'read', window })], { timeoutMs: 660_000, profile });
+export const readDrafts = (type = 'video', profile, { window } = {}) => runOpencli(['xiaohongshu', 'drafts', '--type', type, ...browserArgsFor({ mode: 'read', window })], { timeoutMs: 120_000, profile });
+export const deleteDraft = (id, type = 'video', profile, { execute = false, window } = {}) => runOpencli(['xiaohongshu', 'draft-delete', id, '--type', type, ...(execute ? ['--execute'] : []), ...browserArgsFor({ mode: 'write', window })], { timeoutMs: 120_000, profile });
 
 function declarationArgs(task) {
-  const desired = task.declarations;
-  if (!desired) return [];
   const args = [];
-  for (const [key, flag] of [['original', '--original'], ['aiGenerated', '--ai-declaration']]) {
-    if (desired[key] == null) continue;
-    if (typeof desired[key] !== 'boolean') throw new Error(`declarations.${key} must be a boolean`);
-    args.push(flag, String(desired[key]));
+  for (const [k, flag] of [['original', '--original'], ['aiGenerated', '--ai-declaration']]) {
+    const v = task.declarations?.[k];
+    if (v == null) continue;
+    if (typeof v !== 'boolean') throw new Error(`declarations.${k} must be a boolean`);
+    args.push(flag, String(v));
   }
   return args;
 }
 
-function imagePathsArg(images) {
-  const paths = images.map(image => image.path);
-  return paths.some(imagePath => String(imagePath).includes(',')) ? JSON.stringify(paths) : paths.join(',');
-}
+const imagePathsArg = (images) => {
+  const paths = images.map((i) => i.path);
+  return paths.some((p) => String(p).includes(',')) ? JSON.stringify(paths) : paths.join(',');
+};
 
-function resolveUploadTimeout(uploadTimeout) {
-  const raw = uploadTimeout ?? process.env.XHS_OPS_UPLOAD_TIMEOUT;
+function resolveBoundedTimeout(explicit, envKey, min, max, label) {
+  const raw = explicit ?? process.env[envKey];
   if (raw == null || raw === '') return null;
-  const seconds = Number(raw);
-  if (!Number.isInteger(seconds) || seconds < 10 || seconds > 3600) {
-    throw new Error('XHS_OPS_UPLOAD_TIMEOUT must be between 10 and 3600 seconds');
-  }
-  return seconds;
+  const sec = Number(raw);
+  if (!Number.isInteger(sec) || sec < min || sec > max) throw new Error(`${label} must be between ${min} and ${max} seconds`);
+  return sec;
 }
 
-function resolveCoverTimeout(coverTimeout) {
-  const raw = coverTimeout ?? process.env.XHS_OPS_COVER_TIMEOUT;
-  if (raw == null || raw === '') return null;
-  const seconds = Number(raw);
-  if (!Number.isInteger(seconds) || seconds < 10 || seconds > 900) {
-    throw new Error('XHS_OPS_COVER_TIMEOUT must be between 10 and 900 seconds');
-  }
-  return seconds;
+function appendCommonWriteArgs(args, task, { prepareOnly = false, keepTab = false, window, uploadTimeout, coverTimeout, trace } = {}) {
+  if (Array.isArray(task.required_topics)) args.push('--required-topics', task.required_topics.length ? task.required_topics.join(',') : '__none__');
+  const upSec = resolveBoundedTimeout(uploadTimeout, 'XHS_OPS_UPLOAD_TIMEOUT', 10, 3600, 'XHS_OPS_UPLOAD_TIMEOUT');
+  if (task.video && upSec != null) args.push('--upload-timeout', String(upSec));
+  const covSec = resolveBoundedTimeout(coverTimeout, 'XHS_OPS_COVER_TIMEOUT', 10, 900, 'XHS_OPS_COVER_TIMEOUT');
+  if (covSec != null) args.push('--cover-timeout', String(covSec));
+  args.push(...declarationArgs(task), ...(prepareOnly ? ['--prepare-only', 'true'] : []), ...browserArgsFor({ mode: 'write', window, keepTab, trace }));
+  return args;
 }
 
-export function publishArgs(task, { prepareOnly = false, keepTab = false, window, uploadTimeout, coverTimeout, trace } = {}) {
+export function publishArgs(task, opts = {}) {
   const args = ['xiaohongshu', 'steward-publish', task.body, '--title', task.title];
-  if (task.video) args.push('--video', task.video.path);
-  else args.push('--images', imagePathsArg(task.images));
+  args.push(...(task.video ? ['--video', task.video.path] : ['--images', imagePathsArg(task.images)]));
   if (task.cover) args.push('--cover', task.cover.path);
   args.push('--topics', task.topics.join(','));
-  if (Array.isArray(task.required_topics)) {
-    args.push('--required-topics', task.required_topics.length ? task.required_topics.join(',') : '__none__');
-  }
-  const uploadSeconds = resolveUploadTimeout(uploadTimeout);
-  if (task.video && uploadSeconds != null) args.push('--upload-timeout', String(uploadSeconds));
-  const coverSeconds = resolveCoverTimeout(coverTimeout);
-  if (coverSeconds != null) args.push('--cover-timeout', String(coverSeconds));
-  args.push(
-    ...declarationArgs(task),
-    ...(prepareOnly ? ['--prepare-only', 'true'] : []),
-    ...browserArgsFor({ mode: 'write', window, keepTab, trace }),
-  );
-  return args;
+  return appendCommonWriteArgs(args, task, opts);
 }
 
-export function editArgs(task, { prepareOnly = false, keepTab = false, window, uploadTimeout, coverTimeout, trace } = {}) {
-  const args = ['xiaohongshu', 'edit-note', task.source_note_id, '--title', task.title,
-    '--content', task.body, '--topics', task.topics.join(',')];
-  if (Array.isArray(task.required_topics)) {
-    args.push('--required-topics', task.required_topics.length ? task.required_topics.join(',') : '__none__');
-  }
+export function editArgs(task, opts = {}) {
+  const args = ['xiaohongshu', 'edit-note', task.source_note_id, '--title', task.title, '--content', task.body, '--topics', task.topics.join(',')];
   if (task.images.length) args.push('--images', imagePathsArg(task.images));
   if (task.video) args.push('--video', task.video.path);
   if (task.cover) args.push('--cover', task.cover.path);
-  const uploadSeconds = resolveUploadTimeout(uploadTimeout);
-  if (task.video && uploadSeconds != null) args.push('--upload-timeout', String(uploadSeconds));
-  const coverSeconds = resolveCoverTimeout(coverTimeout);
-  if (coverSeconds != null) args.push('--cover-timeout', String(coverSeconds));
-  args.push(
-    ...declarationArgs(task),
-    ...(prepareOnly ? ['--prepare-only', 'true'] : []),
-    ...browserArgsFor({ mode: 'write', window, keepTab, trace }),
-  );
-  return args;
+  return appendCommonWriteArgs(args, task, opts);
 }
 
-export function rowOf(value) { return Array.isArray(value) ? value[0] : value; }
+export const rowOf = (value) => Array.isArray(value) ? value[0] : value;
 
 const IDENTITY_MEM_CACHE = new Map();
-
-function identityCachePath(home = null) {
-  try {
-    const root = home || stateRoot();
-    return root ? path.join(root, 'identity-cache.json') : null;
-  } catch {
-    return null;
-  }
-}
-
-function identityTtlMs() {
+const identityCachePath = (home = null) => { try { const r = home || stateRoot(); return r ? path.join(r, 'identity-cache.json') : null; } catch { return null; } };
+const identityTtlMs = () => {
   const raw = process.env.XHS_OPS_IDENTITY_TTL_SEC;
-  if (raw != null && String(raw).trim() !== '') {
-    const sec = Number(raw);
-    return Number.isFinite(sec) && sec > 0 ? sec * 1000 : 0;
-  }
-  if (process.env.XHS_OPS_OPENCLI_BIN) return 0;
-  return 15 * 60 * 1000;
-}
+  if (raw != null && String(raw).trim() !== '') { const s = Number(raw); return Number.isFinite(s) && s > 0 ? s * 1000 : 0; }
+  return process.env.XHS_OPS_OPENCLI_BIN ? 0 : 15 * 60 * 1000;
+};
 
 export async function invalidateVerifiedIdentity(profile, { home = null } = {}) {
   if (!profile) IDENTITY_MEM_CACHE.clear();
-  else {
-    for (const key of [...IDENTITY_MEM_CACHE.keys()]) {
-      if (key.startsWith(`${profile}:`)) IDENTITY_MEM_CACHE.delete(key);
-    }
-  }
-  const cacheFile = identityCachePath(home);
-  if (!cacheFile) return;
+  else for (const k of [...IDENTITY_MEM_CACHE.keys()]) if (k.startsWith(`${profile}:`)) IDENTITY_MEM_CACHE.delete(k);
+  const file = identityCachePath(home);
+  if (!file) return;
   try {
-    const fsMod = await import('node:fs/promises');
-    const raw = JSON.parse(await fsMod.readFile(cacheFile, 'utf8'));
-    if (!profile) await fsMod.unlink(cacheFile).catch(() => {});
-    else if (raw && typeof raw === 'object') {
-      for (const key of Object.keys(raw)) {
-        if (key.startsWith(`${profile}:`)) delete raw[key];
-      }
-      await fsMod.writeFile(cacheFile, `${JSON.stringify(raw)}\n`, { mode: 0o600 });
+    if (!profile) { await fsp.unlink(file).catch(() => {}); return; }
+    const raw = JSON.parse(await fsp.readFile(file, 'utf8'));
+    if (raw && typeof raw === 'object') {
+      for (const k of Object.keys(raw)) if (k.startsWith(`${profile}:`)) delete raw[k];
+      await fsp.writeFile(file, `${JSON.stringify(raw)}\n`, { mode: 0o600 });
     }
   } catch {}
 }
 
 export async function verifiedIdentity(account, { window, forceRefresh = false, home = null } = {}) {
   const ttlMs = forceRefresh ? 0 : identityTtlMs();
-  const cacheKey = `${account.profile}:${account.userId}`;
-  const nowMs = Date.now();
+  const key = `${account.profile}:${account.userId}`;
+  const now = Date.now();
+  const file = identityCachePath(home);
   if (ttlMs > 0) {
-    const memHit = IDENTITY_MEM_CACHE.get(cacheKey);
-    if (memHit && (nowMs - memHit.verifiedAtMs) < ttlMs) return memHit.identity;
-    const cacheFile = identityCachePath(home);
-    if (cacheFile) {
-      try {
-        const fsMod = await import('node:fs/promises');
-        const disk = JSON.parse(await fsMod.readFile(cacheFile, 'utf8'));
-        const rec = disk?.[cacheKey];
-        if (rec?.identity?.userId === account.userId && (nowMs - Number(rec.verifiedAtMs || 0)) < ttlMs) {
-          IDENTITY_MEM_CACHE.set(cacheKey, rec);
-          return rec.identity;
-        }
-      } catch {}
-    }
+    const mem = IDENTITY_MEM_CACHE.get(key);
+    if (mem && (now - mem.verifiedAtMs) < ttlMs) return mem.identity;
+    if (file) try {
+      const rec = JSON.parse(await fsp.readFile(file, 'utf8'))?.[key];
+      if (rec?.identity?.userId === account.userId && (now - Number(rec.verifiedAtMs || 0)) < ttlMs) { IDENTITY_MEM_CACHE.set(key, rec); return rec.identity; }
+    } catch {}
   }
-  const response = await readAccount(account.profile, { window });
-  const identity = rowOf(response.json);
-  if (response.exitCode !== 0 || identity?.logged_in !== true) {
-    await invalidateVerifiedIdentity(account.profile);
-    throw new Error(response.stderr.trim() || 'Xiaohongshu login required');
-  }
+  const resp = await readAccount(account.profile, { window });
+  const identity = rowOf(resp.json);
+  if (resp.exitCode !== 0 || identity?.logged_in !== true) { await invalidateVerifiedIdentity(account.profile); throw new Error(resp.stderr.trim() || 'Xiaohongshu login required'); }
   if (!identity.userId || String(identity.userId) !== account.userId) {
     await invalidateVerifiedIdentity(account.profile);
     throw new Error(`Account identity mismatch: expected ${account.userId}, observed ${identity?.userId ?? 'unavailable'}`);
   }
   if (ttlMs > 0) {
-    const entry = { identity, verifiedAtMs: nowMs };
-    IDENTITY_MEM_CACHE.set(cacheKey, entry);
-    const cacheFile = identityCachePath(home);
-    if (cacheFile) {
-      try {
-        const fsMod = await import('node:fs/promises');
-        let disk = {};
-        try { disk = JSON.parse(await fsMod.readFile(cacheFile, 'utf8')) || {}; } catch {}
-        disk[cacheKey] = entry;
-        await fsMod.writeFile(cacheFile, `${JSON.stringify(disk)}\n`, { mode: 0o600 });
-      } catch {}
-    }
+    const entry = { identity, verifiedAtMs: now };
+    IDENTITY_MEM_CACHE.set(key, entry);
+    if (file) try {
+      let disk = {};
+      try { disk = JSON.parse(await fsp.readFile(file, 'utf8')) || {}; } catch {}
+      disk[key] = entry;
+      await fsp.writeFile(file, `${JSON.stringify(disk)}\n`, { mode: 0o600 });
+    } catch {}
   }
   return identity;
 }
