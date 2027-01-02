@@ -770,21 +770,13 @@ export async function collectBundleEvaluatedFilesSha256(dirPath, bundleDoc = nul
 
 function auditRule195SurfaceWithPack(text, pack, { surface = 'text', visualSurface = false } = {}) {
   if (!text || !String(text).trim()) return [];
+  if (pack === RAW_PACK) {
+    return auditTextCompliance(text, { profile: 'medical-science', surface, checkMarkdown: false, visualSurface })
+      .filter((v) => !String(v.code || '').startsWith('empty_reference_') && !['title_length_exceeded', 'body_length_exceeded'].includes(v.code));
+  }
   const pTag = pack?.prosody_tag ? compileRule(pack.prosody_tag) : PROSODY_TAG_RE;
   const cleaned = String(text).replace(pTag, (_, word) => word);
   const r195 = pack?.shared_rule195_rules || R195;
-  const inhalantRe = compileRule(r195.inhalant_slang);
-  const controlledRe = compileRule(r195.controlled_substance);
-  const recreationalRe = compileRule(r195.recreational_abuse);
-  const medSupRe = compileRule(r195.medical_superlative);
-  const debunkPreRe = new RegExp(r195.medical_superlative.debunk_prefix_pattern);
-  const debunkSufRe = new RegExp(r195.medical_superlative.debunk_suffix_pattern);
-  const directRules = (r195.direct_rules || []).map((r) => [r.code, compileRule(r)]);
-  const extraTerms = [
-    ...(Array.isArray(pack?.hard_prohibited_terms) ? pack.hard_prohibited_terms : []),
-    ...(Array.isArray(pack?.prohibited_terms) ? pack.prohibited_terms : []),
-  ].map((t) => String(t || '').trim()).filter(Boolean);
-
   const violations = [];
   const seen = new Set();
   const record = (code, matched, snippet) => {
@@ -795,49 +787,36 @@ function auditRule195SurfaceWithPack(text, pack, { surface = 'text', visualSurfa
       violations.push({ surface, code, matched, snippet: cleanSnip });
     }
   };
-
-  for (const match of cleaned.matchAll(inhalantRe)) {
-    const start = Math.max(0, match.index - 10);
-    const end = Math.min(cleaned.length, match.index + match[0].length + 12);
-    record(r195.inhalant_slang.code || 'recreational_inhalant_slang', match[0], cleaned.slice(start, end));
+  for (const match of cleaned.matchAll(compileRule(r195.inhalant_slang))) {
+    record(r195.inhalant_slang.code || 'recreational_inhalant_slang', match[0], cleaned.slice(Math.max(0, match.index - 10), match.index + match[0].length + 12));
   }
-
+  const controlledRe = compileRule(r195.controlled_substance);
+  const recreationalRe = compileRule(r195.recreational_abuse);
   for (const clause of cleaned.split(/[。！？!?\n]+/)) {
     const chem = controlledRe.exec(clause);
-    const party = recreationalRe.exec(clause);
-    if (chem && party) {
-      record('controlled_substance_recreational_framing', chem[0], clause);
-    }
+    if (chem && recreationalRe.exec(clause)) record('controlled_substance_recreational_framing', chem[0], clause);
   }
-
-  for (const match of cleaned.matchAll(medSupRe)) {
+  const debunkPreRe = new RegExp(r195.medical_superlative.debunk_prefix_pattern);
+  const debunkSufRe = new RegExp(r195.medical_superlative.debunk_suffix_pattern);
+  for (const match of cleaned.matchAll(compileRule(r195.medical_superlative))) {
     const prefix = cleaned.slice(Math.max(0, match.index - 22), match.index);
-    const suffix = cleaned.slice(match.index + match[0].length, Math.min(cleaned.length, match.index + match[0].length + 14));
+    const suffix = cleaned.slice(match.index + match[0].length, match.index + match[0].length + 14);
     if (!debunkPreRe.test(prefix) && !debunkSufRe.test(suffix)) {
-      const ctx = cleaned.slice(Math.max(0, match.index - 10), Math.min(cleaned.length, match.index + match[0].length + 10));
-      record(r195.medical_superlative.code || 'unnegated_medical_superlative', match[0], ctx);
+      record(r195.medical_superlative.code || 'unnegated_medical_superlative', match[0], cleaned.slice(Math.max(0, match.index - 10), match.index + match[0].length + 10));
     }
   }
-
-  for (const [code, regex] of directRules) {
-    for (const match of cleaned.matchAll(regex)) {
-      record(code, match[0], match[0]);
-    }
+  for (const r of (r195.direct_rules || [])) {
+    for (const match of cleaned.matchAll(compileRule(r))) record(r.code, match[0], match[0]);
   }
-
   if (visualSurface && r195.visual_surface_rule) {
-    const visRe = compileRule(r195.visual_surface_rule);
-    for (const match of cleaned.matchAll(visRe)) {
+    for (const match of cleaned.matchAll(compileRule(r195.visual_surface_rule))) {
       record(r195.visual_surface_rule.code || 'visual_rule195_violation', match[0], match[0]);
     }
   }
-
-  for (const term of extraTerms) {
-    if (cleaned.includes(term)) {
-      record('prohibited_term', term, term);
-    }
+  for (const term of [...(pack?.hard_prohibited_terms || []), ...(pack?.prohibited_terms || [])]) {
+    const t = String(term || '').trim();
+    if (t && cleaned.includes(t)) record('prohibited_term', t, t);
   }
-
   return violations;
 }
 
