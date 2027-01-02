@@ -1,224 +1,69 @@
 import { getAccount } from './config.mjs';
 import { browserArgsFor, rowOf, runOpencli, verifiedIdentity } from './opencli.mjs';
 
-function unwrapCollectionResponse(response, label) {
-  if (response.exitCode !== 0 || response.json == null) {
-    const err = new Error(response.stderr?.trim() || `${label} failed`);
-    err.code = response.timedOut ? 'adapter_timeout' : 'collections_command_failed';
-    throw err;
-  }
-  return rowOf(response.json);
-}
-
-function normalizeNoteIds(notes) {
-  const noteList = (Array.isArray(notes) ? notes : String(notes || '').split(','))
-    .map(s => String(s).trim())
-    .filter(Boolean);
-  if (!noteList.length) throw new Error('At least one 24-character note ID is required');
-  for (const id of noteList) {
-    if (!/^[a-f0-9]{24}$/i.test(id)) throw new Error(`Invalid 24-character note ID: ${id}`);
-  }
-  return noteList.map(id => id.toLowerCase());
-}
-
-export async function listCollections(alias, { withNotes = false, window = 'background', home } = {}) {
+const unwrap = (res, label) => {
+  if (res.exitCode !== 0 || res.json == null) throw Object.assign(new Error(res.stderr?.trim() || `${label} failed`), { code: res.timedOut ? 'adapter_timeout' : 'collections_command_failed' });
+  return rowOf(res.json);
+};
+const normalizeNoteIds = (notes) => {
+  const list = (Array.isArray(notes) ? notes : String(notes || '').split(',')).map((s) => String(s).trim()).filter(Boolean);
+  if (!list.length) throw new Error('At least one 24-character note ID is required');
+  for (const id of list) if (!/^[a-f0-9]{24}$/i.test(id)) throw new Error(`Invalid 24-character note ID: ${id}`);
+  return list.map((id) => id.toLowerCase());
+};
+async function callCollections(alias, cmd, extraArgs, { mode = 'write', window = 'background', home, timeoutMs = 180_000, label, checkOk = false }) {
   const account = getAccount(alias);
   await verifiedIdentity(account, { window, home });
-  const res = await runOpencli([
-    'xiaohongshu', 'steward-collections', 'list',
-    '--user-id', account.userId,
-    ...(withNotes ? ['--with-notes', 'true'] : []),
-    ...browserArgsFor({ mode: 'read', window }),
-  ], { profile: account.profile, timeoutMs: withNotes ? 240_000 : 120_000 });
-  return { ok: true, account: alias, ...unwrapCollectionResponse(res, 'Collections list') };
+  const payload = unwrap(await runOpencli(['xiaohongshu', 'steward-collections', cmd, '--user-id', account.userId, ...extraArgs, ...browserArgsFor({ mode, window })], { profile: account.profile, timeoutMs }), label);
+  return { ok: checkOk ? payload?.ok !== false : true, account: alias, ...payload };
+}
+async function mutateCollectionNotes(alias, cmd, { collection = '', notes = [], plan = null, batchSize = 20, delayMs = 600, window = 'background', home } = {}) {
+  const bs = Math.max(1, Math.min(50, Number(batchSize) || 20)), dm = Math.max(200, Number(delayMs) || 600);
+  let targetArgs, totalNotes;
+  if (plan != null) {
+    const raw = typeof plan === 'string' ? JSON.parse(plan) : plan;
+    const list = Array.isArray(raw) ? raw : (raw.steps || raw.items || []);
+    if (!list.length) throw new Error(`Collection ${cmd} plan must contain at least one step`);
+    const norm = list.map((it) => ({ collection: String(it.collection || it.collectionId || '').trim(), notes: normalizeNoteIds(it.notes) }));
+    totalNotes = norm.reduce((s, it) => s + it.notes.length, 0);
+    targetArgs = ['--plan', JSON.stringify(norm)];
+  } else {
+    if (!String(collection || '').trim()) throw new Error('A target collection ID or title is required');
+    const noteList = normalizeNoteIds(notes);
+    totalNotes = noteList.length;
+    targetArgs = ['--collection', String(collection).trim(), '--notes', noteList.join(',')];
+  }
+  const batches = Math.max(1, Math.ceil(totalNotes / bs));
+  return callCollections(alias, cmd, [...targetArgs, '--batch-size', String(bs), '--delay-ms', String(dm)], { window, home, timeoutMs: Math.max(120_000, batches * (dm + 6000)), label: `Collections ${cmd}`, checkOk: true });
 }
 
-export async function listCollectionNotes(alias, { collection, window = 'background', home } = {}) {
+export const listCollections = (alias, { withNotes = false, window = 'background', home } = {}) =>
+  callCollections(alias, 'list', withNotes ? ['--with-notes', 'true'] : [], { mode: 'read', window, home, timeoutMs: withNotes ? 240_000 : 120_000, label: 'Collections list' });
+
+export const listCollectionNotes = (alias, { collection, window = 'background', home } = {}) => {
   if (!String(collection || '').trim()) throw new Error('A collection ID or title is required');
-  const account = getAccount(alias);
-  await verifiedIdentity(account, { window, home });
-  const res = await runOpencli([
-    'xiaohongshu', 'steward-collections', 'notes',
-    '--user-id', account.userId,
-    '--collection', String(collection).trim(),
-    ...browserArgsFor({ mode: 'read', window }),
-  ], { profile: account.profile, timeoutMs: 180_000 });
-  return { ok: true, account: alias, ...unwrapCollectionResponse(res, 'Collection notes') };
-}
+  return callCollections(alias, 'notes', ['--collection', String(collection).trim()], { mode: 'read', window, home, timeoutMs: 180_000, label: 'Collection notes' });
+};
 
-export async function ensureCollections(alias, {
-  title = '',
-  desc = '',
-  collectionId = '',
-  legacyCollectionId = '',
-  specs = null,
-  deleteEmptyUnlisted = false,
-  window = 'background',
-  home,
-} = {}) {
-  const account = getAccount(alias);
-  await verifiedIdentity(account, { window, home });
-  const args = [
-    'xiaohongshu', 'steward-collections', 'ensure',
-    '--user-id', account.userId,
+export const ensureCollections = (alias, { title = '', desc = '', collectionId = '', legacyCollectionId = '', specs = null, deleteEmptyUnlisted = false, window = 'background', home } = {}) =>
+  callCollections(alias, 'ensure', [
     ...(specs != null ? ['--specs', typeof specs === 'string' ? specs : JSON.stringify(specs)] : []),
-    ...(title ? ['--title', String(title)] : []),
-    ...(desc ? ['--desc', String(desc)] : []),
+    ...(title ? ['--title', String(title)] : []), ...(desc ? ['--desc', String(desc)] : []),
     ...(collectionId ? ['--collection-id', String(collectionId)] : []),
     ...(legacyCollectionId ? ['--legacy-collection-id', String(legacyCollectionId)] : []),
     ...(deleteEmptyUnlisted ? ['--delete-empty-unlisted', 'true'] : []),
-    ...browserArgsFor({ mode: 'write', window }),
-  ];
-  const res = await runOpencli(args, { profile: account.profile, timeoutMs: 240_000 });
-  return { ok: true, account: alias, ...unwrapCollectionResponse(res, 'Collections ensure') };
-}
+  ], { window, home, timeoutMs: 240_000, label: 'Collections ensure' });
 
-export async function assignCollectionNotes(alias, {
-  collection = '',
-  notes = [],
-  plan = null,
-  batchSize = 20,
-  delayMs = 600,
-  window = 'background',
-  home,
-} = {}) {
-  const account = getAccount(alias);
-  await verifiedIdentity(account, { window, home });
-  let args;
-  let totalNotes = 0;
-  if (plan != null) {
-    const steps = typeof plan === 'string' ? JSON.parse(plan) : plan;
-    const list = Array.isArray(steps) ? steps : (steps.steps || steps.items || []);
-    if (!list.length) throw new Error('Collection assign plan must contain at least one step');
-    const normalizedPlan = list.map(item => ({
-      collection: String(item.collection || item.collectionId || '').trim(),
-      notes: normalizeNoteIds(item.notes),
-    }));
-    totalNotes = normalizedPlan.reduce((sum, s) => sum + s.notes.length, 0);
-    args = [
-      'xiaohongshu', 'steward-collections', 'assign',
-      '--user-id', account.userId,
-      '--plan', JSON.stringify(normalizedPlan),
-      '--batch-size', String(Math.max(1, Math.min(50, Number(batchSize) || 20))),
-      '--delay-ms', String(Math.max(200, Number(delayMs) || 600)),
-      ...browserArgsFor({ mode: 'write', window }),
-    ];
-  } else {
-    if (!String(collection || '').trim()) throw new Error('A target collection ID or title is required');
-    const noteList = normalizeNoteIds(notes);
-    totalNotes = noteList.length;
-    args = [
-      'xiaohongshu', 'steward-collections', 'assign',
-      '--user-id', account.userId,
-      '--collection', String(collection).trim(),
-      '--notes', noteList.join(','),
-      '--batch-size', String(Math.max(1, Math.min(50, Number(batchSize) || 20))),
-      '--delay-ms', String(Math.max(200, Number(delayMs) || 600)),
-      ...browserArgsFor({ mode: 'write', window }),
-    ];
-  }
-  const batches = Math.max(1, Math.ceil(totalNotes / Math.max(1, Number(batchSize) || 20)));
-  const res = await runOpencli(args, {
-    profile: account.profile,
-    timeoutMs: Math.max(120_000, batches * (Number(delayMs) + 6000)),
-  });
-  const payload = unwrapCollectionResponse(res, 'Collections assign');
-  return { ok: payload?.ok !== false, account: alias, ...payload };
-}
+export const assignCollectionNotes = (alias, opts = {}) => mutateCollectionNotes(alias, 'assign', opts);
+export const removeCollectionNotes = (alias, opts = {}) => mutateCollectionNotes(alias, 'remove', opts);
 
-export async function removeCollectionNotes(alias, {
-  collection = '',
-  notes = [],
-  plan = null,
-  batchSize = 20,
-  delayMs = 600,
-  window = 'background',
-  home,
-} = {}) {
-  const account = getAccount(alias);
-  await verifiedIdentity(account, { window, home });
-  let args;
-  let totalNotes = 0;
-  if (plan != null) {
-    const steps = typeof plan === 'string' ? JSON.parse(plan) : plan;
-    const list = Array.isArray(steps) ? steps : (steps.steps || steps.items || []);
-    if (!list.length) throw new Error('Collection remove plan must contain at least one step');
-    const normalizedPlan = list.map(item => ({
-      collection: String(item.collection || item.collectionId || '').trim(),
-      notes: normalizeNoteIds(item.notes),
-    }));
-    totalNotes = normalizedPlan.reduce((sum, s) => sum + s.notes.length, 0);
-    args = [
-      'xiaohongshu', 'steward-collections', 'remove',
-      '--user-id', account.userId,
-      '--plan', JSON.stringify(normalizedPlan),
-      '--batch-size', String(Math.max(1, Math.min(50, Number(batchSize) || 20))),
-      '--delay-ms', String(Math.max(200, Number(delayMs) || 600)),
-      ...browserArgsFor({ mode: 'write', window }),
-    ];
-  } else {
-    if (!String(collection || '').trim()) throw new Error('A target collection ID or title is required');
-    const noteList = normalizeNoteIds(notes);
-    totalNotes = noteList.length;
-    args = [
-      'xiaohongshu', 'steward-collections', 'remove',
-      '--user-id', account.userId,
-      '--collection', String(collection).trim(),
-      '--notes', noteList.join(','),
-      '--batch-size', String(Math.max(1, Math.min(50, Number(batchSize) || 20))),
-      '--delay-ms', String(Math.max(200, Number(delayMs) || 600)),
-      ...browserArgsFor({ mode: 'write', window }),
-    ];
-  }
-  const batches = Math.max(1, Math.ceil(totalNotes / Math.max(1, Number(batchSize) || 20)));
-  const res = await runOpencli(args, {
-    profile: account.profile,
-    timeoutMs: Math.max(120_000, batches * (Number(delayMs) + 6000)),
-  });
-  const payload = unwrapCollectionResponse(res, 'Collections remove');
-  return { ok: payload?.ok !== false, account: alias, ...payload };
-}
-
-export async function deleteCollections(alias, {
-  collections = [],
-  force = false,
-  window = 'background',
-  home,
-} = {}) {
-  const list = (Array.isArray(collections) ? collections : String(collections || '').split(','))
-    .map(s => String(s).trim())
-    .filter(Boolean);
+export const deleteCollections = (alias, { collections = [], force = false, window = 'background', home } = {}) => {
+  const list = (Array.isArray(collections) ? collections : String(collections || '').split(',')).map((s) => String(s).trim()).filter(Boolean);
   if (!list.length) throw new Error('At least one collection ID or title is required for delete');
-  const account = getAccount(alias);
-  await verifiedIdentity(account, { window, home });
-  const res = await runOpencli([
-    'xiaohongshu', 'steward-collections', 'delete',
-    '--user-id', account.userId,
-    '--collection', list.join(','),
-    ...(force ? ['--force', 'true'] : []),
-    ...browserArgsFor({ mode: 'write', window }),
-  ], { profile: account.profile, timeoutMs: 240_000 });
-  const payload = unwrapCollectionResponse(res, 'Collections delete');
-  return { ok: payload?.ok !== false, account: alias, ...payload };
-}
+  return callCollections(alias, 'delete', ['--collection', list.join(','), ...(force ? ['--force', 'true'] : [])], { window, home, timeoutMs: 240_000, label: 'Collections delete', checkOk: true });
+};
 
-export async function sortCollectionNotes(alias, {
-  collection,
-  notes = [],
-  window = 'background',
-  home,
-} = {}) {
+export const sortCollectionNotes = (alias, { collection, notes = [], window = 'background', home } = {}) => {
   if (!String(collection || '').trim()) throw new Error('A target collection ID or title is required');
-  const noteList = normalizeNoteIds(notes);
-  const account = getAccount(alias);
-  await verifiedIdentity(account, { window, home });
-  const res = await runOpencli([
-    'xiaohongshu', 'steward-collections', 'sort',
-    '--user-id', account.userId,
-    '--collection', String(collection).trim(),
-    '--notes', noteList.join(','),
-    ...browserArgsFor({ mode: 'write', window }),
-  ], { profile: account.profile, timeoutMs: 180_000 });
-  const payload = unwrapCollectionResponse(res, 'Collections sort');
-  return { ok: payload?.ok !== false, account: alias, ...payload };
-}
+  return callCollections(alias, 'sort', ['--collection', String(collection).trim(), '--notes', normalizeNoteIds(notes).join(',')], { window, home, timeoutMs: 180_000, label: 'Collections sort', checkOk: true });
+};

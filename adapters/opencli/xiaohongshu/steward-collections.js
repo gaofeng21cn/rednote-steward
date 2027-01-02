@@ -1,323 +1,92 @@
-/**
- * Xiaohongshu Creator Note Collections (创作者合集) OpenCLI Adapter.
- *
- * Manages profile-homepage creator collections (`/api/sns/v1/note/collection/pc/*`)
- * through the logged-in Creator Center web session with lock-screen immunity
- * (`lockfree.mjs`) and deterministic tab cleanup (`owned-tab.mjs`).
- *
- * Platform constraints verified against Creator Center Webpack runtime:
- * - Regular note collections (`type: 0`) accept both `normal` (carousel) and `video` notes,
- *   render directly on the creator profile homepage (`笔记` tab top bar), and have no
- *   private/hide visibility toggle.
- * - `name` <= 20 Unicode characters; `desc` <= 50 Unicode characters (`type: 0`).
- * - `add_note`, `remove_note`, and `sorting_note` accept comma-separated `noteIds`.
- */
-import * as fs from 'node:fs';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { ArgumentError, CommandExecutionError } from '@jackwener/opencli/errors';
-import { ensureLockFreePage, pumpCompositorFrame } from './lockfree.mjs';
 import { withOwnedTabCleanup } from './owned-tab.mjs';
+import { CREATOR_HOST, CREATOR_ORIGIN, EDITH_ORIGIN, csvList, isRateLimited, parseJsonOption, sleep, unicodeLen, waitForWebpack } from './shared-dom.mjs';
 
-const CREATOR_HOST = ['creator', 'xiaohongshu', 'com'].join('.');
-const CREATOR_ORIGIN = ['https', '://', CREATOR_HOST].join('');
-const EDITH_ORIGIN = ['https', '://', ['edith', 'xiaohongshu', 'com'].join('.')].join('');
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function unicodeLength(value) {
-  return [...String(value ?? '')].length;
-}
-
-function parseJsonOption(raw, label) {
-  const text = String(raw ?? '').trim();
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    if (fs.existsSync(text)) {
-      return JSON.parse(fs.readFileSync(text, 'utf8'));
-    }
-    throw new ArgumentError(`${label} must be valid JSON or a readable JSON file path`);
-  }
-}
-
-function validateCollectionMeta(title, desc) {
+const API = '/api/sns/v1/note/collection/pc';
+const validateMeta = (title, desc) => {
   if (!title) throw new ArgumentError('Collection title is required');
-  if (unicodeLength(title) > 20) {
-    throw new ArgumentError(`Collection title "${title}" exceeds 20 characters (${unicodeLength(title)})`);
-  }
-  if (desc && unicodeLength(desc) > 50) {
-    throw new ArgumentError(`Collection description for "${title}" exceeds 50 characters (${unicodeLength(desc)})`);
-  }
-}
+  if (unicodeLen(title) > 20) throw new ArgumentError(`Collection title "${title}" exceeds 20 characters (${unicodeLen(title)})`);
+  if (desc && unicodeLen(desc) > 50) throw new ArgumentError(`Collection description for "${title}" exceeds 50 characters (${unicodeLen(desc)})`);
+};
 
-async function initCollectionApi(page) {
-  const publishUrl = `${CREATOR_ORIGIN}/publish/publish?source=official`;
-  await page.goto(publishUrl);
-  await ensureLockFreePage(page, { force: true });
-  await page.wait({ time: 2.2 });
-  await pumpCompositorFrame(page);
+const initCollectionApi = (page) => waitForWebpack(page, {
+  url: `${CREATOR_ORIGIN}/publish/publish?source=official`, chunkGlobal: 'webpackChunkugc',
+  label: 'Xiaohongshu Creator Collection web client', waitSec: 1.8,
+  initExpr: `window.webpackChunkugc.push([[Symbol()],{},req=>{
+    try{const h=req(21069);if(h?.LV?.get&&h?.LV?.post)window.__stewardCollectionHttp=h.LV;}catch{}
+    try{const o=req(58494);if(typeof o?.pG==='function'){const u=String(o.pG()||'').trim();if(u.startsWith('http'))window.__stewardCollectionOrigin=u;}}catch{}
+    if((!window.__stewardCollectionHttp||!window.__stewardCollectionOrigin)&&req?.m)for(const id of Object.keys(req.m))try{
+      const m=req(id);
+      if(!window.__stewardCollectionHttp&&m?.LV?.get&&m?.LV?.post)window.__stewardCollectionHttp=m.LV;
+      if(!window.__stewardCollectionOrigin&&typeof m?.pG==='function'){const u=String(m.pG()||'').trim();if(u.startsWith('http')&&u.includes('edith'))window.__stewardCollectionOrigin=u;}
+      if(window.__stewardCollectionHttp&&window.__stewardCollectionOrigin)break;
+    }catch{}
+  }]);if(!window.__stewardCollectionOrigin)window.__stewardCollectionOrigin=${JSON.stringify(EDITH_ORIGIN)};return{ok:Boolean(window.__stewardCollectionHttp),origin:window.__stewardCollectionOrigin||'',href};`,
+});
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const ready = await page.evaluate(`((fallbackOrigin) => {
-      const href = String(location.href || '');
-      if (/\\/login/i.test(href)) return { ok: false, authRequired: true, href };
-      if (!Array.isArray(window.webpackChunkugc)) {
-        return { ok: false, error: 'webpackChunkugc unavailable', href };
-      }
-      window.webpackChunkugc.push([[Symbol()], {}, (req) => {
-        try {
-          const mHttp = req(21069);
-          if (mHttp && mHttp.LV && typeof mHttp.LV.get === 'function' && typeof mHttp.LV.post === 'function') {
-            window.__stewardCollectionHttp = mHttp.LV;
-          }
-        } catch {}
-        try {
-          const mOrigin = req(58494);
-          if (mOrigin && typeof mOrigin.pG === 'function') {
-            const resolved = String(mOrigin.pG() || '').trim();
-            if (resolved.startsWith('http')) window.__stewardCollectionOrigin = resolved;
-          }
-        } catch {}
-        if ((!window.__stewardCollectionHttp || !window.__stewardCollectionOrigin) && req && req.m) {
-          for (const id of Object.keys(req.m)) {
-            try {
-              const mod = req(id);
-              if (!window.__stewardCollectionHttp && mod && mod.LV && typeof mod.LV.get === 'function' && typeof mod.LV.post === 'function') {
-                window.__stewardCollectionHttp = mod.LV;
-              }
-              if (!window.__stewardCollectionOrigin && mod && typeof mod.pG === 'function') {
-                const cand = String(mod.pG() || '').trim();
-                if (cand.startsWith('http') && cand.includes('edith')) {
-                  window.__stewardCollectionOrigin = cand;
-                }
-              }
-              if (window.__stewardCollectionHttp && window.__stewardCollectionOrigin) break;
-            } catch {}
-          }
-        }
-      }]);
-      if (!window.__stewardCollectionOrigin) window.__stewardCollectionOrigin = fallbackOrigin;
-      return {
-        ok: Boolean(window.__stewardCollectionHttp),
-        origin: window.__stewardCollectionOrigin || '',
-        href,
-      };
-    })(${JSON.stringify(EDITH_ORIGIN)})`);
+const postCol = (page, ep, body) => page.evaluate(`(async (p)=>{return await window.__stewardCollectionHttp.post(window.__stewardCollectionOrigin+'${API}/'+p.ep,p.body,{transform:true});})(${JSON.stringify({ ep, body })})`);
 
-    if (ready?.authRequired) {
-      throw new CommandExecutionError('Creator Center session is not signed in (auth_required)');
+const fetchCollectionNotes = async (page, cid) => {
+  const res = await page.evaluate(`(async (id)=>{
+    const http=window.__stewardCollectionHttp,o=window.__stewardCollectionOrigin,items=[],noteIds=[],seen=new Set();let cursor='';
+    for(let r=0;r<60;r+=1){
+      const d=await http.get(o+'${API}/list_note_v2',{params:cursor?{collectionId:id,cursor}:{collectionId:id},transform:true});
+      const list=Array.isArray(d?.items)?d.items:[];let add=0;
+      for(const n of list){const nid=String(n?.id||n?.noteId||'').trim();if(!nid||seen.has(nid))continue;seen.add(nid);noteIds.push(nid);items.push({id:nid,title:String(n?.title||'').trim(),type:String(n?.type||'').trim(),time:n?.time??null});add+=1;}
+      const down=String(d?.downCursor||'').trim();if(!down||down===cursor||!list.length||!add)break;cursor=down;
     }
-    if (ready?.ok) return;
-    if (attempt === 0) {
-      await page.wait({ time: 1.8 });
-      await pumpCompositorFrame(page);
-    }
-  }
-  throw new CommandExecutionError('Unable to initialize Xiaohongshu Creator Collection web client; confirm Creator Center is signed in');
-}
+    return{items,noteIds};
+  })(${JSON.stringify(cid)})`);
+  return { items: Array.isArray(res?.items) ? res.items : [], noteIds: Array.isArray(res?.noteIds) ? res.noteIds : [] };
+};
 
-async function fetchAllCollections(page, { includeDetails = true, withNotes = false } = {}) {
-  const collections = await page.evaluate(`(async (opts) => {
-    const http = window.__stewardCollectionHttp;
-    const origin = window.__stewardCollectionOrigin;
-    const rawList = [];
-    const seen = new Set();
-    let cursor = '';
-    for (let round = 0; round < 15; round += 1) {
-      const params = cursor ? { cursor: String(cursor) } : {};
-      const res = await http.get(origin + '/api/sns/v1/note/collection/pc/list', { params, transform: true });
-      const arr = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res.items : []);
-      if (!arr.length) break;
-      let added = 0;
-      for (const item of arr) {
-        const cid = String(item?.id || item?.collectionId || '').trim();
-        if (!cid || cid === 'create_collection' || seen.has(cid)) continue;
-        seen.add(cid);
-        rawList.push(item);
-        added += 1;
-      }
-      const nextCursor = String(arr[arr.length - 1]?.cursor || '').trim();
-      if (!nextCursor || nextCursor === cursor || added === 0) break;
-      cursor = nextCursor;
+const fetchAllCollections = async (page, { includeDetails = true, withNotes = false } = {}) => {
+  const res = await page.evaluate(`(async (opts)=>{
+    const http=window.__stewardCollectionHttp,o=window.__stewardCollectionOrigin,raw=[],seen=new Set();let cursor='';
+    for(let r=0;r<15;r+=1){
+      const d=await http.get(o+'${API}/list',{params:cursor?{cursor}:{},transform:true});
+      const arr=Array.isArray(d)?d:(Array.isArray(d?.items)?d.items:[]);if(!arr.length)break;let add=0;
+      for(const it of arr){const cid=String(it?.id||it?.collectionId||'').trim();if(!cid||cid==='create_collection'||seen.has(cid))continue;seen.add(cid);raw.push(it);add+=1;}
+      const nc=String(arr[arr.length-1]?.cursor||'').trim();if(!nc||nc===cursor||!add)break;cursor=nc;
     }
-
-    const detailed = rawList.map((item) => ({
-      id: String(item?.id || item?.collectionId || '').trim(),
-      name: String(item?.name || '').trim(),
-      desc: String(item?.desc || '').trim(),
-      noteNum: Number(item?.noteNum || 0),
-      viewNum: Number(item?.viewNum || 0),
-      type: Number(item?.type || 0),
-      paid: Number(item?.paid || 0),
-      shareLink: String(item?.shareInfo?.shareLink || '').trim(),
+    const list=raw.map(it=>({id:String(it?.id||it?.collectionId||'').trim(),name:String(it?.name||'').trim(),desc:String(it?.desc||'').trim(),noteNum:Number(it?.noteNum||0),viewNum:Number(it?.viewNum||0),type:Number(it?.type||0),paid:Number(it?.paid||0),shareLink:String(it?.shareInfo?.shareLink||'').trim()}));
+    if(opts.includeDetails)for(let i=0;i<list.length;i+=4)await Promise.all(list.slice(i,i+4).map(async e=>{try{const inf=await http.get(o+'${API}/info',{params:{collectionId:e.id},transform:true});if(inf&&typeof inf==='object'){e.name=String(inf.name??e.name).trim();e.desc=String(inf.desc??e.desc).trim();e.noteNum=Number(inf.noteNum??e.noteNum??0);e.viewNum=Number(inf.viewNum??e.viewNum??0);e.type=Number(inf.type??e.type??0);e.paid=Number(inf.paid??e.paid??0);e.shareLink=String(inf.shareInfo?.shareLink||e.shareLink||'').trim();}}catch{}}));
+    if(opts.withNotes)for(let i=0;i<list.length;i+=3)await Promise.all(list.slice(i,i+3).map(async e=>{
+      const items=[],noteIds=[],ns=new Set();let c='';
+      for(let p=0;p<60;p+=1){const d=await http.get(o+'${API}/list_note_v2',{params:c?{collectionId:e.id,cursor:c}:{collectionId:e.id},transform:true});const ls=Array.isArray(d?.items)?d.items:[];let add=0;for(const n of ls){const nid=String(n?.id||n?.noteId||'').trim();if(!nid||ns.has(nid))continue;ns.add(nid);noteIds.push(nid);items.push({id:nid,title:String(n?.title||'').trim(),type:String(n?.type||'').trim(),time:n?.time??null});add+=1;}const down=String(d?.downCursor||'').trim();if(!down||down===c||!ls.length||!add)break;c=down;}
+      e.noteIds=noteIds;e.items=items;e.noteNum=noteIds.length;
     }));
-
-    if (opts.includeDetails) {
-      for (let i = 0; i < detailed.length; i += 4) {
-        const slice = detailed.slice(i, i + 4);
-        await Promise.all(slice.map(async (entry) => {
-          try {
-            const info = await http.get(origin + '/api/sns/v1/note/collection/pc/info', {
-              params: { collectionId: entry.id },
-              transform: true,
-            });
-            if (info && typeof info === 'object') {
-              entry.name = String(info.name ?? entry.name).trim();
-              entry.desc = String(info.desc ?? entry.desc).trim();
-              entry.noteNum = Number(info.noteNum ?? entry.noteNum ?? 0);
-              entry.viewNum = Number(info.viewNum ?? entry.viewNum ?? 0);
-              entry.type = Number(info.type ?? entry.type ?? 0);
-              entry.paid = Number(info.paid ?? entry.paid ?? 0);
-              entry.shareLink = String(info.shareInfo?.shareLink || entry.shareLink || '').trim();
-            }
-          } catch {}
-        }));
-      }
-    }
-
-    if (opts.withNotes) {
-      for (let i = 0; i < detailed.length; i += 3) {
-        const slice = detailed.slice(i, i + 3);
-        await Promise.all(slice.map(async (entry) => {
-          const items = [];
-          const noteIds = [];
-          const noteSeen = new Set();
-          let nCursor = '';
-          for (let pageIdx = 0; pageIdx < 60; pageIdx += 1) {
-            const params = nCursor ? { collectionId: entry.id, cursor: nCursor } : { collectionId: entry.id };
-            const nRes = await http.get(origin + '/api/sns/v1/note/collection/pc/list_note_v2', {
-              params,
-              transform: true,
-            });
-            const list = Array.isArray(nRes?.items) ? nRes.items : [];
-            let pageAdded = 0;
-            for (const n of list) {
-              const nid = String(n?.id || n?.noteId || '').trim();
-              if (!nid || noteSeen.has(nid)) continue;
-              noteSeen.add(nid);
-              noteIds.push(nid);
-              items.push({
-                id: nid,
-                title: String(n?.title || '').trim(),
-                type: String(n?.type || '').trim(),
-                time: n?.time ?? null,
-              });
-              pageAdded += 1;
-            }
-            const down = String(nRes?.downCursor || '').trim();
-            if (!down || down === nCursor || list.length === 0 || pageAdded === 0) break;
-            nCursor = down;
-          }
-          entry.noteIds = noteIds;
-          entry.items = items;
-          entry.noteNum = noteIds.length;
-        }));
-      }
-    }
-
-    return detailed;
+    return list;
   })(${JSON.stringify({ includeDetails, withNotes })})`);
-  return Array.isArray(collections) ? collections : [];
-}
+  return Array.isArray(res) ? res : [];
+};
 
-async function fetchCollectionNotes(page, collectionId) {
-  const res = await page.evaluate(`(async (cid) => {
-    const http = window.__stewardCollectionHttp;
-    const origin = window.__stewardCollectionOrigin;
-    const items = [];
-    const noteIds = [];
-    const seen = new Set();
-    let cursor = '';
-    for (let round = 0; round < 60; round += 1) {
-      const params = cursor ? { collectionId: cid, cursor } : { collectionId: cid };
-      const data = await http.get(origin + '/api/sns/v1/note/collection/pc/list_note_v2', {
-        params,
-        transform: true,
-      });
-      const list = Array.isArray(data?.items) ? data.items : [];
-      let added = 0;
-      for (const n of list) {
-        const nid = String(n?.id || n?.noteId || '').trim();
-        if (!nid || seen.has(nid)) continue;
-        seen.add(nid);
-        noteIds.push(nid);
-        items.push({
-          id: nid,
-          title: String(n?.title || '').trim(),
-          type: String(n?.type || '').trim(),
-          time: n?.time ?? null,
-        });
-        added += 1;
-      }
-      const down = String(data?.downCursor || '').trim();
-      if (!down || down === cursor || list.length === 0 || added === 0) break;
-      cursor = down;
-    }
-    return { items, noteIds };
-  })(${JSON.stringify(collectionId)})`);
-  return {
-    items: Array.isArray(res?.items) ? res.items : [],
-    noteIds: Array.isArray(res?.noteIds) ? res.noteIds : [],
-  };
-}
+const mutateNotes = (page, endpoint, collectionId, noteIds) => page.evaluate(`(async (p)=>{
+  const rl=${isRateLimited.toString()};
+  try{await window.__stewardCollectionHttp.post(window.__stewardCollectionOrigin+'${API}/'+p.endpoint,{collectionId:p.collectionId,noteIds:p.noteIds.join(',')},{transform:true});return{ok:true};}
+  catch(e){const m=String(e?.msg||e?.message||e||''),c=Number(e?.code||0);return rl(c,m)?{ok:false,rateLimited:{stage:p.endpoint,collectionId:p.collectionId,code:c,message:m}}:{ok:false,code:c,error:m.slice(0,180)};}
+})(${JSON.stringify({ endpoint, collectionId, noteIds })})`);
 
-async function mutateCollectionNotesBatch(page, endpoint, collectionId, noteIdsBatch) {
-  return await page.evaluate(`(async (payload) => {
-    const http = window.__stewardCollectionHttp;
-    const origin = window.__stewardCollectionOrigin;
-    try {
-      await http.post(origin + '/api/sns/v1/note/collection/pc/' + payload.endpoint, {
-        collectionId: payload.collectionId,
-        noteIds: payload.noteIds.join(','),
-      }, { transform: true });
-      return { ok: true };
-    } catch (err) {
-      const msg = String(err?.msg || err?.message || err || '');
-      const code = Number(err?.code || 0);
-      if (code === 300012 || code === -9100 || /频繁|限制|风控|稍后/.test(msg)) {
-        return { ok: false, rateLimited: { stage: payload.endpoint, collectionId: payload.collectionId, code, message: msg } };
-      }
-      return { ok: false, code, error: msg.slice(0, 180) };
-    }
-  })(${JSON.stringify({ endpoint, collectionId, noteIds: noteIdsBatch })})`);
-}
-
-async function runBatchedNoteMutation(page, { endpoint, collectionId, noteIds, batchSize = 20, delayMs = 600 }) {
-  const succeeded = [];
-  const skipped = [];
-  let rateLimited = null;
+async function runBatched(page, { endpoint, collectionId, noteIds, batchSize = 20, delayMs = 600 }) {
+  const succeeded = [], skipped = []; let rateLimited = null;
   const size = Math.max(1, Math.min(50, Number(batchSize) || 20));
-
-  for (let offset = 0; offset < noteIds.length; offset += size) {
-    const chunk = noteIds.slice(offset, offset + size);
-    const step = await mutateCollectionNotesBatch(page, endpoint, collectionId, chunk);
-    if (step?.rateLimited) {
-      rateLimited = step.rateLimited;
-      break;
-    }
-    if (step?.ok) {
-      succeeded.push(...chunk);
-    } else if (chunk.length === 1) {
-      skipped.push({ noteId: chunk[0], code: step?.code || 0, error: step?.error || 'mutation_failed' });
-    } else {
+  for (let off = 0; off < noteIds.length; off += size) {
+    const chunk = noteIds.slice(off, off + size);
+    const step = await mutateNotes(page, endpoint, collectionId, chunk);
+    if (step?.rateLimited) { rateLimited = step.rateLimited; break; }
+    if (step?.ok) succeeded.push(...chunk);
+    else if (chunk.length === 1) skipped.push({ noteId: chunk[0], code: step?.code || 0, error: step?.error || 'mutation_failed' });
+    else {
       for (const nid of chunk) {
-        const single = await mutateCollectionNotesBatch(page, endpoint, collectionId, [nid]);
-        if (single?.rateLimited) {
-          rateLimited = single.rateLimited;
-          break;
-        }
-        if (single?.ok) succeeded.push(nid);
-        else skipped.push({ noteId: nid, code: single?.code || 0, error: single?.error || 'mutation_failed' });
+        const s = await mutateNotes(page, endpoint, collectionId, [nid]);
+        if (s?.rateLimited) { rateLimited = s.rateLimited; break; }
+        s?.ok ? succeeded.push(nid) : skipped.push({ noteId: nid, code: s?.code || 0, error: s?.error || 'mutation_failed' });
         await sleep(220);
       }
       if (rateLimited) break;
     }
-    if (offset + size < noteIds.length) {
-      await sleep(Math.max(200, Number(delayMs) || 600) + Math.floor(Math.random() * 180));
-    }
+    if (off + size < noteIds.length) await sleep(Math.max(200, Number(delayMs) || 600) + Math.floor(Math.random() * 180));
   }
   return { succeeded, skipped, rateLimited };
 }
@@ -326,352 +95,114 @@ export async function runStewardCollections(page, kwargs) {
   const action = String(kwargs.action || 'list').trim().toLowerCase();
   const userId = String(kwargs['user-id'] || '').trim();
   if (!userId) throw new ArgumentError('--user-id is required for steward-collections');
-  if (!['list', 'notes', 'ensure', 'assign', 'remove', 'delete', 'sort'].includes(action)) {
-    throw new ArgumentError(`Unsupported steward-collections action "${action}"; expected list, notes, ensure, assign, remove, delete or sort`);
-  }
-
+  if (!['list', 'notes', 'ensure', 'assign', 'remove', 'delete', 'sort'].includes(action)) throw new ArgumentError(`Unsupported steward-collections action "${action}"; expected list, notes, ensure, assign, remove, delete or sort`);
   await initCollectionApi(page);
-  const withNotes = kwargs['with-notes'] === true || kwargs['with-notes'] === 'true';
-  let liveCollections = await fetchAllCollections(page, {
-    includeDetails: true,
-    withNotes: action === 'list' && withNotes,
-  });
+  let live = await fetchAllCollections(page, { includeDetails: true, withNotes: action === 'list' && (kwargs['with-notes'] === true || kwargs['with-notes'] === 'true') });
+  const find = (tok, msg = `Target collection not found: ${tok}`) => { const h = live.find((c) => c.id === tok || c.name === tok); if (!h) throw new CommandExecutionError(msg); return h; };
 
-  if (action === 'list') {
-    return [{
-      action: 'list',
-      ok: true,
-      userId,
-      totalCollections: liveCollections.length,
-      collections: liveCollections,
-    }];
-  }
-
+  if (action === 'list') return [{ action: 'list', ok: true, userId, totalCollections: live.length, collections: live }];
   if (action === 'notes') {
-    const target = String(kwargs.collection || '').trim();
-    if (!target) throw new ArgumentError('--collection <collectionIdOrTitle> is required for action=notes');
-    const found = liveCollections.find(c => c.id === target || c.name === target);
-    if (!found) throw new CommandExecutionError(`Collection not found: ${target}`);
-    const { items, noteIds } = await fetchCollectionNotes(page, found.id);
-    return [{
-      action: 'notes',
-      ok: true,
-      userId,
-      collection: { ...found, noteNum: noteIds.length },
-      items,
-      noteIds,
-      count: noteIds.length,
-    }];
+    const t = String(kwargs.collection || '').trim();
+    if (!t) throw new ArgumentError('--collection <collectionIdOrTitle> is required for action=notes');
+    const found = find(t, `Collection not found: ${t}`), { items, noteIds } = await fetchCollectionNotes(page, found.id);
+    return [{ action: 'notes', ok: true, userId, collection: { ...found, noteNum: noteIds.length }, items, noteIds, count: noteIds.length }];
   }
-
   if (action === 'ensure') {
-    let specs = [];
-    const parsedSpecs = parseJsonOption(kwargs.specs, '--specs');
-    if (Array.isArray(parsedSpecs)) {
-      specs = parsedSpecs;
-    } else if (parsedSpecs && Array.isArray(parsedSpecs.collections)) {
-      specs = parsedSpecs.collections;
-    } else if (kwargs.title) {
-      specs = [{
-        collectionId: String(kwargs['collection-id'] || '').trim(),
-        legacyCollectionId: String(kwargs['legacy-collection-id'] || '').trim(),
-        title: String(kwargs.title).trim(),
-        desc: String(kwargs.desc ?? '').trim(),
-        order: 1,
-      }];
-    }
+    const parsed = parseJsonOption(kwargs.specs, '--specs');
+    const specs = Array.isArray(parsed) ? parsed : (parsed?.collections || (kwargs.title ? [{ collectionId: String(kwargs['collection-id'] || '').trim(), legacyCollectionId: String(kwargs['legacy-collection-id'] || '').trim(), title: String(kwargs.title).trim(), desc: String(kwargs.desc ?? '').trim(), order: 1 }] : []));
     if (!specs.length) throw new ArgumentError('ensure requires --title or --specs JSON');
-
-    const normalized = specs.map((item, idx) => {
-      const title = String(item.title || item.name || '').trim();
-      const desc = String(item.desc || item.description || '').trim();
-      validateCollectionMeta(title, desc);
-      return {
-        key: String(item.key || item.id || item.domainId || title || `collection_${idx + 1}`).trim(),
-        collectionId: item.collectionId ? String(item.collectionId).trim() : '',
-        legacyCollectionId: item.legacyCollectionId ? String(item.legacyCollectionId).trim() : '',
-        title,
-        desc,
-        order: Number.isFinite(Number(item.order)) ? Number(item.order) : idx + 1,
-      };
+    const norm = specs.map((it, i) => {
+      const title = String(it.title || it.name || '').trim(), desc = String(it.desc || it.description || '').trim();
+      validateMeta(title, desc);
+      return { key: String(it.key || it.id || it.domainId || title || `collection_${i + 1}`).trim(), collectionId: it.collectionId ? String(it.collectionId).trim() : '', legacyCollectionId: it.legacyCollectionId ? String(it.legacyCollectionId).trim() : '', title, desc, order: Number.isFinite(Number(it.order)) ? Number(it.order) : i + 1 };
     });
-
-    const matchedIds = new Set();
-    const resolved = [];
-    const orderedReverse = [...normalized].sort((a, b) => b.order - a.order);
-
-    for (const spec of orderedReverse) {
-      let existing = spec.collectionId
-        ? liveCollections.find(c => c.id === spec.collectionId && !matchedIds.has(c.id))
-        : null;
-      if (!existing) {
-        existing = liveCollections.find(c => c.name === spec.title && !matchedIds.has(c.id)) || null;
-      }
-      if (!existing && spec.legacyCollectionId) {
-        existing = liveCollections.find(c => c.id === spec.legacyCollectionId && !matchedIds.has(c.id)) || null;
-      }
-
-      if (existing) {
-        matchedIds.add(existing.id);
-        const previousTitle = existing.name;
-        const upgradedFromLegacy = Boolean(spec.legacyCollectionId && existing.id === spec.legacyCollectionId && previousTitle !== spec.title);
-        const updated = existing.name !== spec.title || existing.desc !== spec.desc;
-        if (updated) {
-          await page.evaluate(`(async (p) => {
-            await window.__stewardCollectionHttp.post(
-              window.__stewardCollectionOrigin + '/api/sns/v1/note/collection/pc/update',
-              { collectionId: p.id, name: p.title, desc: p.desc },
-              { transform: true }
-            );
-            return true;
-          })(${JSON.stringify({ id: existing.id, title: spec.title, desc: spec.desc })})`);
-          await sleep(380);
-        }
-        resolved.push({
-          ...spec,
-          collectionId: existing.id,
-          created: false,
-          updated,
-          upgradedFromLegacy,
-          previousTitle,
-        });
+    const matched = new Set(), resolved = [];
+    for (const s of [...norm].sort((a, b) => b.order - a.order)) {
+      const ex = (s.collectionId ? live.find((c) => c.id === s.collectionId && !matched.has(c.id)) : null)
+        || live.find((c) => c.name === s.title && !matched.has(c.id))
+        || (s.legacyCollectionId ? live.find((c) => c.id === s.legacyCollectionId && !matched.has(c.id)) : null);
+      if (ex) {
+        matched.add(ex.id);
+        const updated = ex.name !== s.title || ex.desc !== s.desc;
+        if (updated) { await postCol(page, 'update', { collectionId: ex.id, name: s.title, desc: s.desc }); await sleep(380); }
+        resolved.push({ ...s, collectionId: ex.id, created: false, updated, upgradedFromLegacy: Boolean(s.legacyCollectionId && ex.id === s.legacyCollectionId && ex.name !== s.title), previousTitle: ex.name });
       } else {
-        const created = await page.evaluate(`(async (p) => {
-          return await window.__stewardCollectionHttp.post(
-            window.__stewardCollectionOrigin + '/api/sns/v1/note/collection/pc/create',
-            { name: p.title, desc: p.desc, type: 0 },
-            { transform: true }
-          );
-        })(${JSON.stringify({ title: spec.title, desc: spec.desc })})`);
-        await sleep(450);
-        let newId = String(created?.collectionId || created?.collection_id || created?.id || '').trim();
-        if (!newId) {
-          liveCollections = await fetchAllCollections(page, { includeDetails: false });
-          newId = liveCollections.find(c => c.name === spec.title && !matchedIds.has(c.id))?.id || '';
-        }
-        if (!newId) throw new CommandExecutionError(`Failed to resolve collection ID after creating "${spec.title}"`);
-        matchedIds.add(newId);
-        resolved.push({
-          ...spec,
-          collectionId: newId,
-          created: true,
-          updated: false,
-          upgradedFromLegacy: false,
-          previousTitle: '',
-        });
+        const cr = await postCol(page, 'create', { name: s.title, desc: s.desc, type: 0 }); await sleep(450);
+        let newId = String(cr?.collectionId || cr?.collection_id || cr?.id || '').trim();
+        if (!newId) { live = await fetchAllCollections(page, { includeDetails: false }); newId = live.find((c) => c.name === s.title && !matched.has(c.id))?.id || ''; }
+        if (!newId) throw new CommandExecutionError(`Failed to resolve collection ID after creating "${s.title}"`);
+        matched.add(newId); resolved.push({ ...s, collectionId: newId, created: true, updated: false, upgradedFromLegacy: false, previousTitle: '' });
       }
     }
-
-    const deleteEmptyUnlisted = kwargs['delete-empty-unlisted'] === true || kwargs['delete-empty-unlisted'] === 'true';
     const unlistedActions = [];
-    if (deleteEmptyUnlisted) {
-      liveCollections = await fetchAllCollections(page, { includeDetails: true });
-      const wantedTitles = new Set(normalized.map(s => s.title));
-      for (const c of liveCollections) {
-        if (matchedIds.has(c.id) || wantedTitles.has(c.name)) continue;
-        if (Number(c.paid || 0) === 1) {
-          unlistedActions.push({ id: c.id, name: c.name, action: 'preserved_paid' });
-          continue;
-        }
+    if (kwargs['delete-empty-unlisted'] === true || kwargs['delete-empty-unlisted'] === 'true') {
+      live = await fetchAllCollections(page, { includeDetails: true });
+      const wanted = new Set(norm.map((s) => s.title));
+      for (const c of live) {
+        if (matched.has(c.id) || wanted.has(c.name)) continue;
+        if (Number(c.paid || 0) === 1) { unlistedActions.push({ id: c.id, name: c.name, action: 'preserved_paid' }); continue; }
         if (Number(c.noteNum || 0) === 0) {
-          const check = await fetchCollectionNotes(page, c.id);
-          if (check.noteIds.length === 0) {
-            await page.evaluate(`(async (cid) => {
-              await window.__stewardCollectionHttp.post(
-                window.__stewardCollectionOrigin + '/api/sns/v1/note/collection/pc/delete',
-                { collectionId: cid },
-                { transform: true }
-              );
-              return true;
-            })(${JSON.stringify(c.id)})`);
-            await sleep(340);
-            unlistedActions.push({ id: c.id, name: c.name, action: 'deleted_empty' });
-          } else {
-            unlistedActions.push({ id: c.id, name: c.name, action: 'preserved_non_empty', noteCount: check.noteIds.length });
-          }
+          const chk = await fetchCollectionNotes(page, c.id);
+          if (!chk.noteIds.length) { await postCol(page, 'delete', { collectionId: c.id }); await sleep(340); unlistedActions.push({ id: c.id, name: c.name, action: 'deleted_empty' }); }
+          else unlistedActions.push({ id: c.id, name: c.name, action: 'preserved_non_empty', noteCount: chk.noteIds.length });
         }
       }
     }
-
-    const finalCollections = await fetchAllCollections(page, { includeDetails: true });
     resolved.sort((a, b) => a.order - b.order);
-    return [{
-      action: 'ensure',
-      ok: true,
-      userId,
-      ensured: resolved,
-      unlistedActions,
-      collections: finalCollections,
-    }];
+    return [{ action: 'ensure', ok: true, userId, ensured: resolved, unlistedActions, collections: await fetchAllCollections(page, { includeDetails: true }) }];
   }
-
   if (action === 'assign' || action === 'remove') {
-    const endpoint = action === 'assign' ? 'add_note' : 'remove_note';
-    const batchSize = Math.max(1, Math.min(50, Number(kwargs['batch-size'] ?? 20) || 20));
-    const delayMs = Math.max(200, Number(kwargs['delay-ms'] ?? 600) || 600);
-    const parsedPlan = parseJsonOption(kwargs.plan, '--plan');
-
-    if (parsedPlan) {
-      const steps = Array.isArray(parsedPlan) ? parsedPlan : (parsedPlan.steps || parsedPlan.items || []);
+    const endpoint = action === 'assign' ? 'add_note' : 'remove_note', key = action === 'assign' ? 'assigned' : 'removed';
+    const batchSize = Math.max(1, Math.min(50, Number(kwargs['batch-size'] ?? 20) || 20)), delayMs = Math.max(200, Number(kwargs['delay-ms'] ?? 600) || 600);
+    const plan = parseJsonOption(kwargs.plan, '--plan');
+    if (plan) {
+      const steps = Array.isArray(plan) ? plan : (plan.steps || plan.items || []);
       if (!steps.length) throw new ArgumentError('--plan must contain at least one { collection, notes } item');
-      const results = [];
-      let rateLimited = null;
-      for (const stepSpec of steps) {
-        const token = String(stepSpec.collection || stepSpec.collectionId || '').trim();
-        const found = liveCollections.find(c => c.id === token || c.name === token);
-        if (!found) throw new CommandExecutionError(`Target collection not found in plan: ${token}`);
-        const noteList = (Array.isArray(stepSpec.notes) ? stepSpec.notes : String(stepSpec.notes || '').split(','))
-          .map(s => String(s).trim())
-          .filter(Boolean);
-        if (!noteList.length) continue;
-        const outcome = await runBatchedNoteMutation(page, {
-          endpoint,
-          collectionId: found.id,
-          noteIds: noteList,
-          batchSize,
-          delayMs,
-        });
-        results.push({
-          collectionId: found.id,
-          collectionTitle: found.name,
-          ...(action === 'assign' ? { assigned: outcome.succeeded } : { removed: outcome.succeeded }),
-          skipped: outcome.skipped,
-          rateLimited: outcome.rateLimited,
-        });
-        if (outcome.rateLimited) {
-          rateLimited = outcome.rateLimited;
-          break;
-        }
+      const results = []; let rateLimited = null;
+      for (const sp of steps) {
+        const found = find(String(sp.collection || sp.collectionId || '').trim(), `Target collection not found in plan: ${sp.collection || sp.collectionId}`);
+        const noteIds = (Array.isArray(sp.notes) ? sp.notes : csvList(sp.notes)).map((s) => String(s).trim()).filter(Boolean);
+        if (!noteIds.length) continue;
+        const out = await runBatched(page, { endpoint, collectionId: found.id, noteIds, batchSize, delayMs });
+        results.push({ collectionId: found.id, collectionTitle: found.name, [key]: out.succeeded, skipped: out.skipped, rateLimited: out.rateLimited });
+        if (out.rateLimited) { rateLimited = out.rateLimited; break; }
         await sleep(Math.min(delayMs, 450));
       }
-      return [{
-        action,
-        ok: !rateLimited,
-        userId,
-        results,
-        rateLimited,
-      }];
+      return [{ action, ok: !rateLimited, userId, results, rateLimited }];
     }
-
-    const target = String(kwargs.collection || '').trim();
+    const target = String(kwargs.collection || '').trim(), noteIds = csvList(kwargs.notes);
     if (!target) throw new ArgumentError(`--collection <collectionIdOrTitle> is required for action=${action}`);
-    const found = liveCollections.find(c => c.id === target || c.name === target);
-    if (!found) throw new CommandExecutionError(`Target collection not found: ${target}`);
-    const noteIds = String(kwargs.notes || '')
-      .split(',')
-      .map(s => s.trim())
-      .filter(Boolean);
     if (!noteIds.length) throw new ArgumentError(`--notes <noteId,...> is required for action=${action}`);
-
-    const outcome = await runBatchedNoteMutation(page, {
-      endpoint,
-      collectionId: found.id,
-      noteIds,
-      batchSize,
-      delayMs,
-    });
-    return [{
-      action,
-      ok: !outcome.rateLimited,
-      userId,
-      collectionId: found.id,
-      collectionTitle: found.name,
-      ...(action === 'assign' ? { assigned: outcome.succeeded } : { removed: outcome.succeeded }),
-      skipped: outcome.skipped,
-      rateLimited: outcome.rateLimited,
-    }];
+    const found = find(target), out = await runBatched(page, { endpoint, collectionId: found.id, noteIds, batchSize, delayMs });
+    return [{ action, ok: !out.rateLimited, userId, collectionId: found.id, collectionTitle: found.name, [key]: out.succeeded, skipped: out.skipped, rateLimited: out.rateLimited }];
   }
-
   if (action === 'delete') {
-    const rawTargets = String(kwargs.collection || '')
-      .split(',')
-      .map(s => s.trim())
-      .filter(Boolean);
-    if (!rawTargets.length) throw new ArgumentError('--collection <collectionIdOrTitle,...> is required for action=delete');
-    const force = kwargs.force === true || kwargs.force === 'true';
-    const deleted = [];
-    const refusedNonEmpty = [];
-    const notFound = [];
-
-    for (const token of rawTargets) {
-      const hit = liveCollections.find(c => c.id === token || c.name === token);
-      if (!hit) {
-        notFound.push(token);
-        continue;
-      }
-      if (Number(hit.paid || 0) === 1) {
-        refusedNonEmpty.push({ id: hit.id, name: hit.name, reason: 'paid_collection_protected' });
-        continue;
-      }
-      const check = await fetchCollectionNotes(page, hit.id);
-      if (check.noteIds.length > 0 && !force) {
-        refusedNonEmpty.push({ id: hit.id, name: hit.name, noteCount: check.noteIds.length, reason: 'collection_not_empty' });
-        continue;
-      }
-      await page.evaluate(`(async (cid) => {
-        await window.__stewardCollectionHttp.post(
-          window.__stewardCollectionOrigin + '/api/sns/v1/note/collection/pc/delete',
-          { collectionId: cid },
-          { transform: true }
-        );
-        return true;
-      })(${JSON.stringify(hit.id)})`);
-      deleted.push({ id: hit.id, name: hit.name, previousNoteCount: check.noteIds.length });
+    const targets = csvList(kwargs.collection);
+    if (!targets.length) throw new ArgumentError('--collection <collectionIdOrTitle,...> is required for action=delete');
+    const force = kwargs.force === true || kwargs.force === 'true', deleted = [], refusedNonEmpty = [], notFound = [];
+    for (const tok of targets) {
+      const hit = live.find((c) => c.id === tok || c.name === tok);
+      if (!hit) { notFound.push(tok); continue; }
+      if (Number(hit.paid || 0) === 1) { refusedNonEmpty.push({ id: hit.id, name: hit.name, reason: 'paid_collection_protected' }); continue; }
+      const chk = await fetchCollectionNotes(page, hit.id);
+      if (chk.noteIds.length && !force) { refusedNonEmpty.push({ id: hit.id, name: hit.name, noteCount: chk.noteIds.length, reason: 'collection_not_empty' }); continue; }
+      await postCol(page, 'delete', { collectionId: hit.id });
+      deleted.push({ id: hit.id, name: hit.name, previousNoteCount: chk.noteIds.length });
       await sleep(340);
     }
-
-    const finalCollections = await fetchAllCollections(page, { includeDetails: true });
-    return [{
-      action: 'delete',
-      ok: refusedNonEmpty.length === 0,
-      userId,
-      deleted,
-      refusedNonEmpty,
-      notFound,
-      collections: finalCollections,
-    }];
+    return [{ action: 'delete', ok: !refusedNonEmpty.length, userId, deleted, refusedNonEmpty, notFound, collections: await fetchAllCollections(page, { includeDetails: true }) }];
   }
-
-  // action === 'sort'
-  const target = String(kwargs.collection || '').trim();
+  const target = String(kwargs.collection || '').trim(), noteIds = csvList(kwargs.notes);
   if (!target) throw new ArgumentError('--collection <collectionIdOrTitle> is required for action=sort');
-  const found = liveCollections.find(c => c.id === target || c.name === target);
-  if (!found) throw new CommandExecutionError(`Target collection not found: ${target}`);
-  const noteIds = String(kwargs.notes || '')
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean);
   if (!noteIds.length) throw new ArgumentError('--notes <noteId,...> is required for action=sort');
-
-  await page.evaluate(`(async (p) => {
-    await window.__stewardCollectionHttp.post(
-      window.__stewardCollectionOrigin + '/api/sns/v1/note/collection/pc/sorting_note',
-      { collectionId: p.collectionId, noteIds: p.noteIds.join(',') },
-      { transform: true }
-    );
-    return true;
-  })(${JSON.stringify({ collectionId: found.id, noteIds })})`);
-
-  return [{
-    action: 'sort',
-    ok: true,
-    userId,
-    collectionId: found.id,
-    collectionTitle: found.name,
-    noteIds,
-    count: noteIds.length,
-  }];
+  const found = find(target);
+  await postCol(page, 'sorting_note', { collectionId: found.id, noteIds: noteIds.join(',') });
+  return [{ action: 'sort', ok: true, userId, collectionId: found.id, collectionTitle: found.name, noteIds, count: noteIds.length }];
 }
 
 cli({
-  site: 'xiaohongshu',
-  name: 'steward-collections',
-  description: 'List, create/rename, migrate notes across, sort, and prune Xiaohongshu creator note collections',
-  access: 'write',
-  domain: CREATOR_HOST,
-  strategy: Strategy.COOKIE,
-  browser: true,
-  navigateBefore: false,
+  site: 'xiaohongshu', name: 'steward-collections', description: 'List, create/rename, migrate notes across, sort, and prune Xiaohongshu creator note collections',
+  access: 'write', domain: CREATOR_HOST, strategy: Strategy.COOKIE, browser: true, navigateBefore: false,
   args: [
     { name: 'action', positional: true, default: 'list', help: 'Action: list, notes, ensure, assign, remove, delete, or sort' },
     { name: 'user-id', required: true, help: 'Platform user ID of the bound account' },
@@ -689,10 +220,6 @@ cli({
     { name: 'batch-size', type: 'int', default: 20, help: 'Comma-separated batch size per API call (1-50)' },
     { name: 'delay-ms', type: 'int', default: 600, help: 'Inter-batch pacing delay in milliseconds' },
   ],
-  columns: [
-    'action', 'ok', 'userId', 'totalCollections', 'collections', 'collection',
-    'ensured', 'unlistedActions', 'assigned', 'removed', 'deleted', 'refusedNonEmpty',
-    'notFound', 'results', 'skipped', 'rateLimited', 'items', 'noteIds', 'count',
-  ],
+  columns: ['action', 'ok', 'userId', 'totalCollections', 'collections', 'collection', 'ensured', 'unlistedActions', 'assigned', 'removed', 'deleted', 'refusedNonEmpty', 'notFound', 'results', 'skipped', 'rateLimited', 'items', 'noteIds', 'count'],
   func: withOwnedTabCleanup(runStewardCollections),
 });

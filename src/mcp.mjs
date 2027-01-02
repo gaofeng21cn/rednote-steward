@@ -15,563 +15,143 @@ const cli = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const metadata = JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const home = path.resolve(process.env.XHS_OPS_HOME || path.join(os.homedir(), '.local/share/rednote-steward'));
 const server = new McpServer({ name: 'rednote-steward', version: metadata.version }, {
-  instructions: 'Manage Xiaohongshu through one local queue. Bind the intended account before writing. Apply the user\'s existing authorization, including batch or standing instructions. Inspect and ingest packages, authorize the chosen tasks, then execute. Execution returns a task ID; poll task_get. Reconcile an unknown result against the platform before retrying. Configuration and inspection requests alone do not authorize publication.',
+  instructions: "Manage Xiaohongshu through one local queue. Bind the intended account before writing. Apply the user's existing authorization, including batch or standing instructions. Inspect and ingest packages, authorize the chosen tasks, then execute. Execution returns a task ID; poll task_get. Reconcile an unknown result against the platform before retrying. Configuration and inspection requests alone do not authorize publication.",
 });
 
 const account = z.string().min(1).describe('Local account alias bound to a stable platform user ID and Chrome profile.');
 const taskId = z.string().regex(/^xhs_[a-f0-9]+$/).describe('Task ID returned by package_ingest.');
 const noteId = z.string().regex(/^[a-f0-9]{24}$/i);
-const packagePath = z.string().refine(path.isAbsolute, 'Use an absolute local path.');
+const absPath = z.string().refine(path.isAbsolute, 'Use an absolute local path.');
 const limit = z.number().int().min(1).max(1000).default(30);
 const batchId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const windowMode = z.enum(['background', 'foreground']);
+const winBg = windowMode.default('background');
 const workerController = new Controller();
-const result = (data, isError = false) => ({
-  content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-  structuredContent: Array.isArray(data) ? { items: data } : data,
-  ...(isError ? { isError: true } : {}),
-});
 
+const flag = (k, v) => (v == null || v === false || v === '' ? [] : (v === true ? [k] : [k, String(v)]));
+const opt = (data, isError = false) => ({ content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: Array.isArray(data) ? { items: data } : data, ...(isError ? { isError: true } : {}) });
 async function callCli(args, { timeout = 180_000 } = {}) {
-  try {
-    const { stdout } = await execFileAsync(process.execPath, [cli, ...args], {
-      env: process.env, timeout, maxBuffer: 8 * 1024 * 1024,
-    });
-    return JSON.parse(stdout);
-  } catch (error) {
-    if (error.stdout?.trim()) {
-      try {
-        return { ...JSON.parse(error.stdout), ok: false };
-      } catch { /* Preserve the process error if stdout was not JSON. */ }
-    }
-    throw new Error(error.killed
-      ? 'Command timed out. Inspect the task state before retrying.'
-      : error.stderr?.trim() || error.message);
+  try { return JSON.parse((await execFileAsync(process.execPath, [cli, ...args], { env: process.env, timeout, maxBuffer: 8 * 1024 * 1024 })).stdout); }
+  catch (e) {
+    if (e.stdout?.trim()) try { return { ...JSON.parse(e.stdout), ok: false }; } catch {}
+    throw new Error(e.killed ? 'Command timed out. Inspect the task state before retrying.' : e.stderr?.trim() || e.message);
   }
 }
+const tool = (name, description, inputSchema, execute, { readOnly = true, browser = false } = {}) => server.registerTool(name, {
+  description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly && browser, idempotentHint: readOnly, openWorldHint: browser },
+}, async (input) => { try { const v = await execute(input); return opt(v, v?.ok === false); } catch (e) { return opt({ ok: false, error: e.message }, true); } });
 
-function tool(name, description, inputSchema, execute, { readOnly = true, browser = false } = {}) {
-  server.registerTool(name, {
-    description, inputSchema,
-    annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly && browser,
-      idempotentHint: readOnly, openWorldHint: browser },
-  }, async (input) => {
-    try {
-      const value = await execute(input);
-      return result(value, value?.ok === false);
-    } catch (error) {
-      return result({ ok: false, error: error.message }, true);
-    }
-  });
+async function spawnWorker(prefix, args, onMeta = () => {}) {
+  const logDir = path.join(home, 'workers'); await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
+  const logPath = path.join(logDir, `${prefix}-${Date.now()}.log`), log = await fs.open(logPath, 'wx', 0o600);
+  onMeta({ log: logPath, status: 'starting' });
+  try {
+    const child = spawn(process.execPath, [cli, ...args, '--log', logPath], { env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd] });
+    await new Promise((res, rej) => { child.once('spawn', res); child.once('error', rej); });
+    onMeta({ pid: child.pid, log: logPath, status: 'started' }); child.unref();
+    return { workerPid: child.pid, log: logPath };
+  } catch (e) { onMeta({ log: logPath, status: 'failed', error: e.message }); throw e; } finally { await log.close(); }
+}
+async function startTaskWorker(id, { prepareOnly = false, window, coverTimeout } = {}) {
+  const cur = await callCli(['show', id]);
+  if (!cur.ok || !cur.task) return cur;
+  if (cur.task.state !== 'queued') return { ok: false, taskId: id, state: cur.task.state, error: 'Only queued tasks execute. Reconcile unresolved attempts first.' };
+  const w = await spawnWorker(id, ['worker-run', id, ...flag('--prepare-only', prepareOnly), ...flag('--window', window), ...flag('--cover-timeout', coverTimeout)], (m) => workerController.recordWorkerLaunch(id, m));
+  return { ok: true, taskId: id, status: 'worker_started', ...w, prepareOnly, message: 'Use task_get to read the task outcome. Worker start is not platform submission.' };
 }
 
-async function startTaskWorker(taskId, { prepareOnly = false, window, coverTimeout } = {}) {
-  const current = await callCli(['show', taskId]);
-  if (!current.ok || !current.task) return current;
-  if (current.task.state !== 'queued') return {
-    ok: false, taskId, state: current.task.state, error: 'Only queued tasks execute. Reconcile unresolved attempts first.',
-  };
-  const logDir = path.join(home, 'workers');
-  await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
-  const logPath = path.join(logDir, `${taskId}-${Date.now()}.log`);
-  const log = await fs.open(logPath, 'wx', 0o600);
-  workerController.recordWorkerLaunch(taskId, { log: logPath, status: 'starting' });
-  try {
-    const child = spawn(process.execPath, [
-      cli, 'worker-run', taskId, '--log', logPath,
-      ...(prepareOnly ? ['--prepare-only'] : []),
-      ...(window ? ['--window', window] : []),
-      ...(coverTimeout != null ? ['--cover-timeout', String(coverTimeout)] : []),
-    ], {
-      env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd],
-    });
-    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-    workerController.recordWorkerLaunch(taskId, { pid: child.pid, log: logPath, status: 'started' });
-    child.unref();
-    return { ok: true, taskId, status: 'worker_started', workerPid: child.pid, log: logPath, prepareOnly,
-      message: 'Use task_get to read the task outcome. Worker start is not platform submission.' };
-  } catch (error) {
-    workerController.recordWorkerLaunch(taskId, { log: logPath, status: 'failed', error: error.message });
-    throw error;
-  } finally { await log.close(); }
-}
+const W = { readOnly: false }, B = { browser: true }, WB = { readOnly: false, browser: true };
+const batchArgs = (i) => [...flag('--collection', i.collection), ...(i.notes?.length ? ['--notes', i.notes.join(',')] : []), ...(i.plan?.length ? ['--plan', JSON.stringify(i.plan)] : []), '--batch-size', String(i.batchSize), '--delay-ms', String(i.delayMs), '--window', i.window];
+const draftArgs = (i) => ['--account', i.account, '--type', i.type, ...i.keepIds.flatMap((id) => ['--keep-id', id]), ...i.keepTitles.flatMap((t) => ['--keep-title', t]), ...(!i.keepActiveTasks ? ['--no-keep-active-tasks'] : []), ...flag('--keep-untitled', i.keepUntitled), ...flag('--keep-recent-hours', i.keepRecentHours), ...flag('--window', i.window)];
+const draftSchema = { account, type: z.string().default('all'), keepIds: z.array(z.string()).default([]), keepTitles: z.array(z.string()).default([]), keepActiveTasks: z.boolean().default(true), keepUntitled: z.boolean().default(false), keepRecentHours: z.number().min(0).optional(), window: windowMode.optional() };
 
-tool('accounts_list', 'List locally configured accounts and browser profile bindings.', {}, () => callCli(['account', 'list']));
-tool('account_probe', 'Read the logged-in account stable ID from the selected Chrome profile.', {
-  profile: z.string().min(1),
-}, ({ profile }) => callCli(['account', 'probe', '--profile', profile]), { browser: true });
-tool('account_bind', 'Save a local account binding. This configures an account; it does not publish.', {
-  account, userId: z.string().min(1), profile: z.string().min(1), name: z.string().optional(),
-}, ({ account, userId, profile, name }) => callCli([
-  'account', 'add', account, '--user-id', userId, '--profile', profile,
-  ...(name ? ['--name', name] : []),
-]), { readOnly: false });
-tool('account_auto_bind', 'Probe connected OpenCLI Browser Bridge profiles and bind matching logged-in platform user IDs automatically.', {
-  specs: z.array(z.object({ alias: z.string().min(1), userId: z.string().optional(), name: z.string().optional() })).default([]),
-  window: windowMode.default('background'),
-}, ({ specs, window }) => callCli(['account', 'auto-bind', '--specs', JSON.stringify(specs), '--window', window]), { readOnly: false, browser: true });
-tool('browser_profiles_ensure', 'Provision isolated side-by-side Chrome user-data-dir profiles and inspect OpenCLI extension readiness.', {
-  accounts: z.array(account).optional(),
-  profilesRoot: packagePath.optional(),
-  open: z.boolean().default(false),
-  creatorTabs: z.boolean().default(true),
-}, ({ accounts, profilesRoot, open, creatorTabs }) => callCli([
-  'browser-profiles', 'ensure',
-  ...(accounts?.length ? ['--accounts', accounts.join(',')] : []),
-  ...(profilesRoot ? ['--profiles-root', profilesRoot] : []),
-  ...(open ? ['--open'] : []),
-  ...(!creatorTabs ? ['--no-creator-tabs'] : []),
-]), { readOnly: false, browser: true });
-tool('doctor', 'Check the local installation and browser connection; optionally verify a bound account.', {
-  account: account.optional(), redact: z.boolean().default(false),
-}, ({ account, redact }) => callCli(['doctor', ...(account ? ['--account', account] : []), ...(redact ? ['--redact'] : [])]), { browser: true });
-tool('account_status', 'Read local bindings and same-machine owner conflicts without a browser call.', { account: account.optional() },
-  ({ account }) => callCli(['account', 'status', ...(account ? [account] : [])]));
-tool('notes_list', 'Read the account creator inventory.', { account, limit, window: windowMode.optional() },
-  ({ account, limit, window }) => callCli(['inventory', '--account', account, '--limit', String(limit), ...(window ? ['--window', window] : [])]), { browser: true });
-tool('note_get', 'Read the same platform note title, body, native topics and exposed media fields.', {
-  account, noteId, noteType: z.enum(['normal', 'video']).default('normal'), window: windowMode.optional(),
-}, ({ account, noteId, noteType, window }) => callCli(['note', noteId, '--account', account, '--note-type', noteType, ...(window ? ['--window', window] : [])]), { browser: true });
-tool('package_inspect', 'Validate a local image or video package and calculate its content fingerprint.', { path: packagePath },
-  ({ path }) => callCli(['inspect', path, '--json']));
-tool('package_preflight', 'Run zero-browser pre-flight schema and platform compliance checks (Markdown syntax leaks, medical/popular-science dual-surface rules) on a package.', {
-  path: packagePath, compliance: z.enum(['general', 'medical-science', 'off']).default('general'),
-}, ({ path, compliance }) => callCli(['preflight', path, '--compliance', compliance]));
-tool('package_ingest', 'Import a local package as a draft task. Duplicate content is detected unless allowCoverRetry supersedes an earlier cover-only retry.', {
-  path: packagePath, allowCoverRetry: z.boolean().default(false),
-}, ({ path, allowCoverRetry }) => callCli(['ingest', path, ...(allowCoverRetry ? ['--allow-retry'] : [])]), { readOnly: false });
-tool('packages_ingest', 'Import an explicit set of packages into one batch. Existing tasks remain linked through duplicate detection.', {
-  paths: z.array(packagePath).min(1).max(1000), batchId: batchId.optional(), dryRun: z.boolean().default(false), allowCoverRetry: z.boolean().default(false),
-}, ({ paths, batchId, dryRun, allowCoverRetry }) => callCli(['ingest-batch', ...paths, ...(batchId ? ['--batch', batchId] : []), ...(dryRun ? ['--dry-run'] : []), ...(allowCoverRetry ? ['--allow-retry'] : [])]), { readOnly: false });
-tool('tasks_list', 'List tasks, eligibility and blockers in the shared queue.', { account: account.optional(), batchId: batchId.optional(), all: z.boolean().default(false) },
-  ({ account, batchId, all }) => callCli(['plan', ...(account ? ['--account', account] : []), ...(batchId ? ['--batch', batchId] : []), ...(all ? ['--all'] : [])]));
-tool('queue_checkpoint', 'Inspect queue pause state, active blockers, latest execution breakpoint and eligible task counts.', {
-  account: account.optional(), batchId: batchId.optional(),
-}, ({ account, batchId }) => callCli(['checkpoint', ...(account ? ['--account', account] : []), ...(batchId ? ['--batch', batchId] : [])]));
-tool('task_review', 'Read exact task content, frozen media, field differences and owner readback without a browser call or publication.', {
-  taskId: taskId.optional(), account: account.optional(), fingerprint: z.string().optional(), revision: z.string().optional(),
-}, ({ taskId, account, fingerprint, revision }) => callCli(['review', ...(taskId ? [taskId] : []),
-  ...(account ? ['--account', account] : []), ...(fingerprint ? ['--fingerprint', fingerprint] : []), ...(revision ? ['--revision', revision] : [])]));
-tool('task_get', 'Read task status, attempt history and platform readback. Use after task_execute.', { taskId },
-  ({ taskId }) => callCli(['show', taskId]));
-tool('task_authorize', 'Record existing user authorization and queue this task. A batch instruction may cover multiple tasks.', {
-  taskId, authorization: z.string().min(1).describe('The applicable user instruction or authorization reference.'),
-  at: z.iso.datetime({ offset: true }).optional(),
-  fingerprint: z.string().optional().describe('Expected content fingerprint from task_review.'),
-  revision: z.string().optional().describe('Expected task revision from task_review; a changed task requires reopening.'),
-  force: z.boolean().default(false),
-}, ({ taskId, authorization, at, fingerprint, revision, force }) => callCli([
-  'approve', taskId, '--authorization', authorization, ...(at ? ['--at', at] : ['--now']),
-  ...(fingerprint ? ['--fingerprint', fingerprint] : []), ...(revision ? ['--revision', revision] : []),
-  ...(force ? ['--force'] : []),
-]), { readOnly: false });
-tool('batch_authorize', 'Record one existing user instruction for the frozen tasks in a batch.', {
-  batchId, authorization: z.string().min(1), at: z.iso.datetime({ offset: true }).optional(), force: z.boolean().default(false),
-}, ({ batchId, authorization, at, force }) => callCli(['approve-batch', batchId, '--authorization', authorization, ...(at ? ['--at', at] : ['--now']), ...(force ? ['--force'] : [])]), { readOnly: false });
-tool('task_cancel', 'Cancel an unstarted task; an unresolved platform write must be reconciled instead.', {
-  taskId, reason: z.string().min(1).optional(),
-}, ({ taskId, reason }) => callCli(['cancel', taskId, ...(reason ? ['--reason', reason] : [])]), { readOnly: false });
-tool('queue_pause', 'Pause queued tasks for an account or batch. Active writes continue to their safe outcome.', {
-  account: account.optional(), batchId: batchId.optional(), reason: z.string().optional(),
-}, ({ account, batchId, reason }) => callCli(['pause', ...(account ? ['--account', account] : []), ...(batchId ? ['--batch', batchId] : []), ...(reason ? ['--reason', reason] : [])]), { readOnly: false });
-tool('queue_resume', 'Resume paused tasks for an account or batch under their existing authorization.', {
-  account: account.optional(), batchId: batchId.optional(),
-}, ({ account, batchId }) => callCli(['resume', ...(account ? ['--account', account] : []), ...(batchId ? ['--batch', batchId] : [])]), { readOnly: false });
-tool('task_execute', 'Start one authorized task in a separate worker. Returns immediately; use task_get for the outcome.', {
-  taskId, window: windowMode.optional(), coverTimeout: z.number().int().min(10).max(900).optional(),
-}, ({ taskId, window, coverTimeout }) => startTaskWorker(taskId, { window, coverTimeout }), { readOnly: false, browser: true });
-tool('cover_repair', 'Repair an existing video note custom cover without uploading video or images, supporting idempotent retries on the same note.', {
-  account: account.optional(),
-  noteId: noteId.optional(),
-  fromTask: taskId.optional(),
-  packagePath: packagePath.optional(),
-  cover: packagePath.optional(),
-  title: z.string().optional(),
-  body: z.string().optional(),
-  topics: z.array(z.string()).max(10).optional(),
-  declarations: z.object({ original: z.boolean().optional(), aiGenerated: z.boolean().optional() }).optional(),
-  batchId: batchId.optional(),
-  force: z.boolean().default(false),
-  retry: z.boolean().default(true),
-  dryRun: z.boolean().default(false),
-  run: z.boolean().default(true),
-  window: windowMode.optional(),
-  coverTimeout: z.number().int().min(10).max(900).optional(),
-}, ({ account, noteId, fromTask, packagePath: pkg, cover, title, body, topics, declarations, batchId, force, retry, dryRun, run, window, coverTimeout }) => callCli([
-  'repair-cover',
-  ...(account ? ['--account', account] : []),
-  ...(noteId ? ['--note-id', noteId] : []),
-  ...(fromTask ? ['--from-task', fromTask] : []),
-  ...(pkg ? ['--package', pkg] : []),
-  ...(cover ? ['--cover', cover] : []),
-  ...(title != null ? ['--title', title] : []),
-  ...(body != null ? ['--body', body] : []),
-  ...(topics ? topics.flatMap(t => ['--topic', t]) : []),
-  ...(declarations ? ['--declarations', JSON.stringify(declarations)] : []),
-  ...(batchId ? ['--batch', batchId] : []),
-  ...(force ? ['--force'] : []),
-  ...(!retry ? ['--no-retry'] : []),
-  ...(dryRun ? ['--dry-run'] : []),
-  ...(!run ? ['--no-run'] : []),
-  ...(window ? ['--window', window] : []),
-  ...(coverTimeout != null ? ['--cover-timeout', String(coverTimeout)] : []),
-], { timeout: run && !dryRun ? 1_000_000 : 180_000 }), { readOnly: false, browser: true });
-tool('task_reconcile', 'Read platform state to resolve an interrupted or uncertain attempt. This never submits a post.', {
-  taskId, noteId: noteId.optional(), absent: z.boolean().default(false), reason: z.string().optional(), window: windowMode.optional(),
-}, ({ taskId, noteId, absent, reason, window }) => callCli([
-  'reconcile', taskId, ...(noteId ? ['--note-id', noteId] : []),
-  ...(absent ? ['--absent'] : []), ...(reason ? ['--reason', reason] : []), ...(window ? ['--window', window] : []),
-]), { readOnly: false, browser: true });
-tool('task_handoff', 'Read a frozen task handoff with last phase, intended fields and manual recovery instructions.', { taskId },
-  ({ taskId }) => callCli(['handoff', taskId]));
-tool('task_prepare', 'Fill and inspect one authorized task without submitting it. Prepared state still requires recovery against the retained composer.', { taskId },
-  ({ taskId }) => startTaskWorker(taskId, { prepareOnly: true }), { readOnly: false, browser: true });
-tool('task_link_existing', 'Read and link an existing platform note after manual publication. This does not submit a new post.', {
-  taskId, noteId, reason: z.string().min(1), coverEvidence: packagePath.optional(),
-}, ({ taskId, noteId, reason, coverEvidence }) => callCli(['link-existing', taskId, '--note-id', noteId, '--reason', reason, ...(coverEvidence ? ['--cover-evidence', coverEvidence] : [])]), { readOnly: false, browser: true });
-tool('cover_evidence', 'Recompute cover content evidence bound to one frozen task and the current same-note cover. This does not publish.', {
-  taskId, noteId, platformCover: packagePath, output: packagePath,
-}, ({ taskId, noteId, platformCover, output }) => callCli(['cover-evidence', taskId, '--note-id', noteId, '--platform-cover', platformCover, '--output', output]), { readOnly: false, browser: true });
-tool('task_supersede', 'Retire a historical task in favor of a verified replacement for the same account and note, preserving its unverified history.', {
-  taskId, replacementTaskId: taskId, reason: z.string().min(1),
-}, ({ taskId, replacementTaskId, reason }) => callCli(['supersede', taskId, '--replacement-task', replacementTaskId, '--reason', reason]), { readOnly: false, browser: true });
-tool('metrics_collect', 'Read account metrics into the local account history.', { account, limit },
-  ({ account, limit }) => callCli(['collect', '--account', account, '--limit', String(limit)]), { readOnly: false, browser: true });
-tool('metrics_history', 'Read append-only observations for an account and optional note. Missing metrics remain distinct from zero.', {
-  account, noteId: noteId.optional(), limit,
-}, ({ account, noteId, limit }) => callCli(['metrics-history', '--account', account, ...(noteId ? ['--note-id', noteId] : []), '--limit', String(limit)]));
-tool('catalog_list', 'Read local account assets, series and maintenance status without creating publication tasks.', {
-  account: account.optional(), seriesId: z.string().optional(), status: z.string().optional(), limit,
-}, ({ account, seriesId, status, limit }) => callCli(['catalog', ...(account ? ['--account', account] : []), ...(seriesId ? ['--series', seriesId] : []), ...(status ? ['--status', status] : []), '--limit', String(limit)]));
-tool('catalog_sync', 'Read creator inventory into the local asset map without editing or publishing platform posts.', { account, limit },
-  ({ account, limit }) => callCli(['catalog', 'sync', '--account', account, '--limit', String(limit)]), { readOnly: false, browser: true });
-tool('catalog_update', 'Record local series, content type or maintenance judgment for an existing platform note.', {
-  account, noteId, seriesId: z.string().optional(), episode: z.string().optional(), contentType: z.string().optional(),
-  maintenanceStatus: z.enum(['unreviewed','keep','needs_fact_check','needs_copy','needs_media','updated','waiting_evidence','video_pending']).optional(),
-  reason: z.string().optional(), sourcePath: packagePath.optional(),
-}, ({ account, noteId, seriesId, episode, contentType, maintenanceStatus, reason, sourcePath }) => callCli(['catalog','set',noteId,'--account',account,
-  ...(seriesId ? ['--series',seriesId] : []), ...(episode ? ['--episode',episode] : []), ...(contentType ? ['--content-type',contentType] : []),
-  ...(maintenanceStatus ? ['--maintenance-status',maintenanceStatus] : []), ...(reason ? ['--reason',reason] : []), ...(sourcePath ? ['--source',sourcePath] : [])]), { readOnly: false });
-tool('catalog_consolidate', 'Atomically move local organization metadata to a canonical duplicate and mark the superseded note auditable without creating a publication task.', {
-  account, canonicalNoteId: noteId, supersededNoteId: noteId, seriesId: z.string().optional(), episode: z.string().optional(),
-  contentType: z.string().optional(), sourcePath: packagePath.optional(), reason: z.string().min(1),
-}, ({ account, canonicalNoteId, supersededNoteId, seriesId, episode, contentType, sourcePath, reason }) => callCli([
-  'catalog', 'consolidate', canonicalNoteId, '--account', account, '--superseded-note-id', supersededNoteId, '--reason', reason,
-  ...(seriesId ? ['--series', seriesId] : []), ...(episode ? ['--episode', episode] : []), ...(contentType ? ['--content-type', contentType] : []),
-  ...(sourcePath ? ['--source', sourcePath] : []),
-]), { readOnly: false });
-tool('catalog_receipts', 'Read local catalog consolidation receipts for an account.', { account, limit },
-  ({ account, limit }) => callCli(['catalog', 'receipts', '--account', account, '--limit', String(limit)]));
-tool('series_list', 'Read local series, expected episodes, platform notes and prepared tasks.', { account, seriesId: z.string().optional() },
-  ({ account, seriesId }) => callCli(['catalog','series','--account',account,...(seriesId ? ['--series',seriesId] : [])]));
-tool('series_define', 'Define a local content series and its expected episode labels. This creates no publication task.', {
-  account, seriesId: z.string().min(1), title: z.string().min(1), description: z.string().optional(), expectedEpisodes: z.array(z.string()).default([]),
-}, ({ account, seriesId, title, description, expectedEpisodes }) => callCli(['catalog','series','--account',account,'--series',seriesId,'--title',title,
-  ...(description ? ['--description',description] : []), ...(expectedEpisodes.length ? ['--episodes', expectedEpisodes.join(',')] : [])]), { readOnly: false });
-tool('account_policy', 'Read or update a private account inspection brief. Policy settings never create a recurring schedule.', {
-  account, policy: z.record(z.string(), z.unknown()).optional(),
-}, ({ account, policy }) => callCli(['catalog','policy','--account',account,...(policy ? ['--file',JSON.stringify(policy)] : [])]), { readOnly: false });
-tool('inspection_candidates', 'Read incremental local maintenance candidates while retaining mature content and explicit keep decisions.', {
-  account, limit: z.number().int().min(1).max(100).default(6),
-}, ({ account, limit }) => callCli(['catalog','inspection','--account',account,'--limit',String(limit)]));
-tool('inspection_cursor', 'Read or advance the local inspection watermark after the selected notes have been checked.', {
-  account, watermark: z.iso.datetime({ offset: true }).optional(), boundaryNoteIds: z.array(noteId).default([]),
-}, ({ account, watermark, boundaryNoteIds }) => callCli(['catalog','cursor','--account',account,
-  ...(watermark ? ['--watermark',watermark] : []), ...(boundaryNoteIds.length ? ['--boundary',boundaryNoteIds.join(',')] : [])]), { readOnly: false });
-tool('state_backup', 'Create an online SQLite snapshot with selected configuration and receipts. Browser cookies and media bytes are excluded.', { destination: packagePath },
-  ({ destination }) => callCli(['backup','--out',destination]), { readOnly: false });
-tool('state_restore', 'Preview or restore a backup into an empty state directory. Application is explicit; no post is submitted.', {
-  backupPath: packagePath, target: packagePath.optional(), pathMappings: z.array(z.object({ from: packagePath, to: packagePath })).default([]), apply: z.boolean().default(false),
-}, ({ backupPath, target, pathMappings, apply }) => callCli(['restore',backupPath,...(target ? ['--target',target] : []),
-  '--path-mappings',JSON.stringify(pathMappings),...(apply ? ['--apply'] : [])]), { readOnly: false });
-tool('media_info', 'Inspect local dimensions, container and optional ffprobe streams without altering approved media.', {
-  path: packagePath, ffprobe: z.boolean().default(false),
-}, ({ path, ffprobe }) => callCli(['media-info',path,...(ffprobe ? ['--ffprobe'] : [])]));
-tool('drafts_audit', 'Audit creator drafts with active-task and explicit ID/title preservation whitelists.', {
-  account,
-  type: z.string().default('all'),
-  keepIds: z.array(z.string()).default([]),
-  keepTitles: z.array(z.string()).default([]),
-  keepActiveTasks: z.boolean().default(true),
-  keepUntitled: z.boolean().default(false),
-  keepRecentHours: z.number().min(0).optional(),
-  window: windowMode.optional(),
-}, ({ account, type, keepIds, keepTitles, keepActiveTasks, keepUntitled, keepRecentHours, window }) => callCli([
-  'drafts', 'audit', '--account', account, '--type', type,
-  ...keepIds.flatMap(id => ['--keep-id', id]),
-  ...keepTitles.flatMap(t => ['--keep-title', t]),
-  ...(!keepActiveTasks ? ['--no-keep-active-tasks'] : []),
-  ...(keepUntitled ? ['--keep-untitled'] : []),
-  ...(keepRecentHours != null ? ['--keep-recent-hours', String(keepRecentHours)] : []),
-  ...(window ? ['--window', window] : []),
-]), { readOnly: true, browser: true });
-tool('drafts_prune', 'Preview or apply safe draft cleanup preserving whitelisted draft IDs, active tasks and titles.', {
-  account,
-  type: z.string().default('all'),
-  keepIds: z.array(z.string()).default([]),
-  keepTitles: z.array(z.string()).default([]),
-  keepActiveTasks: z.boolean().default(true),
-  keepUntitled: z.boolean().default(false),
-  keepRecentHours: z.number().min(0).optional(),
-  maxDelete: z.number().int().min(1).max(1000).default(200),
-  apply: z.boolean().default(false),
-  receiptPath: packagePath.optional(),
-  window: windowMode.optional(),
-}, ({ account, type, keepIds, keepTitles, keepActiveTasks, keepUntitled, keepRecentHours, maxDelete, apply, receiptPath, window }) => callCli([
-  'drafts', 'prune', '--account', account, '--type', type,
-  ...keepIds.flatMap(id => ['--keep-id', id]),
-  ...keepTitles.flatMap(t => ['--keep-title', t]),
-  ...(!keepActiveTasks ? ['--no-keep-active-tasks'] : []),
-  ...(keepUntitled ? ['--keep-untitled'] : []),
-  ...(keepRecentHours != null ? ['--keep-recent-hours', String(keepRecentHours)] : []),
-  '--max-delete', String(maxDelete),
-  ...(receiptPath ? ['--receipt', receiptPath] : []),
-  ...(apply ? ['--apply'] : []),
-  ...(window ? ['--window', window] : []),
-]), { readOnly: false, browser: true });
-tool('queue_execute', 'Execute due authorized tasks for one bounded batch or account. A blocked account does not stop other eligible accounts.', {
-  account: account.optional(), batchId: batchId.optional(), limit: z.number().int().min(1).max(1000).default(10), window: windowMode.optional(), coverTimeout: z.number().int().min(10).max(900).optional(),
-}, async ({ account, batchId, limit, window, coverTimeout }) => {
-  if (!account && !batchId) throw new Error('queue_execute requires account or batchId');
-  const plan = workerController.plan({ account, batchId });
-  const intended = plan.tasks.filter(task => task.execution?.eligible).slice(0, limit);
-  if (!intended.length) return { ok: true, executed: [], message: 'No due eligible task in this selection' };
-  const logDir = path.join(home, 'workers');
-  await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
-  const logPath = path.join(logDir, `batch-${Date.now()}.log`);
-  const log = await fs.open(logPath, 'wx', 0o600);
-  try {
-    const child = spawn(process.execPath, [
-      cli, 'worker-batch', ...(batchId ? ['--batch', batchId] : []),
-      ...(account ? ['--account', account] : []), '--limit', String(limit), '--log', logPath,
-      ...(window ? ['--window', window] : []),
-      ...(coverTimeout != null ? ['--cover-timeout', String(coverTimeout)] : []),
-    ], {
-      env: process.env, detached: true, stdio: ['ignore', log.fd, log.fd],
-    });
-    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-    child.unref();
-    return { ok: true, status: 'worker_started', account, batchId, workerPid: child.pid, log: logPath,
-      taskIds: intended.map(task => task.id), message: 'Use tasks_list and task_get for per-task outcomes; start is not submission.' };
-  } finally { await log.close(); }
-}, { readOnly: false, browser: true });
-tool('queue_heal', 'Reclaim orphaned pre-submission dead-worker running tasks and release stale account write blockers safely.', {
-  account: account.optional(),
-}, ({ account }) => callCli(['heal', ...(account ? ['--account', account] : [])]), { readOnly: false });
-tool('queue_execute_parallel', 'Execute due authorized tasks concurrently across multiple isolated accounts with per-account pacing and circuit-breaker quarantine.', {
-  accounts: z.array(account).optional(),
-  batchId: batchId.optional(),
-  limit: z.number().int().min(1).max(1000).default(25),
-  minIntervalSec: z.number().min(0).max(3600).default(48),
-  window: windowMode.optional(),
-  coverTimeout: z.number().int().min(10).max(900).optional(),
-}, ({ accounts, batchId, limit, minIntervalSec, window, coverTimeout }) => callCli([
-  'run-parallel',
-  ...(accounts?.length ? ['--accounts', accounts.join(',')] : []),
-  ...(batchId ? ['--batch', batchId] : []),
-  '--limit', String(limit),
-  '--min-interval-sec', String(minIntervalSec),
-  ...(window ? ['--window', window] : []),
-  ...(coverTimeout != null ? ['--cover-timeout', String(coverTimeout)] : []),
-], { timeout: 1_800_000 }), { readOnly: false, browser: true });
-tool('boards_list', 'List public and private profile boards (albums) for a bound account.', {
-  account, window: windowMode.default('background'),
-}, ({ account, window }) => callCli(['boards', 'list', '--account', account, '--window', window]), { browser: true });
-tool('boards_ensure', 'Idempotently create or update profile boards (albums) for a bound account.', {
-  account,
-  title: z.string().optional(),
-  desc: z.string().optional(),
-  privacy: z.enum(['public', 'private']).default('public'),
-  specs: z.array(z.object({ title: z.string().min(1), desc: z.string().optional(), privacy: z.union([z.literal(0), z.literal(1), z.enum(['public', 'private'])]).optional(), order: z.number().optional(), boardId: z.string().optional() })).optional(),
-  privatizeUnlisted: z.boolean().default(false),
-  deleteEmptyUnlisted: z.boolean().default(false),
-  window: windowMode.default('background'),
-}, ({ account, title, desc, privacy, specs, privatizeUnlisted, deleteEmptyUnlisted, window }) => callCli([
-  'boards', 'ensure', '--account', account, '--privacy', privacy, '--window', window,
-  ...(title ? ['--title', title] : []),
-  ...(desc ? ['--desc', desc] : []),
-  ...(specs ? ['--specs', JSON.stringify(specs)] : []),
-  ...(privatizeUnlisted ? ['--privatize-unlisted'] : []),
-  ...(deleteEmptyUnlisted ? ['--delete-empty-unlisted'] : []),
-]), { readOnly: false, browser: true });
-tool('boards_assign', 'Assign published notes to a profile board with rate-limit detection and anti-spam pacing.', {
-  account,
-  board: z.string().min(1),
-  notes: z.array(noteId).min(1).max(200),
-  delayMs: z.number().int().min(250).max(30000).default(1000),
-  window: windowMode.default('background'),
-}, ({ account, board, notes, delayMs, window }) => callCli([
-  'boards', 'assign', '--account', account, '--board', board, '--notes', notes.join(','), '--delay-ms', String(delayMs), '--window', window,
-], { timeout: 600_000 }), { readOnly: false, browser: true });
-tool('boards_reorder', 'Reorder profile boards top-to-bottom on the creator profile page.', {
-  account,
-  order: z.array(z.string().min(1)).min(1),
-  window: windowMode.default('background'),
-}, ({ account, order, window }) => callCli([
-  'boards', 'reorder', '--account', account, '--order', order.join(','), '--window', window,
-]), { readOnly: false, browser: true });
-tool('collections_list', 'List creator note collections shown on the profile homepage for a bound account.', {
-  account,
-  withNotes: z.boolean().default(false),
-  window: windowMode.default('background'),
-}, ({ account, withNotes, window }) => callCli([
-  'collections', 'list', '--account', account, '--window', window,
-  ...(withNotes ? ['--with-notes'] : []),
-]), { browser: true });
-tool('collections_notes', 'Read member notes inside a creator note collection.', {
-  account,
-  collection: z.string().min(1),
-  window: windowMode.default('background'),
-}, ({ account, collection, window }) => callCli([
-  'collections', 'notes', '--account', account, '--collection', collection, '--window', window,
-]), { browser: true });
-tool('collections_ensure', 'Idempotently create or rename creator note collections (title <= 20 chars, desc <= 50 chars), supporting 1:1 legacy collection ID upgrades.', {
-  account,
-  title: z.string().max(20).optional(),
-  desc: z.string().max(50).optional(),
-  collectionId: z.string().optional(),
-  legacyCollectionId: z.string().optional(),
-  specs: z.array(z.object({
-    key: z.string().optional(),
-    domainId: z.string().optional(),
-    collectionId: z.string().optional(),
-    legacyCollectionId: z.string().optional(),
-    title: z.string().min(1).max(20),
-    desc: z.string().max(50).optional(),
-    order: z.number().optional(),
-  })).optional(),
-  deleteEmptyUnlisted: z.boolean().default(false),
-  window: windowMode.default('background'),
-}, ({ account, title, desc, collectionId, legacyCollectionId, specs, deleteEmptyUnlisted, window }) => callCli([
-  'collections', 'ensure', '--account', account, '--window', window,
-  ...(title ? ['--title', title] : []),
-  ...(desc ? ['--desc', desc] : []),
-  ...(collectionId ? ['--collection-id', collectionId] : []),
-  ...(legacyCollectionId ? ['--legacy-collection-id', legacyCollectionId] : []),
-  ...(specs ? ['--specs', JSON.stringify(specs)] : []),
-  ...(deleteEmptyUnlisted ? ['--delete-empty-unlisted'] : []),
-], { timeout: 300_000 }), { readOnly: false, browser: true });
-tool('collections_assign', 'Batch-assign published notes into creator note collections with per-note fallback and anti-spam pacing.', {
-  account,
-  collection: z.string().optional(),
-  notes: z.array(noteId).max(1000).optional(),
-  plan: z.array(z.object({ collection: z.string().min(1), notes: z.array(noteId).min(1) })).optional(),
-  batchSize: z.number().int().min(1).max(50).default(20),
-  delayMs: z.number().int().min(200).max(10000).default(600),
-  window: windowMode.default('background'),
-}, ({ account, collection, notes, plan, batchSize, delayMs, window }) => callCli([
-  'collections', 'assign', '--account', account,
-  ...(collection ? ['--collection', collection] : []),
-  ...(notes?.length ? ['--notes', notes.join(',')] : []),
-  ...(plan?.length ? ['--plan', JSON.stringify(plan)] : []),
-  '--batch-size', String(batchSize),
-  '--delay-ms', String(delayMs),
-  '--window', window,
-], { timeout: 600_000 }), { readOnly: false, browser: true });
-tool('collections_remove', 'Batch-remove notes from creator note collections without deleting the underlying notes.', {
-  account,
-  collection: z.string().optional(),
-  notes: z.array(noteId).max(1000).optional(),
-  plan: z.array(z.object({ collection: z.string().min(1), notes: z.array(noteId).min(1) })).optional(),
-  batchSize: z.number().int().min(1).max(50).default(20),
-  delayMs: z.number().int().min(200).max(10000).default(600),
-  window: windowMode.default('background'),
-}, ({ account, collection, notes, plan, batchSize, delayMs, window }) => callCli([
-  'collections', 'remove', '--account', account,
-  ...(collection ? ['--collection', collection] : []),
-  ...(notes?.length ? ['--notes', notes.join(',')] : []),
-  ...(plan?.length ? ['--plan', JSON.stringify(plan)] : []),
-  '--batch-size', String(batchSize),
-  '--delay-ms', String(delayMs),
-  '--window', window,
-], { timeout: 600_000 }), { readOnly: false, browser: true });
-tool('collections_delete', 'Delete empty redundant creator note collections (refuses paid or non-empty collections unless force=true).', {
-  account,
-  collections: z.array(z.string().min(1)).min(1),
-  force: z.boolean().default(false),
-  window: windowMode.default('background'),
-}, ({ account, collections, force, window }) => callCli([
-  'collections', 'delete', '--account', account, '--collection', collections.join(','),
-  ...(force ? ['--force'] : []), '--window', window,
-]), { readOnly: false, browser: true });
-tool('collections_sort', 'Reorder member notes inside a creator note collection.', {
-  account,
-  collection: z.string().min(1),
-  notes: z.array(noteId).min(1),
-  window: windowMode.default('background'),
-}, ({ account, collection, notes, window }) => callCli([
-  'collections', 'sort', '--account', account, '--collection', collection, '--notes', notes.join(','), '--window', window,
-]), { readOnly: false, browser: true });
-tool('comments_mentions', 'Read incoming comment notifications on owned notes without mutating state.', {
-  account, pages: z.number().int().min(1).max(15).default(5), window: windowMode.default('background'),
-}, ({ account, pages, window }) => callCli(['comments', 'mentions', '--account', account, '--pages', String(pages), '--window', window]), { browser: true });
-tool('comments_verify', 'Verify live comment threads and check whether the creator has already replied to candidate comments.', {
-  account,
-  targets: z.array(z.object({ note_id: noteId, note_title: z.string().optional(), xsec_token: z.string().optional(), comment_ids: z.array(z.string().min(1)) })).min(1),
-  creatorName: z.string().optional(),
-  window: windowMode.default('background'),
-}, ({ account, targets, creatorName, window }) => callCli([
-  'comments', 'verify', '--account', account, '--targets', JSON.stringify(targets),
-  ...(creatorName ? ['--creator-name', creatorName] : []), '--window', window,
-]), { browser: true });
-tool('comments_reply', 'Post replies to reader comments with 2-factor target quote verification and live DOM readback.', {
-  account,
-  plan: z.array(z.object({ label: z.string().optional(), note_id: noteId, note_title: z.string().optional(), xsec_token: z.string().optional(), comment_id: z.string().min(1), expected_snippet: z.string().min(1), reply_text: z.string().min(1) })).min(1),
-  outFile: packagePath.optional(),
-  creatorName: z.string().optional(),
-  window: windowMode.default('foreground'),
-}, ({ account, plan, outFile, creatorName, window }) => callCli([
-  'comments', 'reply', '--account', account, '--plan', JSON.stringify(plan),
-  ...(outFile ? ['--out', outFile] : []),
-  ...(creatorName ? ['--creator-name', creatorName] : []),
-  '--window', window,
-], { timeout: 600_000 }), { readOnly: false, browser: true });
+const TOOLS = [
+  ['accounts_list', 'List locally configured accounts and browser profile bindings.', {}, () => callCli(['account', 'list'])],
+  ['account_probe', 'Read the logged-in account stable ID from the selected Chrome profile.', { profile: z.string().min(1) }, (i) => callCli(['account', 'probe', '--profile', i.profile]), B],
+  ['account_bind', 'Save a local account binding. This configures an account; it does not publish.', { account, userId: z.string().min(1), profile: z.string().min(1), name: z.string().optional() }, (i) => callCli(['account', 'add', i.account, '--user-id', i.userId, '--profile', i.profile, ...flag('--name', i.name)]), W],
+  ['account_auto_bind', 'Probe connected OpenCLI Browser Bridge profiles and bind matching logged-in platform user IDs automatically.', { specs: z.array(z.object({ alias: z.string().min(1), userId: z.string().optional(), name: z.string().optional() })).default([]), window: winBg }, (i) => callCli(['account', 'auto-bind', '--specs', JSON.stringify(i.specs), '--window', i.window]), WB],
+  ['browser_profiles_ensure', 'Provision isolated side-by-side Chrome user-data-dir profiles and inspect OpenCLI extension readiness.', { accounts: z.array(account).optional(), profilesRoot: absPath.optional(), open: z.boolean().default(false), creatorTabs: z.boolean().default(true) }, (i) => callCli(['browser-profiles', 'ensure', ...(i.accounts?.length ? ['--accounts', i.accounts.join(',')] : []), ...flag('--profiles-root', i.profilesRoot), ...flag('--open', i.open), ...(!i.creatorTabs ? ['--no-creator-tabs'] : [])]), WB],
+  ['doctor', 'Check the local installation and browser connection; optionally verify a bound account.', { account: account.optional(), redact: z.boolean().default(false) }, (i) => callCli(['doctor', ...flag('--account', i.account), ...flag('--redact', i.redact)]), B],
+  ['account_status', 'Read local bindings and same-machine owner conflicts without a browser call.', { account: account.optional() }, (i) => callCli(['account', 'status', ...(i.account ? [i.account] : [])])],
+  ['notes_list', 'Read the account creator inventory.', { account, limit, window: windowMode.optional() }, (i) => callCli(['inventory', '--account', i.account, '--limit', String(i.limit), ...flag('--window', i.window)]), B],
+  ['note_get', 'Read the same platform note title, body, native topics and exposed media fields.', { account, noteId, noteType: z.enum(['normal', 'video']).default('normal'), window: windowMode.optional() }, (i) => callCli(['note', i.noteId, '--account', i.account, '--note-type', i.noteType, ...flag('--window', i.window)]), B],
+  ['package_inspect', 'Validate a local image or video package and calculate its content fingerprint.', { path: absPath }, (i) => callCli(['inspect', i.path, '--json'])],
+  ['package_preflight', 'Run zero-browser pre-flight schema and platform compliance checks on a package.', { path: absPath, compliance: z.enum(['general', 'medical-science', 'off']).default('general') }, (i) => callCli(['preflight', i.path, '--compliance', i.compliance])],
+  ['package_ingest', 'Import a local package as a draft task.', { path: absPath, allowCoverRetry: z.boolean().default(false) }, (i) => callCli(['ingest', i.path, ...flag('--allow-retry', i.allowCoverRetry)]), W],
+  ['packages_ingest', 'Import an explicit set of packages into one batch.', { paths: z.array(absPath).min(1).max(1000), batchId: batchId.optional(), dryRun: z.boolean().default(false), allowCoverRetry: z.boolean().default(false) }, (i) => callCli(['ingest-batch', ...i.paths, ...flag('--batch', i.batchId), ...flag('--dry-run', i.dryRun), ...flag('--allow-retry', i.allowCoverRetry)]), W],
+  ['tasks_list', 'List tasks, eligibility and blockers in the shared queue.', { account: account.optional(), batchId: batchId.optional(), all: z.boolean().default(false) }, (i) => callCli(['plan', ...flag('--account', i.account), ...flag('--batch', i.batchId), ...flag('--all', i.all)])],
+  ['queue_checkpoint', 'Inspect queue pause state, active blockers, latest execution breakpoint and eligible task counts.', { account: account.optional(), batchId: batchId.optional() }, (i) => callCli(['checkpoint', ...flag('--account', i.account), ...flag('--batch', i.batchId)])],
+  ['task_review', 'Read exact task content, frozen media, field differences and owner readback without a browser call or publication.', { taskId: taskId.optional(), account: account.optional(), fingerprint: z.string().optional(), revision: z.string().optional() }, (i) => callCli(['review', ...(i.taskId ? [i.taskId] : []), ...flag('--account', i.account), ...flag('--fingerprint', i.fingerprint), ...flag('--revision', i.revision)])],
+  ['task_get', 'Read task status, attempt history and platform readback. Use after task_execute.', { taskId }, (i) => callCli(['show', i.taskId])],
+  ['task_authorize', 'Record existing user authorization and queue this task.', { taskId, authorization: z.string().min(1), at: z.iso.datetime({ offset: true }).optional(), fingerprint: z.string().optional(), revision: z.string().optional(), force: z.boolean().default(false) }, (i) => callCli(['approve', i.taskId, '--authorization', i.authorization, ...(i.at ? ['--at', i.at] : ['--now']), ...flag('--fingerprint', i.fingerprint), ...flag('--revision', i.revision), ...flag('--force', i.force)]), W],
+  ['batch_authorize', 'Record one existing user instruction for the frozen tasks in a batch.', { batchId, authorization: z.string().min(1), at: z.iso.datetime({ offset: true }).optional(), force: z.boolean().default(false) }, (i) => callCli(['approve-batch', i.batchId, '--authorization', i.authorization, ...(i.at ? ['--at', i.at] : ['--now']), ...flag('--force', i.force)]), W],
+  ['task_cancel', 'Cancel an unstarted task.', { taskId, reason: z.string().min(1).optional() }, (i) => callCli(['cancel', i.taskId, ...flag('--reason', i.reason)]), W],
+  ['queue_pause', 'Pause queued tasks for an account or batch.', { account: account.optional(), batchId: batchId.optional(), reason: z.string().optional() }, (i) => callCli(['pause', ...flag('--account', i.account), ...flag('--batch', i.batchId), ...flag('--reason', i.reason)]), W],
+  ['queue_resume', 'Resume paused tasks for an account or batch under their existing authorization.', { account: account.optional(), batchId: batchId.optional() }, (i) => callCli(['resume', ...flag('--account', i.account), ...flag('--batch', i.batchId)]), W],
+  ['task_execute', 'Start one authorized task in a separate worker.', { taskId, window: windowMode.optional(), coverTimeout: z.number().int().min(10).max(900).optional() }, (i) => startTaskWorker(i.taskId, i), WB],
+  ['cover_repair', 'Repair an existing video note custom cover without uploading video or images.', { account: account.optional(), noteId: noteId.optional(), fromTask: taskId.optional(), packagePath: absPath.optional(), cover: absPath.optional(), title: z.string().optional(), body: z.string().optional(), topics: z.array(z.string()).max(10).optional(), declarations: z.object({ original: z.boolean().optional(), aiGenerated: z.boolean().optional() }).optional(), batchId: batchId.optional(), force: z.boolean().default(false), retry: z.boolean().default(true), dryRun: z.boolean().default(false), run: z.boolean().default(true), window: windowMode.optional(), coverTimeout: z.number().int().min(10).max(900).optional() }, (i) => callCli(['repair-cover', ...flag('--account', i.account), ...flag('--note-id', i.noteId), ...flag('--from-task', i.fromTask), ...flag('--package', i.packagePath), ...flag('--cover', i.cover), ...(i.title != null ? ['--title', i.title] : []), ...(i.body != null ? ['--body', i.body] : []), ...(i.topics ? i.topics.flatMap((t) => ['--topic', t]) : []), ...(i.declarations ? ['--declarations', JSON.stringify(i.declarations)] : []), ...flag('--batch', i.batchId), ...flag('--force', i.force), ...(!i.retry ? ['--no-retry'] : []), ...flag('--dry-run', i.dryRun), ...(!i.run ? ['--no-run'] : []), ...flag('--window', i.window), ...flag('--cover-timeout', i.coverTimeout)], { timeout: i.run && !i.dryRun ? 1_000_000 : 180_000 }), WB],
+  ['task_reconcile', 'Read platform state to resolve an interrupted or uncertain attempt.', { taskId, noteId: noteId.optional(), absent: z.boolean().default(false), reason: z.string().optional(), window: windowMode.optional() }, (i) => callCli(['reconcile', i.taskId, ...flag('--note-id', i.noteId), ...flag('--absent', i.absent), ...flag('--reason', i.reason), ...flag('--window', i.window)]), WB],
+  ['task_handoff', 'Read a frozen task handoff with manual recovery instructions.', { taskId }, (i) => callCli(['handoff', i.taskId])],
+  ['task_prepare', 'Fill and inspect one authorized task without submitting it.', { taskId }, (i) => startTaskWorker(i.taskId, { prepareOnly: true }), WB],
+  ['task_link_existing', 'Read and link an existing platform note after manual publication.', { taskId, noteId, reason: z.string().min(1), coverEvidence: absPath.optional() }, (i) => callCli(['link-existing', i.taskId, '--note-id', i.noteId, '--reason', i.reason, ...flag('--cover-evidence', i.coverEvidence)]), WB],
+  ['cover_evidence', 'Recompute cover content evidence bound to one frozen task and current cover.', { taskId, noteId, platformCover: absPath, output: absPath }, (i) => callCli(['cover-evidence', i.taskId, '--note-id', i.noteId, '--platform-cover', i.platformCover, '--output', i.output]), WB],
+  ['task_supersede', 'Retire a historical task in favor of a verified replacement.', { taskId, replacementTaskId: taskId, reason: z.string().min(1) }, (i) => callCli(['supersede', i.taskId, '--replacement-task', i.replacementTaskId, '--reason', i.reason]), WB],
+  ['metrics_collect', 'Read account metrics into the local account history.', { account, limit }, (i) => callCli(['collect', '--account', i.account, '--limit', String(i.limit)]), WB],
+  ['metrics_history', 'Read append-only observations for an account and optional note.', { account, noteId: noteId.optional(), limit }, (i) => callCli(['metrics-history', '--account', i.account, ...flag('--note-id', i.noteId), '--limit', String(i.limit)])],
+  ['catalog_list', 'Read local account assets, series and maintenance status.', { account: account.optional(), seriesId: z.string().optional(), status: z.string().optional(), limit }, (i) => callCli(['catalog', ...flag('--account', i.account), ...flag('--series', i.seriesId), ...flag('--status', i.status), '--limit', String(i.limit)])],
+  ['catalog_sync', 'Read creator inventory into the local asset map.', { account, limit }, (i) => callCli(['catalog', 'sync', '--account', i.account, '--limit', String(i.limit)]), WB],
+  ['catalog_update', 'Record local series, content type or maintenance judgment for an existing note.', { account, noteId, seriesId: z.string().optional(), episode: z.string().optional(), contentType: z.string().optional(), maintenanceStatus: z.enum(['unreviewed', 'keep', 'needs_fact_check', 'needs_copy', 'needs_media', 'updated', 'waiting_evidence', 'video_pending']).optional(), reason: z.string().optional(), sourcePath: absPath.optional() }, (i) => callCli(['catalog', 'set', i.noteId, '--account', i.account, ...flag('--series', i.seriesId), ...flag('--episode', i.episode), ...flag('--content-type', i.contentType), ...flag('--maintenance-status', i.maintenanceStatus), ...flag('--reason', i.reason), ...flag('--source', i.sourcePath)]), W],
+  ['catalog_consolidate', 'Atomically move local organization metadata to a canonical duplicate.', { account, canonicalNoteId: noteId, supersededNoteId: noteId, seriesId: z.string().optional(), episode: z.string().optional(), contentType: z.string().optional(), sourcePath: absPath.optional(), reason: z.string().min(1) }, (i) => callCli(['catalog', 'consolidate', i.canonicalNoteId, '--account', i.account, '--superseded-note-id', i.supersededNoteId, '--reason', i.reason, ...flag('--series', i.seriesId), ...flag('--episode', i.episode), ...flag('--content-type', i.contentType), ...flag('--source', i.sourcePath)]), W],
+  ['catalog_receipts', 'Read local catalog consolidation receipts for an account.', { account, limit }, (i) => callCli(['catalog', 'receipts', '--account', i.account, '--limit', String(i.limit)])],
+  ['series_list', 'Read local series, expected episodes, platform notes and prepared tasks.', { account, seriesId: z.string().optional() }, (i) => callCli(['catalog', 'series', '--account', i.account, ...flag('--series', i.seriesId)])],
+  ['series_define', 'Define a local content series and its expected episode labels.', { account, seriesId: z.string().min(1), title: z.string().min(1), description: z.string().optional(), expectedEpisodes: z.array(z.string()).default([]) }, (i) => callCli(['catalog', 'series', '--account', i.account, '--series', i.seriesId, '--title', i.title, ...flag('--description', i.description), ...(i.expectedEpisodes.length ? ['--episodes', i.expectedEpisodes.join(',')] : [])]), W],
+  ['account_policy', 'Read or update a private account inspection brief.', { account, policy: z.record(z.string(), z.unknown()).optional() }, (i) => callCli(['catalog', 'policy', '--account', i.account, ...(i.policy ? ['--file', JSON.stringify(i.policy)] : [])]), W],
+  ['inspection_candidates', 'Read incremental local maintenance candidates.', { account, limit: z.number().int().min(1).max(100).default(6) }, (i) => callCli(['catalog', 'inspection', '--account', i.account, '--limit', String(i.limit)])],
+  ['inspection_cursor', 'Read or advance the local inspection watermark.', { account, watermark: z.iso.datetime({ offset: true }).optional(), boundaryNoteIds: z.array(noteId).default([]) }, (i) => callCli(['catalog', 'cursor', '--account', i.account, ...flag('--watermark', i.watermark), ...(i.boundaryNoteIds.length ? ['--boundary', i.boundaryNoteIds.join(',')] : [])]), W],
+  ['state_backup', 'Create an online SQLite snapshot with selected configuration and receipts.', { destination: absPath }, (i) => callCli(['backup', '--out', i.destination]), W],
+  ['state_restore', 'Preview or restore a backup into an empty state directory.', { backupPath: absPath, target: absPath.optional(), pathMappings: z.array(z.object({ from: absPath, to: absPath })).default([]), apply: z.boolean().default(false) }, (i) => callCli(['restore', i.backupPath, ...flag('--target', i.target), '--path-mappings', JSON.stringify(i.pathMappings), ...flag('--apply', i.apply)]), W],
+  ['media_info', 'Inspect local dimensions, container and optional ffprobe streams.', { path: absPath, ffprobe: z.boolean().default(false) }, (i) => callCli(['media-info', i.path, ...flag('--ffprobe', i.ffprobe)])],
+  ['drafts_audit', 'Audit creator drafts with active-task and explicit preservation whitelists.', draftSchema, (i) => callCli(['drafts', 'audit', ...draftArgs(i)]), B],
+  ['drafts_prune', 'Preview or apply safe draft cleanup preserving whitelisted drafts.', { ...draftSchema, maxDelete: z.number().int().min(1).max(1000).default(200), apply: z.boolean().default(false), receiptPath: absPath.optional() }, (i) => callCli(['drafts', 'prune', ...draftArgs(i), '--max-delete', String(i.maxDelete), ...flag('--receipt', i.receiptPath), ...flag('--apply', i.apply)]), WB],
+  ['queue_execute', 'Execute due authorized tasks for one bounded batch or account.', { account: account.optional(), batchId: batchId.optional(), limit: z.number().int().min(1).max(1000).default(10), window: windowMode.optional(), coverTimeout: z.number().int().min(10).max(900).optional() }, async (i) => {
+    if (!i.account && !i.batchId) throw new Error('queue_execute requires account or batchId');
+    const intended = workerController.plan({ account: i.account, batchId: i.batchId }).tasks.filter((t) => t.execution?.eligible).slice(0, i.limit);
+    if (!intended.length) return { ok: true, executed: [], message: 'No due eligible task in this selection' };
+    const w = await spawnWorker('batch', ['worker-batch', ...flag('--batch', i.batchId), ...flag('--account', i.account), '--limit', String(i.limit), ...flag('--window', i.window), ...flag('--cover-timeout', i.coverTimeout)]);
+    return { ok: true, status: 'worker_started', account: i.account, batchId: i.batchId, ...w, taskIds: intended.map((t) => t.id), message: 'Use tasks_list and task_get for per-task outcomes; start is not submission.' };
+  }, WB],
+  ['queue_heal', 'Reclaim orphaned pre-submission dead-worker running tasks and release stale account blockers.', { account: account.optional() }, (i) => callCli(['heal', ...flag('--account', i.account)]), W],
+  ['queue_execute_parallel', 'Execute due authorized tasks concurrently across multiple isolated accounts.', { accounts: z.array(account).optional(), batchId: batchId.optional(), limit: z.number().int().min(1).max(1000).default(25), minIntervalSec: z.number().min(0).max(3600).default(48), window: windowMode.optional(), coverTimeout: z.number().int().min(10).max(900).optional() }, (i) => callCli(['run-parallel', ...(i.accounts?.length ? ['--accounts', i.accounts.join(',')] : []), ...flag('--batch', i.batchId), '--limit', String(i.limit), '--min-interval-sec', String(i.minIntervalSec), ...flag('--window', i.window), ...flag('--cover-timeout', i.coverTimeout)], { timeout: 1_800_000 }), WB],
+  ['boards_list', 'List public and private profile boards (albums).', { account, window: winBg }, (i) => callCli(['boards', 'list', '--account', i.account, '--window', i.window]), B],
+  ['boards_ensure', 'Idempotently create or update profile boards (albums).', { account, title: z.string().optional(), desc: z.string().optional(), privacy: z.enum(['public', 'private']).default('public'), specs: z.array(z.object({ title: z.string().min(1), desc: z.string().optional(), privacy: z.union([z.literal(0), z.literal(1), z.enum(['public', 'private'])]).optional(), order: z.number().optional(), boardId: z.string().optional() })).optional(), privatizeUnlisted: z.boolean().default(false), deleteEmptyUnlisted: z.boolean().default(false), window: winBg }, (i) => callCli(['boards', 'ensure', '--account', i.account, '--privacy', i.privacy, '--window', i.window, ...flag('--title', i.title), ...flag('--desc', i.desc), ...(i.specs ? ['--specs', JSON.stringify(i.specs)] : []), ...flag('--privatize-unlisted', i.privatizeUnlisted), ...flag('--delete-empty-unlisted', i.deleteEmptyUnlisted)]), WB],
+  ['boards_assign', 'Assign published notes to a profile board with anti-spam pacing.', { account, board: z.string().min(1), notes: z.array(noteId).min(1).max(200), delayMs: z.number().int().min(250).max(30000).default(1000), window: winBg }, (i) => callCli(['boards', 'assign', '--account', i.account, '--board', i.board, '--notes', i.notes.join(','), '--delay-ms', String(i.delayMs), '--window', i.window], { timeout: 600_000 }), WB],
+  ['boards_reorder', 'Reorder profile boards top-to-bottom on the creator profile page.', { account, order: z.array(z.string().min(1)).min(1), window: winBg }, (i) => callCli(['boards', 'reorder', '--account', i.account, '--order', i.order.join(','), '--window', i.window]), WB],
+  ['collections_list', 'List creator note collections shown on the profile homepage.', { account, withNotes: z.boolean().default(false), window: winBg }, (i) => callCli(['collections', 'list', '--account', i.account, '--window', i.window, ...flag('--with-notes', i.withNotes)]), B],
+  ['collections_notes', 'Read member notes inside a creator note collection.', { account, collection: z.string().min(1), window: winBg }, (i) => callCli(['collections', 'notes', '--account', i.account, '--collection', i.collection, '--window', i.window]), B],
+  ['collections_ensure', 'Idempotently create or rename creator note collections.', { account, title: z.string().max(20).optional(), desc: z.string().max(50).optional(), collectionId: z.string().optional(), legacyCollectionId: z.string().optional(), specs: z.array(z.object({ key: z.string().optional(), domainId: z.string().optional(), collectionId: z.string().optional(), legacyCollectionId: z.string().optional(), title: z.string().min(1).max(20), desc: z.string().max(50).optional(), order: z.number().optional() })).optional(), deleteEmptyUnlisted: z.boolean().default(false), window: winBg }, (i) => callCli(['collections', 'ensure', '--account', i.account, '--window', i.window, ...flag('--title', i.title), ...flag('--desc', i.desc), ...flag('--collection-id', i.collectionId), ...flag('--legacy-collection-id', i.legacyCollectionId), ...(i.specs ? ['--specs', JSON.stringify(i.specs)] : []), ...flag('--delete-empty-unlisted', i.deleteEmptyUnlisted)], { timeout: 300_000 }), WB],
+  ['collections_assign', 'Batch-assign published notes into creator note collections.', { account, collection: z.string().optional(), notes: z.array(noteId).max(1000).optional(), plan: z.array(z.object({ collection: z.string().min(1), notes: z.array(noteId).min(1) })).optional(), batchSize: z.number().int().min(1).max(50).default(20), delayMs: z.number().int().min(200).max(10000).default(600), window: winBg }, (i) => callCli(['collections', 'assign', '--account', i.account, ...batchArgs(i)], { timeout: 600_000 }), WB],
+  ['collections_remove', 'Batch-remove notes from creator note collections.', { account, collection: z.string().optional(), notes: z.array(noteId).max(1000).optional(), plan: z.array(z.object({ collection: z.string().min(1), notes: z.array(noteId).min(1) })).optional(), batchSize: z.number().int().min(1).max(50).default(20), delayMs: z.number().int().min(200).max(10000).default(600), window: winBg }, (i) => callCli(['collections', 'remove', '--account', i.account, ...batchArgs(i)], { timeout: 600_000 }), WB],
+  ['collections_delete', 'Delete empty redundant creator note collections.', { account, collections: z.array(z.string().min(1)).min(1), force: z.boolean().default(false), window: winBg }, (i) => callCli(['collections', 'delete', '--account', i.account, '--collection', i.collections.join(','), ...flag('--force', i.force), '--window', i.window]), WB],
+  ['collections_sort', 'Reorder member notes inside a creator note collection.', { account, collection: z.string().min(1), notes: z.array(noteId).min(1), window: winBg }, (i) => callCli(['collections', 'sort', '--account', i.account, '--collection', i.collection, '--notes', i.notes.join(','), '--window', i.window]), WB],
+  ['comments_mentions', 'Read incoming comment notifications on owned notes.', { account, pages: z.number().int().min(1).max(15).default(5), window: winBg }, (i) => callCli(['comments', 'mentions', '--account', i.account, '--pages', String(i.pages), '--window', i.window]), B],
+  ['comments_verify', 'Verify live comment threads and check whether creator has already replied.', { account, targets: z.array(z.object({ note_id: noteId, note_title: z.string().optional(), xsec_token: z.string().optional(), comment_ids: z.array(z.string().min(1)) })).min(1), creatorName: z.string().optional(), window: winBg }, (i) => callCli(['comments', 'verify', '--account', i.account, '--targets', JSON.stringify(i.targets), ...flag('--creator-name', i.creatorName), '--window', i.window]), B],
+  ['comments_reply', 'Post replies with 2-factor target quote verification and live DOM readback.', { account, plan: z.array(z.object({ label: z.string().optional(), note_id: noteId, note_title: z.string().optional(), xsec_token: z.string().optional(), comment_id: z.string().min(1), expected_snippet: z.string().min(1), reply_text: z.string().min(1) })).min(1), outFile: absPath.optional(), creatorName: z.string().optional(), window: windowMode.default('foreground') }, (i) => callCli(['comments', 'reply', '--account', i.account, '--plan', JSON.stringify(i.plan), ...flag('--out', i.outFile), ...flag('--creator-name', i.creatorName), '--window', i.window], { timeout: 600_000 }), WB],
+  ['governance_presets', 'List built-in account warmup, pacing, and cooldown governance presets.', {}, () => callCli(['governance', 'presets'])],
+  ['governance_status', 'Show the active local governance policy for an account.', { account }, (i) => callCli(['governance', 'show', '--account', i.account])],
+  ['governance_configure', 'Apply a built-in governance preset or custom JSON policy locally.', { account, preset: z.enum(['new_account_warmup', 'steady_healthy', 'post_warning_cooldown', 'unrestricted']).optional(), policyJson: z.string().optional(), cooldownDays: z.number().int().min(1).max(30).optional(), allowActions: z.array(z.string()).optional(), reason: z.string().optional() }, (i) => callCli(['governance', 'set', '--account', i.account, ...flag('--preset', i.preset), ...flag('--json', i.policyJson), ...flag('--days', i.cooldownDays), ...(i.allowActions?.length ? ['--allow-actions', i.allowActions.join(',')] : []), ...flag('--reason', i.reason)]), W],
+  ['governance_cooldown', 'Activate a post-warning cooldown freeze on high-risk account writes.', { account, days: z.number().int().min(1).max(30).default(7), reason: z.string().optional(), allowActions: z.array(z.string()).optional() }, (i) => callCli(['governance', 'cooldown', '--account', i.account, '--days', String(i.days), ...flag('--reason', i.reason), ...(i.allowActions?.length ? ['--allow-actions', i.allowActions.join(',')] : [])]), W],
+  ['governance_audit', 'Run a zero-browser governance preflight evaluation for an action.', { account, action: z.string().default('publish_new'), seriesId: z.string().optional() }, (i) => callCli(['governance', 'audit', '--account', i.account, '--action', i.action, ...flag('--series-id', i.seriesId)])],
+];
+for (const args of TOOLS) tool(...args);
 
-tool('governance_presets', 'List built-in Xiaohongshu account warmup, steady-state pacing, and post-warning cooldown governance presets.', {}, () => callCli(['governance', 'presets']));
-tool('governance_status', 'Show the active local governance policy (warmup ramp, quiet hours, edit quotas, diversity caps, traffic auto-freeze, cooldown holds) for an account.', { account }, ({ account }) => callCli(['governance', 'show', '--account', account]));
-tool('governance_configure', 'Apply a built-in governance preset or custom JSON policy to an account locally.', {
-  account,
-  preset: z.enum(['new_account_warmup', 'steady_healthy', 'post_warning_cooldown', 'unrestricted']).optional(),
-  policyJson: z.string().optional(),
-  cooldownDays: z.number().int().min(1).max(30).optional(),
-  allowActions: z.array(z.string()).optional(),
-  reason: z.string().optional(),
-}, ({ account, preset, policyJson, cooldownDays, allowActions, reason }) => callCli([
-  'governance', 'set', '--account', account,
-  ...(preset ? ['--preset', preset] : []),
-  ...(policyJson ? ['--json', policyJson] : []),
-  ...(cooldownDays != null ? ['--days', String(cooldownDays)] : []),
-  ...(allowActions?.length ? ['--allow-actions', allowActions.join(',')] : []),
-  ...(reason ? ['--reason', reason] : []),
-]), { readOnly: false });
-tool('governance_cooldown', 'Activate a post-warning cooldown freeze on high-risk account writes while optionally allowing named drain actions.', {
-  account,
-  days: z.number().int().min(1).max(30).default(7),
-  reason: z.string().optional(),
-  allowActions: z.array(z.string()).optional(),
-}, ({ account, days, reason, allowActions }) => callCli([
-  'governance', 'cooldown', '--account', account, '--days', String(days),
-  ...(reason ? ['--reason', reason] : []),
-  ...(allowActions?.length ? ['--allow-actions', allowActions.join(',')] : []),
-]), { readOnly: false });
-tool('governance_audit', 'Run a zero-browser governance preflight evaluation (warmup stage, quiet hours, daily quota, edit pacing, traffic freeze, series diversity) for an action.', {
-  account,
-  action: z.string().default('publish_new'),
-  seriesId: z.string().optional(),
-}, ({ account, action, seriesId }) => callCli([
-  'governance', 'audit', '--account', account, '--action', action,
-  ...(seriesId ? ['--series-id', seriesId] : []),
-]));
-
-server.registerResource('capabilities', 'rednote://capabilities', {
-  description: 'RedNote Steward entry points and operating boundaries.', mimeType: 'application/json',
-}, async () => ({ contents: [{ uri: 'rednote://capabilities', mimeType: 'application/json', text: JSON.stringify({
-  version: metadata.version, transport: 'stdio', platform: 'xiaohongshu',
-  backend: 'OpenCLI 1.8.5 + logged-in Chrome',
-  state: 'CLI and MCP share the same local account database, including batch, phase, handoff, catalog and metric history projections.',
-  scheduling: 'Queued due times; execution is invoked by the user or their explicitly configured scheduler.',
-  ui: 'Read-only task, content and media views use the OPL shared MCP App when this Package is discovered by its host. task_review and xhs-ops review return the same owner data without a UI.',
-  publicationEvidence: 'Submission, field verification, platform review and reach are separate outcomes. Manual publication can be linked to the original task after same-note readback.',
-}) }] }));
+server.registerResource('capabilities', 'rednote://capabilities', { description: 'RedNote Steward entry points and operating boundaries.', mimeType: 'application/json' }, async () => ({
+  contents: [{ uri: 'rednote://capabilities', mimeType: 'application/json', text: JSON.stringify({
+    version: metadata.version, transport: 'stdio', platform: 'xiaohongshu', backend: 'OpenCLI 1.8.5 + logged-in Chrome',
+    state: 'CLI and MCP share the same local account database, including batch, phase, handoff, catalog and metric history projections.',
+    scheduling: 'Queued due times; execution is invoked by the user or their explicitly configured scheduler.',
+    ui: 'Read-only task, content and media views use the OPL shared MCP App when this Package is discovered by its host. task_review and xhs-ops review return the same owner data without a UI.',
+    publicationEvidence: 'Submission, field verification, platform review and reach are separate outcomes. Manual publication can be linked to the original task after same-note readback.',
+  }) }],
+}));
 
 await server.connect(new StdioServerTransport());
