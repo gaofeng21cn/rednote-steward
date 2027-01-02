@@ -66,7 +66,12 @@ export async function runPrimaryMatrixHttpCycle({
   const maxExecs = Number(browserMaxExecsBeforeRecycle ?? process.env.XHS_OPS_CHROME_MAX_EXECS_BEFORE_RECYCLE ?? 40);
   const prefetch = (aid, kinds) => {
     if (dryRun || shouldStop?.() || !matrixProvider?.peekPublishLeases || !matrixProvider?.artifacts?.prefetchLeaseBundle || !kinds?.length) return;
-    matrixProvider.peekPublishLeases({ accountId: aid, actionKinds: kinds, limit: 1 }).then((cs) => cs?.[0]?.artifact_uri && matrixProvider.artifacts.prefetchLeaseBundle(cs[0], { includeVideo: !['swap_cover', 'swap_copy', 'swap_carousel'].includes(cs[0].action_kind), isCarousel: cs[0].action_kind === 'swap_carousel' })).catch(() => {});
+    matrixProvider.peekPublishLeases({ accountId: aid, actionKinds: kinds, limit: 1 }).then((cs) => {
+      const c = cs?.[0];
+      if (!c?.artifact_uri) return;
+      const isCar = c.action_kind === 'swap_carousel' || c.input_payload?.media_kind === 'image_carousel';
+      return matrixProvider.artifacts.prefetchLeaseBundle(c, { includeVideo: !isCar && !['swap_cover', 'swap_copy'].includes(c.action_kind), isCarousel: isCar });
+    }).catch(() => {});
   };
   if (!dryRun && !skipOpencliHealthCheck) await ensureOpencliBridgeHealthy().catch(() => {});
   await matrixProvider.outbox.flushPending({ limit: 32 });

@@ -30,8 +30,9 @@ export async function executeClaimedMatrixLease({
   const actionKind = String(lease.action_kind || 'publish_new'), accountId = accountMeta.account_id, alias = accountMeta.alias;
   const payload = lease.input_payload || {}, lb = payload.live_binding || {};
   const sourceNoteId = String(lb.note_id || '').trim().toLowerCase();
-  const isCarousel = actionKind === 'swap_carousel', isCopyOnly = actionKind === 'swap_copy', isCoverOnly = actionKind === 'swap_cover';
-  const isEdit = isCoverOnly || isCopyOnly || actionKind === 'swap_video' || isCarousel;
+  const mediaKind = String(payload.media_kind || 'video').trim().toLowerCase();
+  const isCarousel = actionKind === 'swap_carousel' || mediaKind === 'image_carousel', isCopyOnly = actionKind === 'swap_copy', isCoverOnly = actionKind === 'swap_cover';
+  const isEdit = isCoverOnly || isCopyOnly || actionKind === 'swap_video' || actionKind === 'swap_carousel';
   const complianceOk = payload.compliance_ok == null ? 1 : Number(payload.compliance_ok);
   const forceRepublish = Boolean(payload.force_republish_on_edit_cap) || complianceOk === 0;
   const inputDigest = String((isCopyOnly ? (payload?.desired_copy_sha256 || payload?.bundle_manifest_sha256 || payload?.stages?.cover?.artifact_sha256)
@@ -93,7 +94,9 @@ export async function executeClaimedMatrixLease({
 
     const basePost = { schemaVersion: 1, account: alias, title: copy.title, body: copy.body, topics: copy.topics, ...(Object.keys(declarations).length ? { declarations } : {}), seriesId: sanitizeAsciiSeriesId(payload.series_id), episode: String(epNum).padStart(2, '0') };
     const postDoc = isCarousel
-      ? { ...basePost, kind: 'edit', sourceNoteId, requiredTopics: [], optionalTopics: copy.topics, images: staged.slideFileNames || [], contentType: 'carousel' }
+      ? (isEdit
+        ? { ...basePost, kind: 'edit', sourceNoteId, requiredTopics: [], optionalTopics: copy.topics, images: staged.slideFileNames || [], contentType: 'carousel' }
+        : { ...basePost, kind: 'publish', requiredTopics: copy.requiredTopics, ...(copy.optionalTopics.length ? { optionalTopics: copy.optionalTopics } : {}), images: staged.slideFileNames || [], contentType: 'carousel' })
       : (isEdit
         ? { ...basePost, kind: 'edit', sourceNoteId, requiredTopics: [], optionalTopics: copy.topics, images: [], ...(isCopyOnly ? {} : { cover: staged.coverFileName }), ...((isCoverOnly || isCopyOnly) ? {} : { video: staged.videoFileName }), ...(!(isCoverOnly || isCopyOnly) && staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}), contentType: 'video' }
         : { ...basePost, kind: 'publish', requiredTopics: copy.requiredTopics, ...(copy.optionalTopics.length ? { optionalTopics: copy.optionalTopics } : {}), images: [], video: staged.videoFileName, cover: staged.coverFileName, ...(staged.subtitleFileName ? { subtitle: staged.subtitleFileName } : {}), ...(replacesNoteId ? { replacesNoteId } : {}), contentType: 'video' });
@@ -174,14 +177,14 @@ export async function executeClaimedMatrixLease({
       const errMsg = String(execOutcome?.error || `Task ${taskId} ended in state ${execOutcome?.state || 'unknown'}`);
       const errCode = String(execOutcome?.errorCode || execOutcome?.breakpoint?.kind || '');
       if (isEdit && (errCode === 'deleted_manuscript_requires_republish' || DELETED_NOTE_SIGNAL_RE.test(errMsg))) {
-        const ackAct = isCarousel ? 'swap_carousel' : 'republish_deleted';
+        const ackAct = (isCarousel && isEdit) ? 'swap_carousel' : 'republish_deleted';
         guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', { boundNoteId: sourceNoteId || null, allowForceEditCapDelete: true });
         await mirror({ actionKind: ackAct, noteId: sourceNoteId, taskId, videoSha256: staged.videoSha256, coverSha256: staged.coverSha256, liveState: 'deleted_on_platform' });
         const outboxAck = await matrixProvider.acknowledgeTask({ leaseId, claimToken, episodeKey, accountId, actionKind: ackAct }, { liveState: 'deleted_on_platform', noteId: sourceNoteId, deleteOrigin: 'platform_takedown', takedownReason: summarizePublishError(errMsg, 240), liveVideoSha256: lb.live_video_sha256 || null, liveCoverSha256: lb.live_cover_sha256 || null, liveCopySha256: lb.live_copy_sha256 || null, publishedAt: utcNowIso() });
         return { ok: true, fastFailedDeletedNote: true, leaseId, episodeKey, accountId, alias, actionKind, noteId: sourceNoteId, outboxAck };
       }
       const curTask = controller.show(taskId)?.task;
-      if (isCarousel && (errCode === 'media_kind_mismatch' || MEDIA_KIND_MISMATCH_RE.test(errMsg))) {
+      if (isCarousel && isEdit && (errCode === 'media_kind_mismatch' || MEDIA_KIND_MISMATCH_RE.test(errMsg))) {
         if (['draft', 'queued', 'paused', 'needs_review'].includes(curTask?.state) && !curTask?.write_started_at) await controller.cancel(taskId, { reason: 'Retiring probed carousel candidate confirmed as video note on platform' }).catch(() => {});
         guardMachine.sealEpisodeTerminal(episodeKey, accountId, 'deleted_on_platform', { boundNoteId: sourceNoteId || null });
         await mirror({ actionKind: 'swap_carousel', noteId: sourceNoteId, taskId, videoSha256: staged.videoSha256, coverSha256: staged.coverSha256, liveState: 'superseded' });

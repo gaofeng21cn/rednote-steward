@@ -1955,3 +1955,170 @@ test('ArtifactGatewayClient stages carousel slides when ?list=1 is non-recursive
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('publish_new image_carousel: publishes slides without sourceNoteId/video/cover, prefetches slides-only, and never retires as swap_carousel on media_kind_mismatch', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'xhs-publish-new-carousel-'));
+  const prevHome = process.env.XHS_OPS_HOME;
+  const prevOwnerHome = process.env.XHS_OPS_OWNER_HOME;
+
+  const slide1 = VALID_PNG_BYTES;
+  const slide2 = Buffer.concat([VALID_PNG_BYTES, Buffer.from('pub-new-slide2')]);
+  const s1Sha = sha256Hex(slide1);
+  const s2Sha = sha256Hex(slide2);
+  const pubDir = 'accounts/dr-mie/medical-graphic-carousels/onepage_q1/01_pub';
+  const errDir = 'accounts/dr-mie/medical-graphic-carousels/onepage_q1/02_mismatch';
+
+  const makeBundle = (title) => ({
+    'bundle.json': Buffer.from(JSON.stringify({
+      media_kind: 'image_carousel',
+      primary_sha256: s1Sha,
+      cover_sha256: s1Sha,
+      slide_texts: [`循证健康科普 ${title}`],
+      files: {
+        'slides/01.png': { sha256: s1Sha, bytes: slide1.length },
+        'slides/02.png': { sha256: s2Sha, bytes: slide2.length },
+      },
+    }), 'utf8'),
+    'post.json': Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      account: 'medical',
+      kind: 'publish',
+      title,
+      body: '围绕日常健康管理整理循证图文卡，内容仅供科普参考。',
+      topics: ['医学科普', '健康科普'],
+      requiredTopics: ['医学科普'],
+      images: ['slides/01.png', 'slides/02.png'],
+      contentType: 'carousel',
+    }), 'utf8'),
+    'slides/01.png': slide1,
+    'slides/02.png': slide2,
+  });
+
+  const bundles = {
+    [pubDir]: makeBundle('一页读懂血压监测要点'),
+    [errDir]: makeBundle('一页读懂血糖监测要点'),
+  };
+  const leasesQueue = [
+    {
+      lease_id: 'lease_car_pub_01',
+      claim_token: 'tok_car_pub_01',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:onepage_q1:01_pub',
+      action_kind: 'publish_new',
+      artifact_uri: `${pubDir}/slides/01.png`,
+      input_payload: {
+        media_kind: 'image_carousel',
+        series_id: 'onepage_q1',
+        item_id: '01_pub',
+        source_rel_dir: pubDir,
+        live_binding: {},
+        stages: { cover: { artifact_uri: `${pubDir}/slides/01.png`, artifact_sha256: s1Sha } },
+      },
+    },
+    {
+      lease_id: 'lease_car_pub_02',
+      claim_token: 'tok_car_pub_02',
+      account_id: 'dr-mie',
+      episode_key: 'dr-mie:onepage_q1:02_mismatch',
+      action_kind: 'publish_new',
+      artifact_uri: `${errDir}/slides/01.png`,
+      input_payload: {
+        media_kind: 'image_carousel',
+        series_id: 'onepage_q1',
+        item_id: '02_mismatch',
+        source_rel_dir: errDir,
+        live_binding: {},
+        stages: { cover: { artifact_uri: `${errDir}/slides/01.png`, artifact_sha256: s1Sha } },
+      },
+    },
+  ];
+
+  const bearerToken = 'tok-pub-carousel-2027';
+  const servers = await startLocalJsonAndArtifactServers({ token: bearerToken, bundles, leasesQueue });
+  try {
+    const stewardHome = path.join(tmp, 'steward-home');
+    const lockDir = path.join(stewardHome, 'locks');
+    await fsp.mkdir(lockDir, { recursive: true });
+    process.env.XHS_OPS_HOME = stewardHome;
+    process.env.XHS_OPS_OWNER_HOME = path.join(tmp, 'owners');
+    addAccount({ alias: 'medical', userId: '650000000000000000000056', profile: 'prof-med-car-pub', name: 'Dr.咩🐑' });
+
+    const provider = new MatrixHttpTaskProvider({
+      apiUrl: servers.hubUrl,
+      artifactGatewayUrl: servers.gatewayUrl,
+      bearerToken,
+      outboxDbPath: path.join(tmp, 'car-pub-outbox.sqlite'),
+      stageRoot: path.join(tmp, 'stage'),
+    });
+    const prefetchCalls = [];
+    const origPrefetch = provider.artifacts.prefetchLeaseBundle.bind(provider.artifacts);
+    provider.peekPublishLeases = async () => [leasesQueue[0]];
+    provider.artifacts.prefetchLeaseBundle = (lease, opts) => {
+      prefetchCalls.push({ actionKind: lease.action_kind, opts });
+      return origPrefetch(lease, opts);
+    };
+
+    const guard = new AccountSoftBlockStateMachine({ dbPath: path.join(tmp, 'car-pub-guard.sqlite'), maxContentFailures: 2 });
+    const controller = new Controller(stewardHome);
+    controller.init();
+    controller.healAccountBlockersLive = async () => ({ ok: true, healedCount: 0, healed: [] });
+
+    const capturedPosts = [];
+    const origIngest = controller.ingest.bind(controller);
+    controller.ingest = async (manifestPath, opts) => {
+      capturedPosts.push(JSON.parse(await fsp.readFile(manifestPath, 'utf8')));
+      return origIngest(manifestPath, opts);
+    };
+    const newNoteId = '6900112233445566778899aa';
+    controller.execute = async (taskId) => {
+      const { task } = controller.show(taskId);
+      if (task.title.includes('血糖')) {
+        controller.update(taskId, 'failed', { last_error: 'Video notes cannot replace media with images', last_error_code: 'media_kind_mismatch' }, 'failed');
+        return { ok: false, taskId, state: 'failed', error: 'Video notes cannot replace media with images', errorCode: 'media_kind_mismatch' };
+      }
+      const readback = { noteId: newNoteId, title: task.title, body: task.body, imagesCount: task.images.length };
+      controller.update(taskId, 'verified', { platform_note_id: newNoteId, readback_json: JSON.stringify(readback) }, 'platform_readback');
+      return { ok: true, taskId, state: 'verified', platformNoteId: newNoteId, readback };
+    };
+
+    const sessionState = { liveEditsVerified: {}, publishesVerified: {}, lastWriteAtMs: {} };
+    const c1 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider, guardMachine: guard, controller,
+      runtimeDir: path.join(tmp, 'rt'), stateDir: path.join(tmp, 'st'), lockDir,
+      accountFilter: 'dr-mie', minWriteIntervalMs: 0, useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true, enablePostPublishHooks: false, sessionState,
+    });
+    assert.equal(c1.executions[0].ok, true, c1.executions[0].error || JSON.stringify(c1.executions[0]));
+    assert.equal(c1.executions[0].actionKind, 'publish_new');
+    assert.equal(c1.executions[0].noteId, newNoteId);
+    assert.equal(c1.executions[0].liveCoverSha256, s1Sha);
+    assert.equal(capturedPosts[0].kind, 'publish');
+    assert.equal(capturedPosts[0].contentType, 'carousel');
+    assert.deepEqual(capturedPosts[0].images, ['slides/01.png', 'slides/02.png']);
+    assert.equal('sourceNoteId' in capturedPosts[0], false);
+    assert.equal('video' in capturedPosts[0], false);
+    assert.equal('cover' in capturedPosts[0], false);
+    assert.equal(servers.hubState.acks.length, 1);
+    assert.equal(servers.hubState.acks[0].body.action_kind, 'publish_new');
+    assert.equal(servers.hubState.acks[0].body.live_state, 'published');
+    assert.equal(servers.hubState.acks[0].body.note_id, newNoteId);
+    assert.equal(servers.hubState.acks[0].body.live_cover_sha256, s1Sha);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(prefetchCalls[0], { actionKind: 'publish_new', opts: { includeVideo: false, isCarousel: true } });
+
+    const c2 = await runPrimaryMatrixHttpCycle({
+      matrixProvider: provider, guardMachine: guard, controller,
+      runtimeDir: path.join(tmp, 'rt'), stateDir: path.join(tmp, 'st'), lockDir,
+      accountFilter: 'dr-mie', minWriteIntervalMs: 0, useSharedPub03Locks: false,
+      skipOpencliHealthCheck: true, enablePostPublishHooks: false, sessionState,
+    });
+    assert.equal(c2.executions[0].ok, false);
+    assert.equal(Boolean(c2.executions[0].retiredMediaKindMismatch), false);
+    assert.equal(servers.hubState.acks.length, 1);
+  } finally {
+    await servers.close();
+    if (prevHome === undefined) delete process.env.XHS_OPS_HOME; else process.env.XHS_OPS_HOME = prevHome;
+    if (prevOwnerHome === undefined) delete process.env.XHS_OPS_OWNER_HOME; else process.env.XHS_OPS_OWNER_HOME = prevOwnerHome;
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
